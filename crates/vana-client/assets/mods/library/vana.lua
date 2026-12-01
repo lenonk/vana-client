@@ -14,6 +14,8 @@
 ---| "party_invite" # We were invited to a party or an alliance (s2c 0x0DC).
 ---| "examined" # Someone examined us (/check; message 89).
 ---| "frame" # Every frame (prefer timers and events: this one costs time every frame).
+---| "nameplate_added" # An actor's nameplate became visible in the last rendered frame. Needs ui.native.
+---| "nameplate_removed" # An actor's nameplate stopped being visible. The actor may still be in the world. Needs ui.native.
 ---| "hp_change" # Our HP changed.
 ---| "mp_change" # Our MP changed.
 ---| "tp_change" # Our TP changed.
@@ -246,6 +248,8 @@ hud = {}
 ui.native = {}
 --- The modern UI's look: its sprites, palette colours and window frames, replaced while the mod runs.
 ui.skin = {}
+--- Styles, widgets and pointer lookup for native nameplates in Classic and Modern.
+ui.nameplates = {}
 --- How entities and the camera draw, and post-process passes.
 render = {}
 --- The game's sounds and music, and the mod's.
@@ -635,6 +639,35 @@ function ui.skin.list() end
 
 --- Gives back every sprite, colour and frame this mod changed.
 function ui.skin.reset() end
+
+--- Sets the mod's nameplate mode and style in Classic and Modern. An explicit mode (friendly, fightable or all) enables nameplates. The default mode is off. Style fields include width, health_height, text_scale, name_scale, distance_scale, name_offset_y, offsets, range, opacity, stack, gap, show_name, show_health, show_percent, show_distance and colours. Each field uses its latest explicit override. nil releases the mod's configuration. Needs ui.native.
+---@param spec table? Nameplate mode and style
+function ui.nameplates.configure(spec) end
+
+--- Returns the effective nameplate mode, including overrides from other mods. Needs ui.native.
+---@return 'off'|'friendly'|'fightable'|'all'
+function ui.nameplates.mode() end
+
+--- Sets this mod's retained style and widgets on one actor's nameplate. Accepts the configure style fields plus enabled, text, health_colour and widgets. Widgets from different mods are combined. Widget types are text, rect, status, icon and bar. Widgets can be anchored and timed. nil releases this mod's override. Needs ui.native.
+---@param id integer actor's server id
+---@param spec table? override and widget list
+function ui.nameplates.actor(id, spec) end
+
+--- The server id of the actor whose visible, clickable nameplate is under the pointer, or nil when none is available. Does not change the current target. Needs ui.native.
+---@return integer?
+function ui.nameplates.hovered() end
+
+--- Returns the same entry as visible for one actor, or nil if its plate was not visible. Needs ui.native.
+---@param id integer actor's server id
+---@return table?
+function ui.nameplates.get(id) end
+
+--- Nameplates placed in the last rendered frame, with server ids, bounds (including and excluding widgets), anchor coordinates and current actor data. Geometry is in window pixels. Actor fields include category, distance, hpp when known, selected and claimed_by_others. The selected plate and nearer plates come first. Needs ui.native.
+---@return {id: integer, x: number, y: number, w: number, h: number, base_x: number, base_y: number, base_w: number, base_h: number, anchor_x: number, anchor_y: number, category: string, distance: number, hpp: integer?, selected: boolean, claimed_by_others: boolean}[]
+function ui.nameplates.visible() end
+
+--- Releases this mod's nameplate configuration and all its actor overrides. Needs ui.native.
+function ui.nameplates.reset() end
 
 --- A player-style look's parts drawn in place of the entity's while the mod is loaded: race (1..8), face, and the model ids of head, body, hands, legs, feet, main, sub, range (as game.entity().look gives them); parts left out stay the entity's. nil clears the mod's look for it; the newest mod's wins. game.entity() still gives the real look.
 ---@param id integer server id (ourselves too)
@@ -1833,6 +1866,8 @@ function settings.get(key) end
 --   party_invite(from: string, kind: 'party'|'alliance'): We were invited to a party or an alliance (s2c 0x0DC).
 --   examined(id: integer, name: string): Someone examined us (/check; message 89).
 --   frame(dt: number): Every frame (prefer timers and events: this one costs time every frame).
+--   nameplate_added(id: integer): An actor's nameplate became visible in the last rendered frame. Needs ui.native.
+--   nameplate_removed(id: integer): An actor's nameplate stopped being visible. The actor may still be in the world. Needs ui.native.
 --   hp_change(hp: integer, previous: integer): Our HP changed.
 --   mp_change(mp: integer, previous: integer): Our MP changed.
 --   tp_change(tp: integer, previous: integer): Our TP changed.

@@ -1611,6 +1611,12 @@ impl GameUi {
         s.cells.iter().flat_map(|c| c.corners.iter().map(|p| p[0])).max().unwrap_or(0) as f32
     }
 
+    /// The highest point across all frames of an animated sprite, in sprite space.
+    pub(super) fn sprite_lib_top(&self, lib: &str) -> f32 {
+        let Some(lib) = self.data.lobby.lib(lib) else { return 0.0 };
+        lib.sprites.iter().flat_map(|s| &s.cells).flat_map(|c| c.corners.iter().map(|p| p[1])).min().unwrap_or(0) as f32
+    }
+
     pub fn sprite_width(&self, lib: &str, k: usize) -> f32 {
         self.data.lobby.lib(lib).map_or(0.0, |l| screens::sprite_width(l, k))
     }

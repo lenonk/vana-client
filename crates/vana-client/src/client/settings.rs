@@ -2631,6 +2631,18 @@ pub(super) fn marker(gu: &mut GameUi, x: f32, y: f32, w: f32) {
 mod tests {
     use super::*;
 
+    #[test]
+    fn nameplates_are_addon_only() {
+        let cfg: Config = serde_json::from_str(r#"{"modern_ui": true, "nameplates": "all"}"#).unwrap();
+        assert!(cfg.modern_ui);
+        assert_eq!(cfg.unknown.get("nameplates"), Some(&serde_json::json!("all")));
+        assert!(serde_json::to_value(Config::default()).unwrap().get("nameplates").is_none());
+        let mut ui = SettingsUi::open(&cfg, [1280, 800]);
+        assert!(ui.item("Nameplates").is_none());
+        ui.s.modern_ui = false;
+        assert!(ui.item("Nameplates").is_none());
+    }
+
     /// Neural Rendering's row by its state: the buttons, and the help (the engine's sentences, the DLL's three points,
     /// no download link).
     #[test]

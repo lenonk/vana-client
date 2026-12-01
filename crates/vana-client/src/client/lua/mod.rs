@@ -13,6 +13,7 @@ pub(super) mod input;
 mod ipc;
 pub(super) mod lobby;
 mod manifest;
+mod nameplates;
 mod native;
 mod net;
 mod pattern;
@@ -848,6 +849,7 @@ impl Host {
         drop(info);
         self.filters_dirty = true;
         lend_opt(&vm, w, |vm| vm.emit("unload", ()));
+        self.info.borrow_mut().nameplates.forget(&vm.manifest.id);
         save(&vm, w);
         // A parked stand-in may still hold its state: its windows are gone with it.
         vm.st.borrow_mut().gone = true;
@@ -1457,6 +1459,14 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
             }
         }
         let events = std::mem::take(&mut host.events);
+        let plate_ids = host.vms.iter().any(nameplates::listens).then(|| {
+            let mut ids = Vec::new();
+            if w.nameplates_displayed() {
+                ids.extend(w.nameplate_hits.iter().map(|hit| hit.id).filter(|id| w.entities.contains_key(id)));
+                ids.sort_unstable();
+            }
+            ids
+        });
         let mod_events = std::mem::take(&mut host.mod_events);
         let ui_events = std::mem::take(&mut host.ui_events);
         let pasted = host.pasted.take();
@@ -1519,6 +1529,9 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                     vm.emit(name, mlua::MultiValue::from_iter(vals));
                 }
                 emit_mod_events(vm, &mod_events);
+                if let Some(ids) = &plate_ids {
+                    nameplates::emit_visibility(vm, ids);
+                }
                 let mine: Vec<(String, window::Event)> =
                     ui_events.iter().filter(|e| e.0 == vm.manifest.id).map(|e| (e.1.clone(), e.2.clone())).collect();
                 for (win, ev) in mine {
@@ -1915,6 +1928,10 @@ impl Host {
         self.info.borrow_mut().view_proj = m;
     }
 
+    pub(super) fn view_proj(&self) -> glam::Mat4 {
+        self.info.borrow().view_proj
+    }
+
     /// A window's opacity (per-window opacity): the player's (config `window_opacity`), else its mod's, else 1.
     pub(in crate::client) fn window_opacity(&self, player: &std::collections::BTreeMap<String, f32>, key: &str) -> f32 {
         player
@@ -2151,6 +2168,18 @@ impl Host {
     /// while no mod runs.
     pub(in crate::client) fn looks(&self) -> Looks<'_> {
         Looks(std::cell::Ref::map(self.info.borrow(), |f| &f.looks))
+    }
+
+    pub(in crate::client) fn nameplates(&self) -> std::cell::Ref<'_, super::nameplates::ModPlates> {
+        std::cell::Ref::map(self.info.borrow(), |f| &f.nameplates)
+    }
+
+    pub(in crate::client) fn clear_nameplate_actor(&self, id: u32) {
+        self.info.borrow_mut().nameplates.clear_actor(id);
+    }
+
+    pub(in crate::client) fn clear_nameplate_actors(&self) {
+        self.info.borrow_mut().nameplates.clear_actors();
     }
 
     /// The modern panels of the hidden pieces, and the panels hidden by name.
@@ -3375,6 +3404,169 @@ mod tests {
             .eval()
             .unwrap();
         assert_eq!(n as usize, native::PANELS.len());
+    }
+
+    /// Native plate styling and content are retained by owner and released on unload.
+    #[test]
+    fn native_nameplates_are_retained_and_restored() {
+        use super::super::nameplates::{Content, Mode};
+        let mut host = Host::default();
+        let new = |id: &str| {
+            let vm = Vm::new(
+                manifest::Manifest { id: id.into(), ..Default::default() },
+                PathBuf::from("."),
+                vm::Source::Dir(PathBuf::from(".")),
+            )
+            .unwrap();
+            vm.lua.set_app_data(host.info.clone());
+            api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+            vm
+        };
+        let (a, b) = (new("a"), new("b"));
+        let run = |vm: &Vm, code: &str| vm.lua.load(code).exec();
+        assert!(run(&a, r#"ui.nameplates.configure({mode = "all"})"#).unwrap_err().to_string().contains("ui.native"));
+        assert!(run(&a, "ui.nameplates.hovered()").unwrap_err().to_string().contains("ui.native"));
+        assert!(run(&a, "ui.nameplates.visible()").unwrap_err().to_string().contains("ui.native"));
+        assert!(run(&a, "ui.nameplates.get(42)").unwrap_err().to_string().contains("ui.native"));
+        assert!(run(&a, "ui.nameplates.mode()").unwrap_err().to_string().contains("ui.native"));
+        for vm in [&a, &b] {
+            vm.st.borrow_mut().granted.push("ui.native".into());
+        }
+        assert_eq!(a.lua.load("return ui.nameplates.hovered()").eval::<Option<u32>>().unwrap(), None);
+        assert_eq!(a.lua.load("return #ui.nameplates.visible()").eval::<usize>().unwrap(), 0);
+        assert!(a.lua.load("return ui.nameplates.get(42) == nil").eval::<bool>().unwrap());
+        assert_eq!(a.lua.load("return ui.nameplates.mode()").eval::<String>().unwrap(), "off");
+        assert_eq!(host.nameplates().mode(), Mode::Off);
+        run(&b, "ui.nameplates.configure({width = 128})").unwrap();
+        assert_eq!(host.nameplates().mode(), Mode::Off);
+        run(&a, r#"ui.nameplates.configure({mode = "fightable", width = 144})"#).unwrap();
+        run(
+            &a,
+            r#"ui.nameplates.actor(42, {text = "Marked", width = 160, range = 55, show_distance = true, widgets = {
+                {type = "bar", anchor = "bottom", duration = 3, elapsed = 1, text = "Cure", reverse = true},
+                {type = "status", y = -18, id = 3, duration = 10},
+            }})"#,
+        )
+        .unwrap();
+        run(&b, "ui.nameplates.configure({name_scale = 2, distance_scale = 1.5, name_offset_y = 3, opacity = 0.5})")
+            .unwrap();
+        let (mode, style) = host.nameplates().config();
+        assert_eq!(mode, Mode::Fightable);
+        assert_eq!(style.width, 144.0);
+        assert_eq!(style.name_scale, 2.0);
+        assert_eq!(style.distance_scale, 1.5);
+        assert_eq!(style.name_offset_y, 3.0);
+        assert_eq!(style.opacity, 0.5);
+        run(
+            &b,
+            r#"ui.nameplates.configure({mode = "all"}); ui.nameplates.actor(42, {
+            enabled = false, selected_border = {12, 34, 56}, widgets = {{type = "text", text = "Other"}}
+        })"#,
+        )
+        .unwrap();
+        assert!(run(&b, r#"ui.nameplates.configure({mode = "bad"})"#).is_err());
+        assert!(run(&b, "ui.nameplates.configure({width = math.huge})").is_err());
+        assert!(run(&b, r#"ui.nameplates.actor(42, {widgets = {{type = "rect", anchor = "outside"}}})"#).is_err());
+        assert!(
+            run(
+                &b,
+                r#"
+            local widgets = {}
+            for i = 1, 33 do widgets[i] = {type = "rect"} end
+            ui.nameplates.actor(42, {widgets = widgets})
+        "#
+            )
+            .is_err()
+        );
+        {
+            let plates = host.nameplates();
+            let (mode, style) = plates.config();
+            assert_eq!(mode, Mode::All);
+            assert_eq!(style.opacity, 1.0);
+            let actor = plates.actor(42);
+            assert_eq!(actor.latest(|a| a.enabled), Some(false));
+            assert_eq!(actor.latest(|a| a.text.as_deref()), Some("Marked"));
+            assert_eq!(actor.style(style).selected_border, [12, 34, 56, 255]);
+            assert_eq!(actor.style(style).width, 160.0);
+            assert_eq!(actor.style(style).range, 55.0);
+            assert!(actor.style(style).show_distance);
+            assert_eq!(actor.widgets().count(), 3);
+        }
+        run(
+            &b,
+            r#"
+            events.on("unload", function()
+                ui.nameplates.configure({mode = "off"})
+                ui.nameplates.actor(42, {text = "Late"})
+            end)
+        "#,
+        )
+        .unwrap();
+        host.vms.extend([a, b]);
+        host.unload(None, 1);
+        let (mode, style) = host.nameplates().config();
+        assert_eq!(mode, Mode::Fightable);
+        assert_eq!(style.width, 144.0);
+        {
+            let plates = host.nameplates();
+            let actor = plates.actor(42);
+            assert_eq!(actor.latest(|a| a.text.as_deref()), Some("Marked"));
+            assert_eq!(actor.latest(|a| a.enabled), None);
+            let mut widgets = actor.widgets();
+            let bar = widgets.next().unwrap();
+            assert!(matches!(bar.content, Content::Bar { reverse: true, .. }));
+            assert_eq!(bar.timer.as_ref().unwrap().elapsed.as_secs(), 1);
+            assert_eq!(bar.anchor, [0.5, 1.0]);
+            let status = widgets.next().unwrap();
+            assert!(matches!(status.content, Content::Status(3)));
+            assert_eq!(status.timer.as_ref().unwrap().duration.as_secs(), 10);
+            assert!(widgets.next().is_none());
+        }
+        host.clear_nameplate_actor(42);
+        assert!(host.nameplates().actor(42).widgets().next().is_none());
+        run(
+            &host.vms[0],
+            r#"ui.nameplates.actor(55, {text = "Next", widgets = {{type = "icon", kind = "spell", id = 1}}})"#,
+        )
+        .unwrap();
+        assert!(matches!(
+            host.nameplates().actor(55).widgets().next().unwrap().content,
+            Content::Icon(window::Icon::Spell(1))
+        ));
+        host.clear_nameplate_actors();
+        assert!(host.nameplates().actor(55).latest(|a| a.text.as_deref()).is_none());
+        assert_eq!(host.nameplates().mode(), Mode::Fightable);
+        host.unload(None, 0);
+        assert_eq!(host.nameplates().mode(), Mode::Off);
+    }
+
+    #[test]
+    fn native_nameplate_visibility_events_report_each_transition() {
+        let vm = Vm::new(
+            manifest::Manifest { id: "plates".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                r#"
+            seen = {}
+            events.on("nameplate_added", function(id) table.insert(seen, id) end)
+            events.on("nameplate_removed", function(id) table.insert(seen, -id) end)
+        "#,
+            )
+            .exec()
+            .unwrap();
+        nameplates::emit_visibility(&vm, &[3, 5]);
+        assert!(vm.lua.load("return seen").eval::<Vec<i32>>().unwrap().is_empty());
+        vm.st.borrow_mut().granted.push("ui.native".into());
+        nameplates::emit_visibility(&vm, &[3, 5]);
+        nameplates::emit_visibility(&vm, &[3, 5]);
+        nameplates::emit_visibility(&vm, &[5, 7]);
+        nameplates::emit_visibility(&vm, &[]);
+        assert_eq!(vm.lua.load("return seen").eval::<Vec<i32>>().unwrap(), [3, 5, -3, 7, -5, -7]);
     }
 
     /// Every repository mod's manifest parses and its Lua compiles; settings on our Extras tabs name one and label
