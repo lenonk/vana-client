@@ -1087,7 +1087,7 @@ pub(super) fn install(lua: &mlua::Lua, g: &mlua::Table) -> mlua::Result<()> {
             let w = super::api::world(lua)?;
             let out = lua.create_table()?;
             out.set("open", w.typing)?;
-            out.set("text", if w.typing { w.chat_input.as_str() } else { "" })?;
+            out.set("text", if w.typing { crate::dat::font::latin_text(&w.chat_input) } else { String::new() })?;
             Ok(out)
         })?,
     )?;

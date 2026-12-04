@@ -134,7 +134,7 @@ pub fn char_len(b: u8) -> usize {
 }
 
 /// FUN_10191710 in a German client (language 2, not the European-as-English flag): each lone '"' becomes 85 44, the
-/// next 85 53, by turns (inf: German's „ and “; the font's glyphs are not checked), kept as PAIR_BASE chars; every other
+/// next 85 53, by turns (German's „ and “ in the font, as `latin_pair` lists them), kept as PAIR_BASE chars; every other
 /// char stays as it is. `room` is the caller's buffer, and a line of half of it or more (in Shift-JIS bytes) stays as
 /// it is. Borrowed when nothing changes.
 pub fn german_quotes_str(text: &str, room: usize) -> std::borrow::Cow<'_, str> {
@@ -549,17 +549,101 @@ const PAIR_BASE: u32 = 0xF0000;
 /// PAIR_BASE + 0x1000.. is free, and it stays clear of the chat icons at U+F0000..U+F0FFF (chaticons::BASE).
 const BYTE_BASE: u32 = PAIR_BASE + 0x1000;
 
-/// The game's glyphs as Unicode for faces that lack them (the modern interface's): its apostrophe (0x8552) and
-/// curly quotes (0x87B2 / 0x87B3), German's marks (0x8544 / 0x8553); the other private-use characters (gaiji, pairs Shift-JIS lacks, the in-line colour
+/// The Latin letters and marks the game's font has in rows Shift-JIS leaves empty, as Unicode: `pair` is the two
+/// bytes. The font lays Windows-1252's upper half out twice (seen in `text-shot` renders of the 85 and 88 rows,
+/// the same in the ja, en, de and fr atlases; retail has no such table, it draws the pair by its glyph index,
+/// FUN_10119620):
+/// - 85 40..7E are 0x80..0xBE (the euro to the three-quarters sign: the apostrophe 85 52, German's marks 85 44 /
+///   85 53, French's 85 6B / 85 7B and its no-break space 85 60, the oe of 85 5C), 85 80 is 0xBF;
+/// - 85 9F..DE are 0xC0..0xFF (the accented letters of the German and French files: 85 C8 is e-acute);
+/// - 88 40..7E are 0xC0..0xFE again and 88 80 is 0xFF (the English files' letters: 88 69 is e-acute).
+///
+/// The five cells Windows-1252 leaves empty are boxes in the font and give None, as do 85 81..9E (half-width
+/// katakana in the font, used by no text) and the rest of both rows.
+fn latin_pair(pair: u32) -> Option<char> {
+    let trail = pair & 0xff;
+    let byte = match (pair >> 8, trail) {
+        (0x85, 0x40..=0x7E) => trail + 0x40,
+        (0x85, 0x80) => 0xBF,
+        (0x85, 0x9F..=0xDE) => trail + 0x21,
+        (0x88, 0x40..=0x7E) => trail + 0x80,
+        (0x88, 0x80) => 0xFF,
+        _ => return None,
+    } as u8;
+    if matches!(byte, 0x81 | 0x8D | 0x8F | 0x90 | 0x9D) {
+        return None;
+    }
+    encoding_rs::WINDOWS_1252.decode_without_bom_handling(&[byte]).0.chars().next()
+}
+
+/// The two bytes a typed Latin letter or mark goes out as in chat: 0x85, then the character's Windows-1252 byte
+/// less 0x40 (0x80..0xBE; 0xBF gives 0x80) or less 0x21 (0xC0..0xFF). That is the host's conversion the retail
+/// client runs each typed byte through before it reaches the chat line (FUN_101b7de0 -> FUN_10312984, slot
+/// +0x11b0 of the host's table: polcore.dll 0x10029700 -> 0x10029540), switched on for the US and European
+/// PlayOnline (app.dll sets polcore's flag to "the region is not 0", the region indexing its
+/// `SOFTWARE\PlayOnline` / `PlayOnlineUS` / `PlayOnlineEU` table) whatever the game's language. Typing gives row
+/// 85 only: row 88, which the English files use for the same letters, is never made from a key. None for a
+/// character Windows-1252's upper half lacks.
+///
+/// Read from the US PlayOnline's polcore.dll and app.dll. NOT checked against the European PlayOnline's copies,
+/// which were not at hand: that a German or French install converts the same way is expected (the Japanese and
+/// US polcore are the same in this routine) and unproven.
+pub fn typed_latin(c: char) -> Option<[u8; 2]> {
+    let mut buf = [0u8; 4];
+    let (bytes, _, bad) = encoding_rs::WINDOWS_1252.encode(c.encode_utf8(&mut buf));
+    match bytes.first().copied() {
+        // Windows-1252's five empty bytes are no character (latin_pair): a control code is not sent as one.
+        Some(0x81 | 0x8D | 0x8F | 0x90 | 0x9D) => None,
+        Some(b @ 0x80..=0xBE) if !bad => Some([0x85, b - 0x40]),
+        Some(0xBF) if !bad => Some([0x85, 0x80]),
+        Some(b @ 0xC0..=0xFF) if !bad => Some([0x85, b - 0x21]),
+        _ => None,
+    }
+}
+
+/// A character as it stands in the chat line once typed: a Latin letter or mark Shift-JIS lacks becomes its row 85
+/// pair (`typed_latin`), kept as a PAIR_BASE char, so the line as drawn by the game's font, its length in bytes,
+/// our echo and the packet all hold the pair. Retail makes the pair at the key: FUN_101b7de0 passes the typed byte
+/// to the host's conversion, checks the line's room against the converted length and inserts the result
+/// (FUN_101b61f0). Not for a Japanese client (the Japanese PlayOnline does not convert), where the character stays
+/// as it is.
+pub fn typed_char(c: char) -> char {
+    if (c as u32) < 0x80 || super::lang::client() == super::items::Lang::Ja {
+        return c;
+    }
+    let mut buf = [0u8; 4];
+    if !encoding_rs::SHIFT_JIS.encode(c.encode_utf8(&mut buf)).2 {
+        return c;
+    }
+    typed_latin(c).and_then(|p| char::from_u32(PAIR_BASE + ((p[0] as u32) << 8 | p[1] as u32))).unwrap_or(c)
+}
+
+/// `typed_char` over a text put into the chat line.
+pub fn typed_text(text: &str) -> String {
+    text.chars().map(typed_char).collect()
+}
+
+/// The chat line's text for what is not the game's (a mod, the clipboard): the Latin pairs of `latin_pair` back as
+/// their letters, everything else (phrase blocks, other pairs) as it is. Ours, not retail's.
+pub fn latin_text(text: &str) -> String {
+    text.chars()
+        .map(|c| match c as u32 {
+            p @ (0xF8500..=0xF85FF | 0xF8800..=0xF8880) => latin_pair(p - PAIR_BASE).unwrap_or(c),
+            _ => c,
+        })
+        .collect()
+}
+
+/// The game's glyphs as Unicode, for faces that lack them (the modern interface's) and for the text a mod is given.
+/// Ours, not retail's (retail draws every pair with its own font): the curly quotes (0x87B2 / 0x87B3) and the Latin
+/// letters and marks of `latin_pair` (the apostrophe 0x8552, German's marks 0x8544 / 0x8553, the accented letters);
+/// the other private-use characters (gaiji, the pairs Shift-JIS lacks that are not in that list, the in-line colour
 /// codes and phrase bytes kept in plane 16) are left out.
 pub fn plain_char(c: char) -> Option<char> {
     match c as u32 {
-        0xF8552 => Some('\u{2019}'),
         0xF87B2 => Some('\u{201C}'),
         0xF87B3 => Some('\u{201D}'),
-        // German's quotation marks (german_quotes, 85 44 / 85 53; inf: „ and “, the glyphs not checked).
-        0xF8544 => Some('\u{201E}'),
-        0xF8553 => Some('\u{201C}'),
+        p @ (0xF8500..=0xF85FF | 0xF8800..=0xF8880) => latin_pair(p - PAIR_BASE),
         // Full-width forms (Shift-JIS 81 xx: Kupipi's "pre～sent") as their ASCII, the ideographic space as a space.
         0xFF01..=0xFF5E => char::from_u32(c as u32 - 0xFEE0),
         0x3000 => Some(' '),
@@ -752,6 +836,94 @@ mod tests {
             assert_eq!(plain(&d), ch.to_string(), "{pair:02X?}");
         }
         assert_eq!(plain(&decode_sjis(&[0x87, 0xB2])), "\u{201C}");
+    }
+
+    /// A typed Latin letter is the row 85 pair retail's host conversion makes of its Windows-1252 byte, and what
+    /// it makes reads back as the letter.
+    #[test]
+    fn typed_latin_pairs() {
+        for (c, pair) in [
+            ('é', [0x85u8, 0xC8]),
+            ('ü', [0x85, 0xDB]),
+            ('ß', [0x85, 0xBE]),
+            ('ñ', [0x85, 0xD0]),
+            ('œ', [0x85, 0x5C]),
+            ('€', [0x85, 0x40]),
+            ('¿', [0x85, 0x80]),
+            ('À', [0x85, 0x9F]),
+            ('ÿ', [0x85, 0xDE]),
+        ] {
+            assert_eq!(typed_latin(c), Some(pair), "{c}");
+            assert_eq!(plain(&decode_sjis(&pair)), c.to_string(), "{c}");
+        }
+        for c in ['e', '?', 'あ', 'ő', '\u{81}', '☃'] {
+            assert_eq!(typed_latin(c), None, "{c:?}");
+        }
+    }
+
+    /// A typed letter stands in the chat line as its pair: two bytes for the line's length and the game's font, and
+    /// its letter again for a mod or the clipboard. (The language is the process's own, English unless set.)
+    #[test]
+    fn typed_text_is_the_pair() {
+        let line = typed_text("caf\u{e9} \u{3042}\u{151}?");
+        assert_eq!(encode_sjis(&line), b"caf\x85\xc8 \x82\xa0??");
+        assert_eq!(line.chars().count(), 8);
+        assert_eq!(plain(&line), "caf\u{e9} \u{3042}\u{151}?");
+        assert_eq!(latin_text(&line), "caf\u{e9} \u{3042}\u{151}?");
+        // What is a pair already, and a phrase block, pass through both ways.
+        let kept = decode_sjis(b"\x85\xc8\xfd\x02\x02\x01\x01\xfd");
+        assert_eq!(typed_text(&kept), kept);
+        assert_eq!(encode_sjis(&latin_text(&kept)), b"?\xfd\x02\x02\x01\x01\xfd");
+    }
+
+    /// The font's Latin rows reach a mod (and the modern faces) as their letters: the English files' row 88, the
+    /// German and French files' row 85, and the marks at its start. Decoding keeps the bytes for the game's font.
+    #[test]
+    fn latin_pairs_plain() {
+        let p = |raw: &[u8]| plain(&decode_sjis(raw));
+        // English: 88 60..71 (the letters the dialogue files use: a-grave, a-umlaut, c-cedilla, e-grave, e-acute,
+        // n-tilde).
+        assert_eq!(p(b"caf\x88\x69"), "caf\u{e9}");
+        assert_eq!(
+            p(b"Voil\x88\x60 fa\x88\x67ade M\x88\x64rchen bless\x88\x68d jalape\x88\x71os"),
+            "Voilà façade Märchen blessèd jalapeños"
+        );
+        assert_eq!((p(b"\x88\x40"), p(b"\x88\x7e"), p(b"\x88\x80")), ("À".into(), "þ".into(), "ÿ".into()));
+        // German and French: 85 9F..DE.
+        assert_eq!(
+            p(b"Besch\x85\xdbtzen F\x85\xc3uste G\x85\xd5ttlich Gro\x85\xbeschwert \x85\xbbber"),
+            "Beschützen Fäuste Göttlich Großschwert Über"
+        );
+        assert_eq!(
+            p(b"voil\x85\xbf t\x85\xc9te fr\x85\xc7re re\x85\xc6u o\x85\xd8 \x85\xa6a \x85\xa8t\x85\xc8"),
+            "voilà tête frère reçu où Ça Été"
+        );
+        assert_eq!((p(b"\x85\x9f"), p(b"\x85\xde")), ("À".into(), "ÿ".into()));
+        // The marks of 85 40..80: the apostrophe and German's marks as before, French's marks with their no-break
+        // spaces, the oe, the dashes, the degree sign, the inverted question mark.
+        assert_eq!(p(b"Vana\x85\x52diel \x85\x44so\x85\x53"), "Vana\u{2019}diel \u{201e}so\u{201c}");
+        assert_eq!(p(b"\x85\x6b\x85\x60oui\x85\x60\x85\x7b"), "\u{ab}\u{a0}oui\u{a0}\u{bb}");
+        assert_eq!(
+            p(b"\x85\x5cil \x85\x4cil n\x85\x70 1 \x85\x56 2 \x85\x57 3\x85\x45 \x85\x80"),
+            "œil Œil n° 1 – 2 — 3… ¿"
+        );
+        // Cells with no character stay out: Windows-1252's five gaps, the katakana cells, what follows each row.
+        for raw in [
+            b"\x85\x41",
+            b"\x85\x4d",
+            b"\x85\x4f",
+            b"\x85\x50",
+            b"\x85\x5d",
+            b"\x85\x81",
+            b"\x85\x9e",
+            b"\x85\xdf",
+            b"\x88\x81",
+        ] {
+            assert_eq!(p(raw), "", "{raw:02X?}");
+            assert_eq!(encode_sjis(&decode_sjis(raw)), raw, "{raw:02X?}");
+        }
+        // The bytes are still what the game's font is given.
+        assert_eq!(encode_sjis(&decode_sjis(b"caf\x88\x69")), b"caf\x88\x69");
     }
 
     /// Auto-translate blocks and Shift-JIS survive a decode / encode round trip.

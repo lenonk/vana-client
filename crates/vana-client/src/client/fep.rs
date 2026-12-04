@@ -63,7 +63,8 @@ pub(super) fn selection(w: &World) -> Option<(usize, usize)> {
 /// The selection as plain text (phrases written out), for the clipboard.
 pub(super) fn selected_text(w: &World) -> Option<String> {
     let (s, e) = selection(w)?;
-    Some(plain(w, &w.chat_input.chars().skip(s).take(e - s).collect::<String>()))
+    // For the clipboard a typed letter's pair is its letter again (ours).
+    Some(crate::dat::font::latin_text(&plain(w, &w.chat_input.chars().skip(s).take(e - s).collect::<String>())))
 }
 
 /// Removes the selection; false when there is none.
@@ -100,8 +101,12 @@ fn spliced(line: &str, at: usize, text: &str) -> String {
 }
 
 /// Typed or pasted text at the caret (FUN_101abc50): in whole only while the raw and the expanded line stay within
-/// 120 bytes.
+/// 120 bytes. A Latin letter Shift-JIS lacks goes in as retail's typed pair (font::typed_char: FUN_101b7de0 makes
+/// it at the key), so it counts its two bytes here. That the same is done to pasted text and to an IME's result
+/// is ours: FFXiMain never reads the clipboard (no GetClipboardData; FUN_10001cc0 / FUN_10001d20 only write to
+/// it), and FUN_101b80f0, which puts a two-byte character into the line, inserts its two bytes as they are.
 pub(super) fn insert(w: &mut World, text: &str) {
+    let text = &crate::dat::font::typed_text(text);
     // A selection is replaced, when the result fits.
     let (line, at) = match selection(w) {
         Some((s, e)) => (w.chat_input.chars().take(s).chain(w.chat_input.chars().skip(e)).collect(), s),

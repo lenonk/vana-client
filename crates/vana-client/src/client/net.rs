@@ -1569,6 +1569,10 @@ fn chat_bytes(text: &str) -> Vec<u8> {
     let mut buf = [0u8; 4];
     let mut block = Vec::new();
     for ch in text.chars() {
+        // The chat line holds a typed Latin letter as its pair already (fep::insert). Ours, not retail's: text that
+        // never passed the line (a macro's, a mod's) gets the same pair here, in place of the '?' Shift-JIS has
+        // for it. Not for a Japanese client (font::typed_char).
+        let ch = crate::dat::font::typed_char(ch);
         let b = crate::dat::font::encode_sjis(ch.encode_utf8(&mut buf));
         // A phrase is four chars; it goes whole or not at all.
         let cp = ch as u32;
@@ -3060,6 +3064,16 @@ mod tests {
         assert!(!s.hooked(true, 0x032));
         assert_eq!(sub_id(&[0x32, 0x2e, 9]), 0x032);
         assert_eq!(sub_id(&[0x15, 0x01]), 0x115);
+    }
+
+    #[test]
+    fn chat_typed_latin() {
+        // The language is the process's own (English unless set), so only the English case is run here.
+        assert_eq!(chat_bytes("caf\u{e9} \u{fc}ber?"), b"caf\x85\xc8 \x85\xdbber?");
+        // What Shift-JIS has keeps its Shift-JIS bytes; what neither has is still '?'.
+        assert_eq!(chat_bytes("\u{3042}\u{151}"), b"\x82\xa0?");
+        // A pair is not split at the 150-byte cut.
+        assert_eq!(chat_bytes(&format!("{}\u{e9}", "a".repeat(149))).len(), 149);
     }
 
     /// 0x0B6 is 4 × ceil((len + 0x15) / 4) bytes as retail's: 150 bytes of text give 172, and a NUL ends the text

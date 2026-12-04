@@ -755,7 +755,7 @@ The event (a cutscene or NPC conversation) under way, the menu it shows, and its
 
 | Field | Type | Description |
 | --- | --- | --- |
-| `menu.question` | `string` | The menu's question, as the window reads it: the game's curly quotes and full-width forms as ordinary characters, colour codes left out (`Teleport where?(Lower Jeuno)`). |
+| `menu.question` | `string` | The menu's question, as the window reads it: the game's curly quotes, accented letters and full-width forms as ordinary characters, colour codes left out (`Teleport where?(Lower Jeuno)`). |
 | `menu.options` | `string[]` | The options' texts, in order, the same way. |
 | `menu.cursor` | `integer` | The option the cursor is on, from 1. |
 | `text.waiting` | `boolean` | The message waits for a key (Enter, or `actions.advance()`) before it goes on. |

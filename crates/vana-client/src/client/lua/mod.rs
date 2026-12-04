@@ -738,7 +738,8 @@ impl Host {
 
     /// A line the player typed (the chat line or a macro): the only source that may run /lua.
     pub fn type_line(&mut self, line: &str) {
-        self.typed.push((line.to_string(), From::Player));
+        // A mod reads a typed letter as its letter, not as the chat line's pair (font::typed_char).
+        self.typed.push((crate::dat::font::latin_text(line), From::Player));
     }
 
     /// The character's storage file; none in the lobby.
@@ -1729,7 +1730,7 @@ pub(super) fn controls_mods(line: &str) -> bool {
 pub(super) fn run_line(w: &mut World, line: &str, mode: super::textcmd::Mode, from: From) {
     let line = line.trim();
     if line.starts_with('/') && w.lua.takes(line) {
-        w.lua.typed.push((line.to_string(), from));
+        w.lua.typed.push((crate::dat::font::latin_text(line), from));
     } else {
         super::textcmd::run(w, line, mode);
     }
@@ -1895,7 +1896,7 @@ fn apply(w: &mut World, gu: Option<&super::game_ui::GameUi>, op: Op) {
             }
         }
         Op::Line { text, open: true } => {
-            (w.chat_input, w.chat_caret, w.chat_anchor) = (text, None, None);
+            (w.chat_input, w.chat_caret, w.chat_anchor) = (crate::dat::font::typed_text(&text), None, None);
             w.typing = true;
         }
         Op::Line { open: false, .. } => {
@@ -3977,12 +3978,13 @@ pub(super) fn filter_typed(w: &mut World, line: &str) -> Option<String> {
                     return;
                 }
                 vm.st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                let r = f.call::<mlua::Value>(line.as_str());
+                // The filter reads a typed letter as its letter; what it gives back is as typed again.
+                let r = f.call::<mlua::Value>(crate::dat::font::latin_text(&line));
                 vm.st.borrow_mut().deadline = None;
                 match r {
                     Err(e) => vm.error(&e),
                     Ok(mlua::Value::Boolean(false)) => blocked = true,
-                    Ok(mlua::Value::String(t)) => line = t.to_string_lossy(),
+                    Ok(mlua::Value::String(t)) => line = crate::dat::font::typed_text(&t.to_string_lossy()),
                     Ok(_) => {}
                 }
             }
