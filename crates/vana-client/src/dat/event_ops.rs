@@ -332,7 +332,7 @@ pub static OPS: [Option<Op>; 256] = {
         sub_jumps: &[],
         waits: false,
         stop: false,
-        desc: "FUN_100b0470: dialogue \"%s : \" + event-message val@1 (FUN_10094d20 type 1), speaker = event actor name (+0x7c or +0x210); sets DAT_10475800 = 1 (window open)",
+        desc: "FUN_100b2100 (30261102_0): dialogue \"%s : \" + event-message val@1 (FUN_100964a0), speaker = event actor name (+0x7c or +0x210); sets DAT_104893b8 = 1 (a message up) and queues the message (FUN_100ad5e0)",
     });
     t[0x1e] = Some(Op {
         name: "face_actor",
@@ -398,7 +398,7 @@ pub static OPS: [Option<Op>; 256] = {
         sub_jumps: &[],
         waits: true,
         stop: false,
-        desc: "FUN_100b1140: wait until the message window closes (DAT_10475800 0); 2 = cancelled -> abort event (0x05B option 0x40000000)",
+        desc: "FUN_100b2dd0 (30261102_0): wait until no message is up (DAT_104893b8 0); 2 = cancelled -> abort event (0x05B option 0x40000000)",
     });
     t[0x24] = Some(Op {
         name: "choice",
@@ -816,7 +816,7 @@ pub static OPS: [Option<Op>; 256] = {
         sub_jumps: &[],
         waits: false,
         stop: false,
-        desc: "FUN_100b0570: message val@1 without speaker name (FUN_100abc30)",
+        desc: "FUN_100b2200 (30261102_0): message val@1 without speaker name (FUN_100964a0); sets DAT_104893b8 = 1 and queues the message (FUN_100ad660)",
     });
     t[0x49] = Some(Op {
         name: "message_nn",

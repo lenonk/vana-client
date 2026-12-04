@@ -4108,7 +4108,8 @@ fn world_hud(
         }
     }
 
-    paginate(gu, world, logwin::text_width(sw, world.log.cfg.pct));
+    let page_w = logwin::text_width(sw, world.log.cfg.pct);
+    paginate(gu, world, page_w);
     if let Some((tier, flat)) = world.arealist_req.take() {
         arealist::open_event(world, gu, tier, flat);
     }
@@ -4138,6 +4139,15 @@ fn world_hud(
     for l in page_lines {
         world.chat.push_event(l, colour, false, print_mode);
         world.chat.mark_last(1);
+    }
+    // The messages behind a cancelled one: the first page of each, after the cancelled message's own, and no
+    // window (`event::State::cancel_open`). Retail's window is closed by then, so no row is marked as an open page.
+    for m in std::mem::take(&mut world.cancelled_msgs) {
+        let colour = m.mode.and_then(|k| world.battle.as_ref().map(|bt| bt.colour_in(k, &world.game))).unwrap_or(WHITE);
+        let first = pages_of(gu, world, &m, page_w).swap_remove(0);
+        for l in first {
+            world.chat.push_event(l, colour, false, page_mode(m.mode));
+        }
     }
     if world.page_from.is_some() && world.rem_open_at.is_none() {
         world.rem_open_at = Some(world.chat.len());
@@ -6068,21 +6078,25 @@ fn event_window(gu: &mut GameUi, world: &World, sw: f32, sh: f32, tw: f32) -> Op
 /// FUN_10126c60: pages of at most 4 wrapped lines. A page after the first starts at its line with two spaces (not for
 /// mode 0x97) and the colour code that line had; the message's mode decides the indent.
 fn paginate(gu: &GameUi, world: &mut World, tw: f32) {
-    let indent = event::message_ref(world)
-        .and_then(|m| m.mode)
-        .is_some_and(|m| world.battle.as_ref().is_some_and(|bt| bt.indents(m)));
-    let Some(m) = event::message(world) else { return };
+    let Some(m) = event::message_ref(world) else { return };
     if m.pages.as_ref().is_some_and(|(w, _)| *w == tw) {
         return;
     }
-    let pages = cut_pages(
+    let pages = pages_of(gu, world, m, tw);
+    let Some(m) = event::message(world) else { return };
+    m.page = m.page.min(pages.len() - 1);
+    m.pages = Some((tw, pages));
+}
+
+/// A message's pages at the width `tw` (`paginate`): at least one.
+fn pages_of(gu: &GameUi, world: &World, m: &event::Msg, tw: f32) -> Vec<Vec<String>> {
+    let indent = m.mode.is_some_and(|k| world.battle.as_ref().is_some_and(|bt| bt.indents(k)));
+    cut_pages(
         &m.lines.join("\n"),
         m.mode == Some(0x97),
         |t| gu.wrap_spans(t, tw, indent),
         |t| gu.wrap_indent(t, tw, indent),
-    );
-    m.page = m.page.min(pages.len() - 1);
-    m.pages = Some((tw, pages));
+    )
 }
 
 /// FUN_10126c60's cut: `spans` gives the wrapped lines' byte offsets, `wrap` the lines as drawn.
@@ -8375,6 +8389,9 @@ struct World {
     event_pending: Option<Box<event::Waiting>>,
     /// s2c 0x03B lines in the event message queues outside an event (event.rs `loose_*`; FUN_10127ea0 drops them).
     loose_msgs: std::collections::VecDeque<event::Msg>,
+    /// The messages that waited behind a cancelled event message: their first pages go to the log at the next HUD
+    /// pass and they are never shown (`event::State::cancel_open`).
+    cancelled_msgs: Vec<event::Msg>,
     /// Scheduler tasks, cutscene camera and screen fades (they outlive the event), and the camera drawn last.
     screen: event::Screen,
     last_camera: Option<Camera>,
@@ -11064,6 +11081,7 @@ impl App {
                             event: None,
                             event_pending: None,
                             loose_msgs: Default::default(),
+                            cancelled_msgs: Vec::new(),
                             screen: Default::default(),
                             last_camera: None,
                             sunshadow_diag: String::new(),

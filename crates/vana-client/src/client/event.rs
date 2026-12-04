@@ -13,7 +13,7 @@ use crate::dat::title::{Key, Title, focal_of, fov_y, sample_from};
 use crate::event_vm::{Arg, Busy, Effect, Host, PLAYER, Packet, Runtime, Start};
 use crate::render::Camera;
 use glam::{Mat4, Vec3};
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -510,6 +510,13 @@ impl Msg {
     }
 }
 
+/// A message the script made while another was still up, with the mouth its speaker moves once it shows (the
+/// actor and the text's length).
+struct Queued {
+    msg: Msg,
+    mouth: Option<(u32, usize)>,
+}
+
 /// The open choice menu (op 0x24): options are (index in the message, text).
 pub struct Choice {
     pub question: String,
@@ -583,6 +590,13 @@ impl Input {
 pub struct State {
     pub start: EventStart,
     pub msg: Option<Msg>,
+    /// The messages made while `msg` was up, oldest first: each shows when the one before it closes. Retail's
+    /// message ops (0x1d FUN_100b2100, 0x48 FUN_100b2200) do not replace a message: FUN_100ad5e0 / FUN_100ad660 make
+    /// a new one and FUN_100c3300 -> FUN_100c3260 puts it at the tail of a list (head / tail at DAT_1048b4a8, next
+    /// +0x5c, prev +0x60), which FUN_100c33d0 walks from the head (FUN_10096640 -> FUN_10093e30), handing each
+    /// entry on and taking it off the list (FUN_100c3480, FUN_100c3290). One queue of whole messages is ours:
+    /// retail has that list and then the windows' own.
+    queued: VecDeque<Queued>,
     pub choice: Option<Choice>,
     /// Op 0xb4 6's auto-pick (DAT_104886f4): 1 the open or next choice takes its cursor's option, 2 every choice.
     pub auto_pick: u8,
@@ -704,12 +718,58 @@ pub struct Waiting {
 }
 
 impl State {
+    /// A message from the script: it shows now, or after the ones already waiting. Returns the mouth to start when
+    /// it shows now.
+    fn say(&mut self, msg: Msg, mouth: Option<(u32, usize)>) -> Option<(u32, usize)> {
+        if self.msg.is_some() {
+            self.queued.push_back(Queued { msg, mouth });
+            return None;
+        }
+        self.msg = Some(msg);
+        mouth
+    }
+
+    /// The open message is over: the oldest waiting one takes its place. Returns the mouth to start.
+    fn next_msg(&mut self) -> Option<(u32, usize)> {
+        let q = self.queued.pop_front();
+        let (msg, mouth) = q.map_or((None, None), |q| (Some(q.msg), q.mouth));
+        self.msg = msg;
+        mouth
+    }
+
+    /// The open message was cancelled: it is gone, and so are the ones waiting behind it, which are returned for
+    /// the log (`World::cancelled_msgs`: the first page of each is written there and none is shown).
+    ///
+    /// Retail's cancel (FUN_10138030 on key 6 while DAT_10486c20 is 1) empties the window's whole list
+    /// (FUN_10127e90, which closes the window) and sets DAT_104893b8 = 2. Every entry handed to the window had its
+    /// first page written to the log at the hand-over (FUN_10128050 -> FUN_10137a70), so a cancel leaves those
+    /// first pages in the log and shows nothing more. Ours has one message in the window at a time, so the ones
+    /// behind it have not been logged yet: their first pages are written at the cancel instead, which gives the
+    /// log retail's lines in retail's order.
+    ///
+    /// Not reproduced: an entry retail has not handed over yet when the key comes (made within the last frames;
+    /// FUN_100c3480 arms an entry on one call and hands it over on a later one) stays in the DAT_1048b4a8 list and
+    /// is handed over after the event, all its pages shown. Ours logs its first page like the others'.
+    fn cancel_open(&mut self) -> Vec<Msg> {
+        self.msg = None;
+        self.auto_advance = false;
+        self.queued.drain(..).map(|q| q.msg).collect()
+    }
+
+    /// At the event's end: the messages none of whose pages has reached the log, oldest first. The open one is
+    /// among them when the event ended in the tick that made it.
+    fn unshown(&mut self) -> Vec<Msg> {
+        let open = self.msg.take().filter(|m| m.logged == 0);
+        open.into_iter().chain(self.queued.drain(..).map(|q| q.msg)).collect()
+    }
+
     fn new(start: EventStart) -> Self {
         // 0x100952e7..0x1009531f: a zone-in event with Mode bit 0x80 starts in cinema mode at (0, 0).
         let cinema = start.login && start.mode & 0x80 != 0;
         State {
             start,
             msg: None,
+            queued: VecDeque::new(),
             choice: None,
             auto_pick: 0,
             auto_advance: false,
@@ -1004,16 +1064,12 @@ impl Host for LiveHost<'_> {
                     self.st.place_on = true;
                     self.st.place = self.st.code_xy;
                 }
-                // FUN_100c14d0 -> FUN_10086710: the speaker's mouth moves (chars + 20) / 20 times.
-                if let Some(s) = speaker.filter(|_| op != 0x48) {
-                    let id = self.wid(s);
-                    if let Some(a) = self.w.actors.get_mut(&id) {
-                        a.mouth = Some(super::actmotion::Mouth::new(text.chars().count()));
-                    }
-                }
+                // FUN_100c14d0 -> FUN_10086710: the speaker's mouth moves (chars + 20) / 20 times. Ours: once its
+                // message shows, since a waiting message's mouth would be stopped by the close of the one before it.
+                let mouth = speaker.filter(|_| op != 0x48).map(|s| (self.wid(s), text.chars().count()));
                 let lines = text.split('\n').map(str::to_string).collect();
                 // Inferred: a 7f 34 / 7f 38 wait closes the line by itself, even before a 7f 31.
-                self.st.msg = Some(Msg {
+                let msg = Msg {
                     id,
                     prompt: prompt && wait.is_none(),
                     wait: wait.unwrap_or(0) as f32,
@@ -1024,7 +1080,10 @@ impl Host for LiveHost<'_> {
                     logged: 0,
                     mode,
                     actor: None,
-                });
+                };
+                // A message still up keeps its window: this one waits behind it (`State::queued`).
+                let mouth = self.st.say(msg, mouth);
+                start_mouth(self.w, mouth);
             }
             Effect::Choice { question, options, cursor, .. } => {
                 static SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -2872,12 +2931,12 @@ pub fn update(w: &mut World, dt: f32) {
         m.open += ticks;
         // A message without 7f 31 closes by itself (after its 7f 34 / 7f 38 wait).
         if !m.waits_key() && m.open >= m.wait.max(1.0) {
-            live.rt.close_message();
-            close_msg(&mut live.st, w);
+            close_msg(&mut live.st, &mut live.rt, w);
         }
     }
-    // FUN_10136cd0: under the auto-advance the rem sends message 5 every frame: each waiting page goes on (SE 0015);
-    // the message's close clears it (FUN_10136ab0).
+    // FUN_101380d0 (the message window's update): under the auto-advance (the window's +0x60, set by op 0xb4 5) it
+    // sends itself message 5 every update, so each waiting page goes on (SE 0015). The window's close clears it
+    // (FUN_10137eb0 -> FUN_10137900), which is when its list has emptied or the event ends: `close_msg`.
     if live.st.auto_advance
         && let Some(m) = live.st.msg.as_mut().filter(|m| m.waits_key())
     {
@@ -2886,8 +2945,7 @@ pub fn update(w: &mut World, dt: f32) {
             m.page += 1;
             m.open = 0.0;
         } else {
-            live.rt.close_message();
-            close_msg(&mut live.st, w);
+            close_msg(&mut live.st, &mut live.rt, w);
         }
     }
     // FUN_1014e3e0: a choice under the auto-pick (a timer ran out) takes its cursor's option, with no sound.
@@ -2945,12 +3003,30 @@ pub fn update(w: &mut World, dt: f32) {
     w.event = Some(live);
 }
 
-/// The message window closed: its speaker's mouth stops (FUN_100b2dd0 on 0x23: the countdown +0x14e zeroed and
-/// FUN_100ce160's fade of the mouth region).
-fn close_msg(st: &mut State, w: &mut World) {
-    (st.msg, st.auto_advance) = (None, false);
+/// The open message is over: its speaker's mouth stops (FUN_100b2dd0 on 0x23: the countdown +0x14e zeroed and
+/// FUN_100ce160's fade of the mouth region), and the oldest waiting message takes the window. The script's 0x23
+/// goes on only when none is left: FUN_100b2dd0 yields while DAT_104893b8 is 1, and FUN_10127e00, which takes
+/// one entry off a log window's list, zeroes it only once that list is empty.
+fn close_msg(st: &mut State, rt: &mut Runtime, w: &mut World) {
     for a in w.actors.values_mut().filter(|a| a.mouth.is_some()) {
         a.mouth_off();
+    }
+    let mouth = st.next_msg();
+    start_mouth(w, mouth);
+    if st.msg.is_none() {
+        // The window closes with its last message, and the auto-advance with the window (FUN_10137900 from the
+        // close FUN_10137eb0): it holds over the messages that wait behind one another.
+        st.auto_advance = false;
+        rt.close_message();
+    }
+}
+
+/// A shown message's speaker starts talking: `mouth` is the actor and the text's length.
+fn start_mouth(w: &mut World, mouth: Option<(u32, usize)>) {
+    if let Some((id, chars)) = mouth
+        && let Some(a) = w.actors.get_mut(&id)
+    {
+        a.mouth = Some(super::actmotion::Mouth::new(chars));
     }
 }
 
@@ -3088,7 +3164,7 @@ fn left_hidden(
     bound.iter().filter(|&&id| id != me && reserved(id)).map(|&id| (id, hidden.contains(&id))).collect()
 }
 
-fn finish(w: &mut World, live: Box<Live>, cancelled: bool) {
+fn finish(w: &mut World, mut live: Box<Live>, cancelled: bool) {
     // The mods' event_end (ours, not retail's). `cancelled`: the c2s 0x05B went with option 0x40000000, which retail
     // sends under DAT_104881e4 (FUN_100a0660), or it is our idle ending's.
     w.lua.event_end(live.st.start.event, live.st.start.zone, cancelled);
@@ -3097,6 +3173,14 @@ fn finish(w: &mut World, live: Box<Live>, cancelled: bool) {
     w.credits = None;
     // FUN_100ae3f0 -> FUN_100ae3a0: the event message queues are cancelled (FUN_10127ea0).
     cancel_queues(w);
+    // The messages the script made that never reached the log are still shown, after the event: a script that says
+    // several lines and ends in the same tick (the Ephemeral Moogle's stored counts, zone 280 event 0x445) is read
+    // in full. FUN_100ae3f0 -> FUN_100ae3a0 -> FUN_10129330 empties the two log windows' lists (FUN_10127e90) but
+    // not the list the message ops fill (DAT_1048b4a8): only the zone's teardown FUN_10093b70 frees that one
+    // (FUN_100c3220), and FUN_100c33d0, which hands its entries on, is not the event VM's (FUN_10096640 ->
+    // FUN_10093e30). Ours shows them as the lines the server sends outside an event, under the event's actor.
+    let target = live.st.start.target;
+    w.loose_msgs.extend(live.st.unshown().into_iter().map(|m| Msg { actor: Some(target), ..m }));
     // FUN_100ae3f0 -> FUN_100ba080: op 0x97's gusts back as they were.
     w.wind.restore();
     // FUN_100acf20: first person as it was before the event.
@@ -4295,14 +4379,17 @@ fn key_live(w: &mut World, l: &mut Live, key: egui::Key) {
                     m.page += 1;
                     m.open = 0.0;
                 } else {
-                    l.rt.close_message();
-                    close_msg(&mut l.st, w);
+                    close_msg(&mut l.st, &mut l.rt, w);
                 }
             }
-            // FUN_101323f0 event 6: only while cancellable; otherwise nothing.
+            // FUN_101323f0 event 6: only while cancellable; otherwise nothing. The messages waiting behind this one
+            // are never shown: their first pages go to the log (`State::cancel_open`).
             _ if cancel && allowed => {
                 l.rt.cancel_message();
-                close_msg(&mut l.st, w);
+                for a in w.actors.values_mut().filter(|a| a.mouth.is_some()) {
+                    a.mouth_off();
+                }
+                w.cancelled_msgs.extend(l.st.cancel_open());
                 w.sounds.push(crate::audio::Ui::Cancel as u32);
             }
             _ => {}
@@ -4726,6 +4813,84 @@ pub fn source_line(w: &mut World, source: u16, id: u16, num: [u32; 5], mode: u8,
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn said(id: u32) -> Msg {
+        let lines = vec![format!("line {id}")];
+        Msg { id, prompt: false, wait: 0.0, open: 0.0, lines, pages: None, page: 0, logged: 0, mode: None, actor: None }
+    }
+
+    /// A cancel takes the open message and the ones behind it: none is shown in its place (the next would be up for
+    /// a frame, then lost with the event) and none is left for the event's end. They come back in order, for the log.
+    #[test]
+    fn cancel_takes_the_waiting_messages() {
+        let mut st = State::new(EventStart::default());
+        st.say(said(1), None);
+        st.say(said(2), Some((7, 10)));
+        st.say(said(3), None);
+        assert_eq!(st.cancel_open().iter().map(|m| m.id).collect::<Vec<_>>(), [2, 3]);
+        assert!(st.msg.is_none());
+        assert!(st.unshown().is_empty());
+    }
+
+    /// Messages made while one is up wait behind it and show in the order they were made, each with its own
+    /// speaker's mouth (the Ephemeral Moogle's stored counts, zone 280 event 0x445, were lost: each replaced the last).
+    #[test]
+    fn messages_wait_in_order() {
+        let mut st = State::new(EventStart::default());
+        assert_eq!(st.say(said(1), Some((7, 10))), Some((7, 10)));
+        assert_eq!(st.say(said(2), None), None);
+        assert_eq!(st.say(said(3), Some((9, 30))), None);
+        assert_eq!(st.msg.as_ref().map(|m| m.id), Some(1));
+        assert_eq!(st.next_msg(), None);
+        assert_eq!(st.msg.as_ref().map(|m| m.id), Some(2));
+        assert_eq!(st.next_msg(), Some((9, 30)));
+        assert_eq!(st.msg.as_ref().map(|m| m.id), Some(3));
+        assert_eq!(st.next_msg(), None);
+        assert!(st.msg.is_none());
+    }
+
+    /// Three op 0x48 lines and the event's end in one script, no wait between them: every line is made, and at the
+    /// end the ones the log has not had are handed on in order. A message one of whose pages was logged ends with
+    /// the event.
+    #[test]
+    fn unwaited_lines_outlive_the_event() {
+        // Entry 0xffff (run as the event loads) ends at once; the event's own entry is the three lines.
+        let code = vec![0x00, 0x48, 0x00, 0x80, 0x48, 0x01, 0x80, 0x48, 0x02, 0x80, 0x21, 0x00];
+        let actor = 0x0111_808e;
+        let run = |logged: usize| {
+            let blocks = vec![Block {
+                actor,
+                events: vec![(0xffff, 0), (1, 1)],
+                consts: vec![8808, 8809, 8810],
+                code: code.clone(),
+            }];
+            let mut host = crate::event_vm::Scripted::new(&[]);
+            let start = Start { zone: 280, event: 1, target: actor, ..Default::default() };
+            let mut rt = Runtime::start(blocks, None, start, Default::default(), &mut host);
+            let mut st = State::new(EventStart::default());
+            let mut seen = 0;
+            for _ in 0..60 {
+                rt.tick(&mut host, 1.0);
+                for e in &host.log[seen..] {
+                    if let Effect::Message { id, .. } = e {
+                        st.say(said(*id), None);
+                    }
+                }
+                seen = host.log.len();
+                // The HUD's pass after the tick: the open message's page goes to the log.
+                if let Some(m) = &mut st.msg {
+                    m.logged = logged;
+                }
+                if rt.done() {
+                    break;
+                }
+            }
+            assert!(rt.done());
+            st.unshown().iter().map(|m| m.id).collect::<Vec<_>>()
+        };
+        assert_eq!(run(0), [8808, 8809, 8810]);
+        assert_eq!(run(1), [8809, 8810]);
+    }
 
     /// FUN_100983f0's bound-actor gate on c2s 0x015 (the lock is `SelfState::locked`).
     #[test]
