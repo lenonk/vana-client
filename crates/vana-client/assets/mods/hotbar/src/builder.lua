@@ -270,19 +270,33 @@ function M.self_only(kind, name)
   return false
 end
 
--- Choices matching `query`, at most MAX_RESULTS (`more` when cut). With `list`, that opener's rows in game order;
--- else openers and plain rows, plus every list's rows when searching.
+-- Choices matching `query` (commas separate terms; any one matching is enough), at most MAX_RESULTS (`more` when
+-- cut). With `list`, that opener's rows in game order; else openers and plain rows, plus every list's rows when
+-- searching.
 function M.find(kind, query, list)
-  local q = tostring(query or ""):lower():gsub("^%s+", ""):gsub("%s+$", "")
+  local terms = {}
+  for part in tostring(query or ""):lower():gmatch("[^,]+") do
+    local term = part:gsub("^%s+", ""):gsub("%s+$", "")
+    if term ~= "" then terms[#terms + 1] = term end
+  end
+  local function matches(e)
+    if #terms == 0 then return true end
+    for _, term in ipairs(terms) do
+      if e.name:lower():find(term, 1, true) or (e.search and e.search:lower():find(term, 1, true)) then
+        return true
+      end
+    end
+    return false
+  end
   local found = {}
   for _, e in ipairs(all_of(kind)) do
     local here
     if list then
       here = e.kind == list and not e.list
     else
-      here = q ~= "" or not e.under
+      here = #terms > 0 or not e.under
     end
-    if here and (q == "" or e.name:lower():find(q, 1, true) or (e.search and e.search:lower():find(q, 1, true))) then
+    if here and matches(e) then
       found[#found + 1] = e
     end
   end

@@ -476,12 +476,48 @@ local function target_choices()
   return choices
 end
 
-local GROUP_TIP = "One slot for all of them: pressing it opens a list over it to pick one (Up / Down, Enter)."
-local UNGROUP_TIP = "Undoes the group: the slot holds one action again, picked from the results."
+local GROUP_TIP = "A group is one slot that opens a list to pick from. Make a Group of These takes everything shown; "
+  .. "Pick for a Group starts empty, then click the ones you want."
+local PICKING_TIP = "Click a result to add it to the group or take it out. Add All Shown adds every result. "
+  .. "Ungroup These goes back to one action."
+local IN_GROUP = { 150, 220, 150 }
+local SELECTED = { 255, 210, 110 }
+
+-- The group's own list: its members, with no search and not browsing the choices.
+local function viewing_members(query)
+  return E.group ~= nil and not E.browse and not E.opened and data.trim(query) == ""
+end
+
+local function refresh_group_buttons(query)
+  local items
+  if E.group then
+    items = { "Ungroup These", "Add All Shown", viewing_members(query) and "Show All" or "Show Members" }
+  else
+    items = { "Make a Group of These", "Pick for a Group" }
+  end
+  ui.update(WIN, "grp", { items = items, tip = E.group and PICKING_TIP or GROUP_TIP })
+  -- Order and removal: only over the group's own list.
+  ui.update(WIN, "ord", { hidden = not (E.kind and viewing_members(query) and #E.group > 0) })
+end
+
+-- Where action `name` of `kind` is in the group (nil: not in it).
+local function member_index(kind, name)
+  for i, m in ipairs(E.group or {}) do
+    if m.action and m.action.kind == kind and m.action.name == name then return i end
+  end
+  return nil
+end
+
+local function group_summary()
+  local names = {}
+  for i = 1, math.min(#E.group, 6) do names[i] = E.group[i].name end
+  local more = #E.group > 6 and (" +%d more"):format(#E.group - 6) or ""
+  return #E.group == 0 and "Group is empty." or ("In group (%d): %s%s"):format(#E.group,
+    table.concat(names, ", "), more)
+end
 
 local function refresh_choice()
-  ui.update(WIN, "grp", { items = { E.group and "Ungroup These" or "Make a Group of These" },
-    tip = E.group and UNGROUP_TIP or GROUP_TIP })
+  refresh_group_buttons(ui.get(WIN, "q").text)
   ui.update(WIN, "btype", { at = builder.type_index(E.kind) })
   local labels, at = {}, 1
   for i, c in ipairs(target_choices()) do
@@ -493,10 +529,13 @@ local function refresh_choice()
   for _, id in ipairs({ "q", "found", "fcount", "grp", "target" }) do
     ui.update(WIN, id, { hidden = not E.kind })
   end
+  -- Commands in a group keep their own targets (set_target passes them over).
+  if E.group and E.kind == "cmd" then ui.update(WIN, "target", { hidden = true }) end
   ui.update(WIN, "extra", { hidden = E.kind ~= nil })
 end
 
-local function refresh_results(query)
+-- `at`: the row to stay on (default the first).
+local function refresh_results(query, at)
   local t = type_def()
   ui.update(WIN, "q", { label = t.search })
   ui.update(WIN, "found", { columns = builder.columns(E.kind) })
@@ -506,19 +545,23 @@ local function refresh_results(query)
     ui.update(WIN, "fcount", { text = "" })
     return
   end
-  -- A group with no search lists its members; a click removes one.
-  if E.group and data.trim(query) == "" and not E.opened then
+  if E.group then refresh_group_buttons(query) end
+  -- A group with no search lists its members in order; a click chooses one to move or remove.
+  if viewing_members(query) then
     E.results = {}
     local rows = {}
+    if E.sel then E.sel = #E.group > 0 and math.min(E.sel, #E.group) or nil end
     for k, m in ipairs(E.group) do
       local a = actions.of({ lines = { data.command(m.action) or "" }, action = m.action })
       E.results[k] = { member = k }
       local icon = a and { kind = a.kind, id = a.id } or nil
-      rows[k] = { m.name, "", "", icon = icon, hover = tooltip.action(icon, m.name) }
+      rows[k] = { ("%d.  %s"):format(k, m.name), "", "", icon = icon, hover = tooltip.action(icon, m.name),
+        colour = k == E.sel and SELECTED or nil }
     end
-    ui.update(WIN, "found", { rows = rows, at = 1 })
-    ui.update(WIN, "fcount", { text = #rows == 0 and "No members yet: search, then click one to add it."
-      or "Its members: click one to take it out. Search to add more." })
+    ui.update(WIN, "found", { rows = rows, at = math.max(1, math.min(at or E.sel or 1, #rows)) })
+    ui.update(WIN, "fcount", { text = #rows == 0 and "No members yet: press Show All or search, then click to add."
+      or E.sel and ("Chosen: %s. Move Up, Move Down or Remove."):format(E.group[E.sel].name)
+      or "Click a member to move or remove it. Show All or search to add more." })
     return
   end
   local found, more = builder.find(E.kind, query, E.opened and E.opened.list)
@@ -531,17 +574,21 @@ local function refresh_results(query)
   for _, e in ipairs(found) do
     E.results[#E.results + 1] = e
     local name = e.list and (e.name .. "  \u{203a}") or e.name
+    local member = not e.list and member_index(E.kind, e.name)
+    -- While building a group, a checkbox before each name (plain characters: the font has no check mark).
+    if E.group and not e.list then name = (member and "[x]  " or "[  ]  ") .. name end
     rows[#rows + 1] = { name, e.cells[1] or "", e.cells[2] or "", icon = e.icon,
-      colour = e.list and { 232, 210, 156 } or nil, tip = e.tip, hover = tooltip.action(e.icon, e.title or e.name, e.tip) }
+      colour = member and IN_GROUP or e.list and { 232, 210, 156 } or nil, tip = e.tip,
+      hover = tooltip.action(e.icon, e.title or e.name, e.tip) }
   end
-  ui.update(WIN, "found", { rows = rows, at = 1 })
+  ui.update(WIN, "found", { rows = rows, at = at or 1 })
   local count = #found == 0 and "Nothing matches." or (more and ("First %d matches."):format(#found)
     or ("%d found."):format(#found))
   if E.opened then
     count = ("%s: %s Back returns to the list."):format(E.opened.name, count)
   end
   if E.group then
-    count = count .. " Click one to add it to the group."
+    count = count .. " Click to add or remove. " .. group_summary()
   end
   ui.update(WIN, "fcount", { text = count })
 end
@@ -567,6 +614,7 @@ function open_builder(id, shared)
   E.id = entry and tostring(id) or nil
   E.sticky = E.id ~= nil and data.is_sticky(E.id) or (E.id == nil and shared == true)
   E.kind, E.pick, E.target, E.auto_name, E.opened, E.group = "ma", nil, "t", nil, nil, nil
+  E.browse, E.sel = nil, nil
   local name, extra = "", ""
   if entry then
     name = entry.name or ""
@@ -623,25 +671,28 @@ local function pick(index)
   local e = E.results[index]
   if not e then return end
   if e.member then
-    table.remove(E.group, e.member)
-    refresh_results("")
+    E.sel = e.member
+    refresh_results("", index)
     refresh_choice()
     return
   end
   if e.back or e.list then
+    if E.group then E.browse = true end
     open_list(not e.back and e or nil)
     return
   end
   if E.group then
-    for _, m in ipairs(E.group) do
-      if m.action and m.action.kind == E.kind and m.action.name == e.name then
-        say(e.name .. " is in the group already.")
-        return
-      end
+    local k = member_index(E.kind, e.name)
+    if k then
+      table.remove(E.group, k)
+    else
+      E.group[#E.group + 1] = member_of(e)
+      if #E.group == 1 then E.target = E.group[1].action.target end
     end
-    E.group[#E.group + 1] = member_of(e)
+    -- Stay in the choices, on the row clicked.
+    E.browse = true
+    refresh_results(ui.get(WIN, "q").text, index)
     refresh_choice()
-    say(("%s added (%d in the group)."):format(e.name, #E.group))
     return
   end
   local name = data.trim(ui.get(WIN, "name").text)
@@ -674,18 +725,34 @@ local function set_target(index)
   refresh_choice()
 end
 
+-- The chosen member one place up (-1) or down (1), or out of the group (nil).
+local function change_member(by)
+  local i = E.sel
+  if not (E.group and i and E.group[i]) then
+    say("click a member first.")
+    return
+  end
+  if by then
+    local j = i + by
+    if j < 1 or j > #E.group then return end
+    E.group[i], E.group[j] = E.group[j], E.group[i]
+    E.sel = j
+  else
+    table.remove(E.group, i)
+  end
+  refresh_results("")
+  refresh_choice()
+end
+
 -- Makes the results a group, or a group back into one action.
 local function toggle_group()
   if E.group then
-    E.group = nil
+    E.group, E.browse, E.sel = nil, nil, nil
     refresh_results(ui.get(WIN, "q").text)
     refresh_choice()
     return
   end
-  if not E.kind or E.kind == "cmd" then
-    say("search spells, abilities or items first, then make a group of what is found.")
-    return
-  end
+  if not E.kind then return end
   local members = {}
   for _, e in ipairs(E.results) do
     if not e.back and not e.list and not e.member then members[#members + 1] = member_of(e) end
@@ -699,12 +766,57 @@ local function toggle_group()
   local name = data.trim(ui.get(WIN, "name").text)
   if name == "" or name == E.auto_name then
     local q = data.trim(ui.get(WIN, "q").text)
-    local auto = E.opened and E.opened.name or (q ~= "" and (q:sub(1, 1):upper() .. q:sub(2))) or members[1].name
+    local term = q ~= "" and not q:find(",", 1, true)
+    local auto = E.opened and E.opened.name or (term and (q:sub(1, 1):upper() .. q:sub(2))) or members[1].name
     ui.update(WIN, "name", { text = auto })
     E.auto_name = auto
   end
-  E.opened = nil
+  E.opened, E.browse = nil, nil
   ui.update(WIN, "q", { text = "" })
+  refresh_results("")
+  refresh_choice()
+end
+
+-- An empty group to click members into (the action picked already starts in it).
+local function start_picking()
+  if not E.kind then return end
+  E.group = {}
+  if E.pick then
+    -- A command goes by its title (Disengage), not its line (/attackoff).
+    local c = E.kind == "cmd" and builder.command(E.pick.name)
+    E.group[1] = { name = c and c.title or E.pick.name,
+      action = { kind = E.kind, name = E.pick.name, target = E.target or "" } }
+  end
+  E.pick, E.browse = nil, true
+  refresh_results(ui.get(WIN, "q").text)
+  refresh_choice()
+end
+
+local function add_all_shown()
+  local added = 0
+  for _, e in ipairs(E.results) do
+    if not e.back and not e.list and not e.member and not member_index(E.kind, e.name) then
+      E.group[#E.group + 1] = member_of(e)
+      if #E.group == 1 then E.target = E.group[1].action.target end
+      added = added + 1
+    end
+  end
+  if added == 0 then
+    say("nothing new to add: search, or press Show All.")
+    return
+  end
+  refresh_results(ui.get(WIN, "q").text)
+  refresh_choice()
+end
+
+-- Between the group's members and all the choices.
+local function toggle_view()
+  if viewing_members(ui.get(WIN, "q").text) then
+    E.browse = true
+  else
+    E.browse, E.opened = nil, nil
+    ui.update(WIN, "q", { text = "" })
+  end
   refresh_results("")
   refresh_choice()
 end
@@ -811,11 +923,14 @@ local function spec(drop, build, area)
           tip = "The macro's icon: click to choose one." },
         { type = "input", id = "name", label = "Name", text = "", max = 32,
           tip = "Filled in from what you pick until you type your own." },
-        { type = "input", id = "q", label = "Search", text = "", max = 32, tip = "Part of a name, e.g. cure." },
+        { type = "input", id = "q", label = "Search", text = "", max = 160,
+          tip = "Part of a name, e.g. cure. Commas search for several at once: kupipi, ayame, zeid." },
         { type = "list", id = "found", rows = {}, height = 4, columns = builder.columns("ma"),
           tip = "Enter or click one to build the macro on it." },
         { type = "text", id = "fcount", text = "", dim = true },
-        { type = "buttons", id = "grp", items = { "Make a Group of These" }, tip = GROUP_TIP },
+        { type = "buttons", id = "grp", items = { "Make a Group of These", "Pick for a Group" }, tip = GROUP_TIP },
+        { type = "buttons", id = "ord", items = { "Move Up", "Move Down", "Remove" }, hidden = true,
+          tip = "The group's list opens in this order. Click a member first." },
         { type = drop, id = "target", label = "Target", items = { "<t> Current target" }, at = 1 },
         area == "textarea"
             and { type = "textarea", id = "extra", label = "Lines", text = "", lines = 6, max = 1024,
@@ -921,7 +1036,21 @@ local function define()
           copy_from()
         end
       elseif e.id == "grp" then
-        toggle_group()
+        if e.index == 1 then
+          toggle_group()
+        elseif e.index == 2 then
+          if E.group then add_all_shown() else start_picking() end
+        elseif e.index == 3 and E.group then
+          toggle_view()
+        end
+      elseif e.id == "ord" then
+        if e.index == 1 then
+          change_member(-1)
+        elseif e.index == 2 then
+          change_member(1)
+        else
+          change_member(nil)
+        end
       elseif e.id == "bbar" then
         if e.index == 1 then
           E.sticky = not E.sticky

@@ -1334,7 +1334,7 @@
         },
         {
           "path": "mod.toml",
-          "sha256": "147d396f8dbe896e709af8cc5e56599622d67e701285a0bdf873c9f35786cd54",
+          "sha256": "4b9a05864feff57ff92e037a80e602d80f2d903d70c603ae901ea3c26f2b9173",
           "size": 4415,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/mod.toml"
         },
@@ -1352,8 +1352,8 @@
         },
         {
           "path": "src/builder.lua",
-          "sha256": "9c007accb6f0da8332959f25694b7267a4d87d28da80232e555684adc8d4ae77",
-          "size": 13058,
+          "sha256": "72bb37c52605b9b21e2329e9dd92a39179d339190d27add03c8910573700fc81",
+          "size": 13419,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/builder.lua"
         },
         {
@@ -1394,8 +1394,8 @@
         },
         {
           "path": "src/manager.lua",
-          "sha256": "3da79bc66a61ca95dc8df7e3f2219326668861600feedf00afba78404ddbc60c",
-          "size": 38154,
+          "sha256": "1b882ee63af7002ebe07d6ff10b69ae00c38ade1e0b5f42d4db3e58393e7c882",
+          "size": 42962,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/manager.lua"
         },
         {
@@ -1462,7 +1462,7 @@
       "id": "hotbar",
       "kind": "lua",
       "name": "Hotbars",
-      "version": "1.16.3"
+      "version": "1.17.0"
     },
     {
       "authors": [],
