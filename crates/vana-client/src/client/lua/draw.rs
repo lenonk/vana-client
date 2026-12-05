@@ -1,4 +1,4 @@
-//! World-space drawing for mods (docs/lua-mods.md 4.10 "World space"): lines, rings and boxes in world coordinates (as
+//! World-space drawing for mods (docs/lua-mods.md 4.10 "World space"): lines, rings, boxes and quads in world coordinates (as
 //! entity positions are), behind whatever stands in front of them, and world-to-screen for labels.
 
 use super::World;
@@ -13,6 +13,8 @@ pub(super) enum Kind {
     Ring(Vec3, f32, u32, bool),
     /// Centre and size (an axis-aligned wire box).
     Box(Vec3, Vec3),
+    /// Four corners in order around a filled quad, each with its colour (blended across it).
+    Quad([Vec3; 4], [[u8; 4]; 4]),
     /// Text at a point, drawn with the HUD (centred, behind what stands in front).
     Text {
         at: Vec3,
@@ -142,6 +144,29 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
         })?,
     )?;
     t.set(
+        "quad",
+        lua.create_function(|lua, (id, s): (String, Table)| {
+            let corners: Vec<Value> = s
+                .get::<Option<Table>>("corners")?
+                .ok_or_else(|| mlua::Error::runtime("a quad's corners are four points"))?
+                .sequence_values()
+                .collect::<mlua::Result<_>>()?;
+            let [a, b, c, d] = <[Value; 4]>::try_from(corners)
+                .map_err(|_| mlua::Error::runtime("a quad's corners are four points"))?
+                .map(vec3);
+            let base = colour(&s)?;
+            let mut colours = [base; 4];
+            if let Some(t) = s.get::<Option<Table>>("colours")? {
+                for (k, c) in colours.iter_mut().enumerate() {
+                    if let Some(v) = super::hud::colour(t.get(k + 1)?)? {
+                        *c = v;
+                    }
+                }
+            }
+            put(lua, id, Kind::Quad([a?, b?, c?, d?], colours), base)
+        })?,
+    )?;
+    t.set(
         "remove",
         lua.create_function(|lua, id: String| {
             super::api::state(lua).borrow_mut().shapes.retain(|x| x.id != id);
@@ -184,6 +209,12 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
     Ok(())
 }
 
+/// A quad as two triangles (0, 1, 2 and 0, 2, 3), each corner with its colour.
+fn quad_triangles(c: [Vec3; 4], cols: [[u8; 4]; 4]) -> [LineVertex; 6] {
+    let q = |k: usize| LineVertex { pos: c[k].to_array(), color: cols[k].map(|x| x as f32 / 255.0) };
+    [q(0), q(1), q(2), q(0), q(2), q(3)]
+}
+
 /// Every running mod's shapes as vertices: [line pairs, triangles].
 pub(super) fn vertices(w: &World) -> [Vec<LineVertex>; 2] {
     let mut out: [Vec<LineVertex>; 2] = [Vec::new(), Vec::new()];
@@ -207,6 +238,7 @@ pub(super) fn vertices(w: &World) -> [Vec<LineVertex>; 2] {
                     }
                 }
                 Kind::Text { .. } | Kind::Image { .. } => {}
+                Kind::Quad(c, cols) => out[1].extend(quad_triangles(c, cols)),
                 Kind::Box(c, size) => {
                     let h = size * 0.5;
                     let corner = |i: u32| {
@@ -314,6 +346,44 @@ pub(super) fn draw_overlay(gu: &mut super::super::game_ui::GameUi, w: &World) {
                 }
                 _ => {}
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// draw.quad keeps its four corners and a colour per corner (colour for the ones not given), drawn as two
+    /// triangles; anything but four points is an error.
+    #[test]
+    fn quad() {
+        use super::super::{api, manifest, vm::Source};
+        let dot = std::path::PathBuf::from(".");
+        let vm = super::super::Vm::new(manifest::Manifest::default(), dot.clone(), Source::Dir(dot)).unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                "draw.quad('q', { corners = { {x = 0, y = 0, z = 0}, {1, 0, 0}, {1, -1, 0}, {0, -1, 0} },
+                   colour = {10, 20, 30, 40}, colours = { {1, 2, 3, 4}, nil, {5, 6, 7, 8} } })",
+            )
+            .exec()
+            .unwrap();
+        let st = vm.st.borrow();
+        let Kind::Quad(c, cols) = st.shapes[0].kind else { panic!("not a quad") };
+        assert_eq!(c[2], Vec3::new(1.0, -1.0, 0.0));
+        assert_eq!(cols, [[1, 2, 3, 4], [10, 20, 30, 40], [5, 6, 7, 8], [10, 20, 30, 40]]);
+        let t = quad_triangles(c, cols);
+        assert_eq!(t.map(|v| v.pos), [c[0], c[1], c[2], c[0], c[2], c[3]].map(|p| p.to_array()));
+        assert_eq!(t[2].color, [5.0 / 255.0, 6.0 / 255.0, 7.0 / 255.0, 8.0 / 255.0]);
+        drop(st);
+        for bad in [
+            "draw.quad('b', {})",
+            "draw.quad('b', { corners = { {0, 0, 0}, {1, 0, 0}, {1, 1, 0} } })",
+            "draw.quad('b', { corners = { {0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}, {0, 0, 1} } })",
+        ] {
+            let e = vm.lua.load(bad).exec().unwrap_err().to_string();
+            assert!(e.contains("four points"), "{bad}: {e}");
         }
     }
 }
