@@ -512,6 +512,74 @@ pub struct Expanded {
     /// `13 0` / `13 1` with the player as message actor 2: the K.O. offer state DAT_10485ff8 = 2 (raise) / 3
     /// (tractor), as s2c 0x0F9 sets it (FUN_10096620 / FUN_10096630).
     pub offer: Option<u8>,
+    /// What the codes put into the text (ours, for the mods' `message` event): the player's name, numbers, and
+    /// item and key item names with their articles. Retail keeps no such record.
+    pub fills: Vec<Fill>,
+}
+
+/// A stretch of an expanded line that a code filled in (ours): bytes `start..end` of `lines[line]`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Fill {
+    /// "player", "number", "item" or "key_item".
+    pub kind: &'static str,
+    pub line: usize,
+    pub start: usize,
+    pub end: usize,
+}
+
+impl Fill {
+    /// What stands for the fill in a template.
+    pub fn token(&self) -> &'static str {
+        match self.kind {
+            "player" => "<player>",
+            "number" => "<number>",
+            "item" => "<item>",
+            _ => "<key item>",
+        }
+    }
+}
+
+impl Expanded {
+    /// The lines with each fill replaced by its token ("procure <item> from..."): the same for whatever the
+    /// server put in the slots. None when nothing was filled in.
+    pub fn template(&self) -> Option<Vec<Vec<u8>>> {
+        if self.fills.is_empty() {
+            return None;
+        }
+        let mut out = self.lines.clone();
+        // From the end of each line, so the earlier stretches keep their places; one that no longer fits its line
+        // or runs into the one after it is left as text.
+        let mut fills = self.fills.clone();
+        fills.sort_by_key(|f| (f.line, std::cmp::Reverse(f.start)));
+        let mut limit: Option<(usize, usize)> = None;
+        for f in fills {
+            let Some(line) = out.get_mut(f.line) else { continue };
+            let top = limit.filter(|l| l.0 == f.line).map_or(line.len(), |l| l.1);
+            if f.start <= f.end && f.end <= top {
+                line.splice(f.start..f.end, f.token().bytes());
+                limit = Some((f.line, f.start));
+            }
+        }
+        Some(out)
+    }
+
+    /// Each fill's kind and the bytes it put in, in the order of the text.
+    pub fn filled(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let mut fills = self.fills.clone();
+        fills.sort_by_key(|f| (f.line, f.start));
+        fills.iter().filter_map(|f| Some((f.kind, self.lines.get(f.line)?.get(f.start..f.end)?.to_vec()))).collect()
+    }
+}
+
+/// What a 0x01 grammar block of this kind fills in, for [`Fill`]: a count, an item, a key item; None for the rest
+/// (places, titles, weather, objectives), which a template leaves as text.
+fn grammar_fill(kind: u8) -> Option<&'static str> {
+    match kind {
+        0x03 | 0x04 => Some("number"),
+        0x20..=0x2a => Some("item"),
+        0x30..=0x36 | 0x42..=0x45 => Some("key_item"),
+        _ => None,
+    }
 }
 
 /// FUN_100c1650's `17 n` names (0x1035d518, 4 bytes each).
@@ -531,6 +599,14 @@ pub fn expand(s: &[u8], ctx: &Ctx) -> Expanded {
     let mut place = [None; 2];
     let mut mode = None;
     let mut pending: Pending = None;
+    let mut fills: Vec<Fill> = Vec::new();
+    // A fill from where the last line stood before the code to where it stands now.
+    let filled = |fills: &mut Vec<Fill>, lines: &[Vec<u8>], kind: &'static str, start: usize| {
+        let (line, end) = (lines.len() - 1, lines.last().map_or(0, Vec::len));
+        if end > start {
+            fills.push(Fill { kind, line, start, end });
+        }
+    };
     // `7f 80 n` (FUN_100bf790 case 0x80 -> expander +0xc): the next name's first letter in upper case for n = 1
     // (FUN_100c0c40); the next grammar block or name clears it.
     let mut cap: Option<(usize, usize)> = None;
@@ -571,7 +647,9 @@ pub fn expand(s: &[u8], ctx: &Ctx) -> Expanded {
                 1
             }
             0x08 => {
+                let from = lines.last().map_or(0, Vec::len);
                 push(&mut lines, &encode_sjis(&ctx.player));
+                filled(&mut fills, &lines, "player", from);
                 1
             }
             0x09 => {
@@ -579,7 +657,9 @@ pub fn expand(s: &[u8], ctx: &Ctx) -> Expanded {
                 1
             }
             0x0a => {
+                let from = lines.last().map_or(0, Vec::len);
                 push(&mut lines, ctx.num_at(a).unwrap_or(0).to_string().as_bytes());
+                filled(&mut fills, &lines, "number", from);
                 2
             }
             0x0b => {
@@ -611,7 +691,22 @@ pub fn expand(s: &[u8], ctx: &Ctx) -> Expanded {
                         }
                     }
                     Some(&k) => {
+                        // The fill starts where an article waits for this block's name (the pending place, when
+                        // it is on this line), else where the line stood. An item or key item the tables do not
+                        // have (id 0: a slot nobody set) is a fill all the same, an empty one at that place, so
+                        // that a line's template does not depend on what was put in it.
+                        let (line, from) = (lines.len() - 1, lines.last().map_or(0, Vec::len));
+                        let article = pending.filter(|p| p.0 == line).map(|p| p.1);
                         grammar_expand(k, &body[1..], ctx, &mut lines, &mut pending);
+                        match grammar_fill(k) {
+                            Some("number") => filled(&mut fills, &lines, "number", from),
+                            Some(kind) => {
+                                let start = article.map_or(from, |pos| pos.min(from));
+                                let end = lines.last().map_or(0, Vec::len);
+                                fills.push(Fill { kind, line, start, end: end.max(start) });
+                            }
+                            None => {}
+                        }
                         capital(&mut lines, &mut cap);
                     }
                     None => capital(&mut lines, &mut cap),
@@ -655,7 +750,9 @@ pub fn expand(s: &[u8], ctx: &Ctx) -> Expanded {
             }
             // 12 n: work[n] "%d" (separators only for languages 2 / 3, FUN_101c9440).
             0x12 => {
+                let from = lines.last().map_or(0, Vec::len);
                 push(&mut lines, work(a).to_string().as_bytes());
+                filled(&mut fills, &lines, "number", from);
                 2
             }
             0x14 => {
@@ -854,7 +951,7 @@ pub fn expand(s: &[u8], ctx: &Ctx) -> Expanded {
     while lines.len() > 1 && lines.last().is_some_and(|l| l.chunks(2).all(|c| c.len() == 2 && c[0] == 0x1e)) {
         lines.pop();
     }
-    Expanded { lines, prompt, choice, wait, place, mode, sounds, motions, offer }
+    Expanded { lines, prompt, choice, wait, place, mode, sounds, motions, offer, fills }
 }
 
 #[cfg(test)]
@@ -978,6 +1075,49 @@ pub(crate) mod tests {
         };
         assert_eq!(line(6), "6 members of the pugil family.");
         assert_eq!(line(1), "1 member of the pugil family.");
+    }
+
+    /// Ours: the template has a token for the player's name and for a number, and none without a fill.
+    #[test]
+    fn template_names_what_was_filled_in() {
+        let text = |l: &[Vec<u8>]| l.iter().map(|x| crate::dat::font::decode_sjis(x)).collect::<Vec<_>>().join("|");
+        let ctx = Ctx { player: "Lion".into(), num: [3, 0, 0, 0, 0, 0, 0, 0], ..Default::default() };
+        let e = expand(b"Hi \x08, take \x0a\x00.\x07And \x08 again.\x7f\x31", &ctx);
+        assert_eq!(text(&e.lines), "Hi Lion, take 3.|And Lion again.");
+        assert_eq!(text(&e.template().unwrap()), "Hi <player>, take <number>.|And <player> again.");
+        let fills: Vec<(&str, String)> =
+            e.filled().into_iter().map(|(k, b)| (k, crate::dat::font::decode_sjis(&b))).collect();
+        assert_eq!(fills, [("player", "Lion".to_string()), ("number", "3".into()), ("player", "Lion".into())]);
+        assert!(expand(b"Nothing to fill.\x7f\x31", &ctx).template().is_none());
+        // A stretch that no longer fits its line is left as text.
+        let mut odd = expand(b"Hi \x08.", &ctx);
+        odd.fills[0].end = 99;
+        assert_eq!(text(&odd.template().unwrap()), "Hi Lion.");
+    }
+
+    /// Ours: Mhaura 8055 names the plural of the item in num[1]; the template is the same for any item.
+    #[test]
+    fn template_of_an_item_line() {
+        let cfg = crate::config::Config::load();
+        let Ok(index) = crate::dat::DatIndex::open(&cfg.ffxi_dir()) else { return };
+        let Ok(names) = crate::dat::names::Names::load(&index, crate::dat::items::Lang::En) else { return };
+        let d = Dialog::load(&index, 249).unwrap();
+        let ctx =
+            Ctx { num: [0, 9083, 0, 0, 0, 0, 0, 0], names: Some(std::sync::Arc::new(names)), ..Default::default() };
+        let e = expand(&d.raw(8055).unwrap(), &ctx);
+        let line = |l: &[Vec<u8>]| crate::dat::font::plain(&crate::dat::font::decode_sjis(&l.concat()));
+        assert!(line(&e.lines).contains("procure some mandragora dewdrops from"), "{}", line(&e.lines));
+        assert!(line(&e.template().unwrap()).contains("procure some <item> from"), "{}", line(&e.template().unwrap()));
+        assert_eq!(e.fills.len(), 1);
+        assert_eq!(e.fills[0].kind, "item");
+        // With nothing in the slot (item 0, whose name in the table is ".") and with no tables at all (a hole),
+        // the text differs and the template is the same.
+        let none = expand(&d.raw(8055).unwrap(), &Ctx { names: ctx.names.clone(), ..Default::default() });
+        assert!(!line(&none.lines).contains("dewdrops"), "{}", line(&none.lines));
+        assert_eq!(line(&none.template().unwrap()), line(&e.template().unwrap()));
+        let bare = expand(&d.raw(8055).unwrap(), &Ctx::default());
+        assert!(line(&bare.lines).contains("procure some  from"), "{}", line(&bare.lines));
+        assert_eq!(line(&bare.template().unwrap()), line(&e.template().unwrap()));
     }
 
     #[test]

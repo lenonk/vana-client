@@ -3025,6 +3025,62 @@ mod tests {
         assert_eq!(seen, vec!["start 1500 257 17830030", "end 1500 257 true"]);
     }
 
+    /// message / message_end: a handler gets what was said as a table (a missing speaker or event is nil), and the
+    /// same table again with how the message ended.
+    #[test]
+    fn message_and_its_end_reach_the_mods() {
+        let mut host = Host::default();
+        host.started = true;
+        let said = serde_json::json!({
+            "serial": 7, "id": 8317, "zone": 261, "event": 34, "speaker": "Balamor", "speaker_id": 0x0110_51fd,
+            "text": "Cross my heart and hope to die!\u{266a}", "waiting": true, "kind": "event",
+        });
+        let narrated = serde_json::json!({
+            "serial": 8, "id": 12, "zone": 261, "event": null, "speaker": null, "speaker_id": null,
+            "text": "The wind howls.", "waiting": false, "kind": "system",
+        });
+        host.raise("message", vec![said.clone()]);
+        host.raise("message_end", vec![said, "confirm".into()]);
+        host.raise("message", vec![narrated.clone()]);
+        host.raise("message_end", vec![narrated, "timed".into()]);
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .load(
+                r#"
+                SEEN = {}
+                events.on("message", function(m)
+                  SEEN[#SEEN + 1] = ("%d %d %d %s %s %s %s %s: %s"):format(m.serial, m.id, m.zone, tostring(m.event),
+                    tostring(m.speaker), tostring(m.speaker_id), tostring(m.waiting), m.kind, m.text)
+                end)
+                events.on("message_end", function(m, how)
+                  SEEN[#SEEN + 1] = ("end %d %s"):format(m.serial, how)
+                end)
+            "#,
+            )
+            .exec()
+            .unwrap();
+        for (name, args) in std::mem::take(&mut host.events) {
+            let vals: Vec<mlua::Value> = args.iter().map(|a| api::to_lua(&vm.lua, a).unwrap()).collect();
+            vm.emit(name, mlua::MultiValue::from_iter(vals));
+        }
+        let seen: Vec<String> = vm.lua.globals().get("SEEN").unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                "7 8317 261 34 Balamor 17846781 true event: Cross my heart and hope to die!\u{266a}",
+                "end 7 confirm",
+                "8 12 261 nil nil nil false system: The wind howls.",
+                "end 8 timed",
+            ]
+        );
+    }
+
     /// hud.portrait: its actor is wanted once however many show it, a later entity moves it, none is an error.
     #[test]
     fn hud_portraits() {

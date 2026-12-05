@@ -118,7 +118,7 @@ Some things hold for all of them:
 | [Chat](#chat) | [`chat_message`](#chat_message), [`emote`](#emote), [`examined`](#examined) |
 | [Crafting](#crafting) | [`synth_amount`](#synth_amount), [`synth_result`](#synth_result) |
 | [Items](#items) | [`item_add`](#item_add), [`item_remove`](#item_remove), [`item_change`](#item_change) |
-| [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`event_start`](#event_start), [`event_end`](#event_end), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
+| [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`event_start`](#event_start), [`event_end`](#event_end), [`message`](#message), [`message_end`](#message_end), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
 | [Input and UI](#input-and-ui) | [`focus_change`](#focus_change), [`settings_changed`](#settings_changed) |
 | [Network](#network) | [`ipc_message`](#ipc_message), [events from other mods](#events-from-other-mods) |
 
@@ -766,6 +766,63 @@ events.on("event_start", function(id) playing = id end)
 events.on("event_end", function(id, zone, cancelled)
   playing = nil
   if cancelled then log.info("event " .. id .. " was cut short") end
+end)
+```
+
+## `message`
+
+A line of dialogue opens: an event's message, or a line the server sends outside an event's script (an NPC's
+greeting in the log, a line in the message window). It fires once per message, when the message opens, with the
+whole text: not once per page, and not wrapped to the window as [`game.event()`](game.md#gameevent)'s lines are.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `message` | `table` | What was said; see below. |
+
+| Field | Type | Description |
+| --- | --- | --- |
+| `serial` | `integer` | A number of this message alone, to match it with its [`message_end`](#message_end). |
+| `id` | `integer` | The line's id in the zone's dialogue ([`res.zone_text`](res.md#reszone_text)). |
+| `zone` | `integer` | The zone id. |
+| `event` | `integer?` | The id of the event that runs, as `event_start` gave it; nil for a line sent with no event running. |
+| `speaker` | `string?` | The name shown before the line ("Name : "); nil when none is shown (narration, a system line, a speaker with no name). It is the name on screen: an event can rename an actor, and your own lines carry your name. |
+| `speaker_id` | `integer?` | The speaker's entity id ([`game.entity`](game.md#gameentity)); nil when the line has no actor. An event can speak for an actor that is not in the zone. |
+| `text` | `string` | The whole message without the name: every page, its line breaks as `\n`, codes filled in (your name, numbers, items) and colours removed, as a mod's text is elsewhere. |
+| `template` | `string?` | `text` with what the game filled in replaced by tokens: `<player>` for your name, `<number>` for a number, `<item>` and `<key item>` for an item's or key item's name with its article ("procure `<item>` from..."). It is the same whatever was filled in, so it names the line itself: an item slot left empty still has its token. nil when the line has nothing to fill in. |
+| `fills` | `table[]` | What went into each token of `template`, in the text's order: `{kind, text}` with `kind` `"player"`, `"number"`, `"item"` or `"key_item"`. Empty when nothing was filled in. |
+| `waiting` | `boolean` | The message waits for a key on its last page. One that does not closes by itself. |
+| `kind` | `string` | `"event"`: a named line of the event's script. `"npc"`: a named line the server sent (s2c 0x036, 0x02A, 0x027, 0x03B). `"system"`: a line of either sort with no name. |
+
+```lua
+events.on("message", function(m)
+  log.info(("%s says (%d): %s"):format(m.speaker or "(nobody)", m.id, m.text))
+end)
+```
+
+Other names the game fills in (a place, a title, a spell, the weather) stay as text in `template`. A line the server
+sends with its text already made up has none of this.
+
+## `message_end`
+
+The message that [`message`](#message) announced is gone. Each `message` is followed by exactly one `message_end`;
+a line that only goes to the log (it has no window to close) gets its `message_end` at once.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `message` | `table` | The same table `message` gave. |
+| `how` | `string` | `"confirm"`: the player's key, or a mod's [`actions.advance`](actions.md#actionsadvance), took its last page. `"cancel"`: the player cancelled it. `"timed"`: it closed by itself (it waited for no key, it was a log line, or the event's own auto-advance moved it on). An event's message made while another is still up waits behind it and gets its `message` when it shows, so one never takes another's window; a line the script says as the event ends is shown after it, and its `message` and `message_end` then come after `event_end`. `"event_end"`: its event ended, or the game emptied its message queues, with it still up. |
+
+When an event ends with a message up, its `message_end` comes before [`event_end`](#event_end).
+
+```lua
+-- Keep the messages that are up, by serial, and note how each one went.
+local open = {}
+events.on("message", function(m)
+  open[m.serial] = m
+end)
+events.on("message_end", function(m, how)
+  open[m.serial] = nil
+  log.info(("message %d ended: %s"):format(m.id, how))
 end)
 ```
 

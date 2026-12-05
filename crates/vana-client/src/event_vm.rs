@@ -61,6 +61,10 @@ pub enum Effect {
         mode: Option<u8>,
         sounds: Vec<u32>,
         motions: Vec<&'static str>,
+        /// Ours, for the mods' `message` event: the text (without the speaker's name) with what its codes
+        /// filled in replaced by tokens, None when nothing was; and each fill's kind and text.
+        template: Option<String>,
+        fills: Vec<(&'static str, String)>,
     },
     /// A message's `13 n`: the K.O. offer state (2 raise, 3 tractor) as s2c 0x0F9 sets it.
     Offer(u8),
@@ -1196,6 +1200,10 @@ impl Runtime {
         if let Some(o) = e.as_ref().and_then(|e| e.offer) {
             host.effect(Effect::Offer(o));
         }
+        let (template, fills) = e.as_ref().map_or((None, Vec::new()), |e| {
+            let lines = e.template().map(|t| t.iter().map(|l| decode_sjis(l)).collect::<Vec<_>>().join("\n"));
+            (lines, e.filled().into_iter().map(|(kind, bytes)| (kind, decode_sjis(&bytes))).collect())
+        });
         let (wait, place, mode, sounds, motions) = e.map_or((None, [None; 2], None, Vec::new(), Vec::new()), |e| {
             (e.wait, e.place, e.mode, e.sounds, e.motions)
         });
@@ -1206,7 +1214,20 @@ impl Runtime {
         };
         let body = self.vms[v].body;
         self.bodies[body].msg_actor = speaker;
-        host.effect(Effect::Message { op, speaker, id, text, prompt, wait, place, mode, sounds, motions });
+        host.effect(Effect::Message {
+            op,
+            speaker,
+            id,
+            text,
+            prompt,
+            wait,
+            place,
+            mode,
+            sounds,
+            motions,
+            template,
+            fills,
+        });
     }
 
     /// Operands of a generic op from the opcode table.

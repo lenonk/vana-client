@@ -2410,6 +2410,16 @@ pub const EVENTS: &[Event] = &[
         args: &[("id", "integer"), ("zone", "integer"), ("cancelled", "boolean")],
     },
     Event {
+        name: "message",
+        doc: "A line of dialogue opens, in an event or sent by the server outside one: a table with its serial (to match it with message_end), id (in the zone's dialogue), zone, event (nil outside one), speaker (the name shown; nil for none), speaker_id (that entity's id; nil for none), text (the whole message, every page, unwrapped), template (the text with what the game filled in replaced by <player>, <number>, <item> and <key item>; nil when nothing was), fills (each fill's {kind, text}, in order), waiting (it waits for a key) and kind (\"event\", \"npc\" or \"system\").",
+        args: &[("message", "table")],
+    },
+    Event {
+        name: "message_end",
+        doc: "The message that opened is gone: its table again, and how: \"confirm\" (the player's key or a mod's advance), \"cancel\", \"timed\" (it closed by itself) or \"event_end\".",
+        args: &[("message", "table"), ("how", "string")],
+    },
+    Event {
         name: "damage",
         doc: "A damage number: a battle message that puts one up (main and proc records), whatever the chat filters show.",
         args: &[("actor", "integer"), ("target", "integer"), ("value", "integer"), ("message", "integer")],
