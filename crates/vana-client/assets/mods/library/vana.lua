@@ -728,6 +728,11 @@ function draw.text(id, spec) end
 ---@param spec table 
 function draw.image(id, spec) end
 
+--- Creates or replaces a filled quad: corners (four points {x, y, z} in order around it), colour, colours (one per corner, blended across it; a corner without one takes colour). Seen from both sides, behind what stands in front of it.
+---@param id string 
+---@param spec table 
+function draw.quad(id, spec) end
+
 --- Removes a shape.
 ---@param id string 
 function draw.remove(id) end

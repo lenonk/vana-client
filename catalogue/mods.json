@@ -938,25 +938,25 @@
     },
     {
       "authors": [],
-      "description": "The zone lines around you outlined on the ground, so you can see where a zone ends (the zone line add-ons).",
+      "description": "The zone lines around you outlined on the ground or shown as soft curtains of light, so you can see where a zone ends (the zone line add-ons).",
       "files": [
         {
           "path": "init.lua",
-          "sha256": "7de6c955346bd2faa5787906ccff65e6ec328829676d94a010b0bbf123dc25f4",
-          "size": 1719,
+          "sha256": "6113b8ba280f570c7f281ecd81b25343d8fd4f23e2ea4f7cdbfb3a8505b376fd",
+          "size": 8045,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/exit-markers/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "fc680145db6f46ec289d0954aeca8ddb73fd89ee0c60610fd798ec82bffb259e",
-          "size": 612,
+          "sha256": "d7cb3785b0df7c49d93c2d12b0d528aea8e405da29f8a2e4bc384a2e7e1484a0",
+          "size": 1084,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/exit-markers/mod.toml"
         }
       ],
       "id": "exit-markers",
       "kind": "lua",
       "name": "Exit Markers",
-      "version": "1.0.0"
+      "version": "1.1.0"
     },
     {
       "authors": [],

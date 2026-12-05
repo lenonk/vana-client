@@ -2366,7 +2366,7 @@ fn install_stubs(root: PathBuf) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     /// The repository's mods (assets/mods), each a folder.
@@ -2404,7 +2404,7 @@ mod tests {
     }
 
     /// A mod of the repository loaded from its folder into a fresh VM, the API installed, as the client loads it.
-    fn repo_mod_vm(dir: &Path) -> Vm {
+    pub(super) fn repo_mod_vm(dir: &Path) -> Vm {
         let manifest = manifest::read(dir).unwrap_or_else(|e| panic!("{}: {e:#}", dir.display()));
         let host = Host::default();
         let vm = Vm::new(manifest, dir.to_path_buf(), vm::Source::Dir(dir.to_path_buf())).unwrap();
