@@ -7695,6 +7695,13 @@ struct AreaSwitch {
     home_doors: Option<doors::Doors>,
 }
 
+impl AreaSwitch {
+    /// An event's area is shown, asked for or loading, or the zone's own scene is still set aside for one.
+    fn active(&self) -> bool {
+        self.want.is_some() || self.loading || self.shown.is_some() || self.home.is_some()
+    }
+}
+
 struct World {
     net: NetHandle,
     /// The zone number (NPC names, events, dialogue) and the scene drawn: its map number (the Mog House's in one,
@@ -12342,7 +12349,20 @@ impl App {
                     world.self_moves.clear();
                     // A rest machine starts afresh in the new zone (rest.rs).
                     world.rests.clear();
-                    let current = world.zone == Some(zone) && world.scene == Some(scene);
+                    // Retail loads the zone's area at every zone-in, the one already loaded too: FUN_10094190 calls
+                    // FUN_1018c970 with the map number the 0x00A gave (u16 @0x42, or the one @0xAA on its other
+                    // branch), and FUN_1018cad0 under it frees what is loaded (FUN_1018cbf0) and loads with no test
+                    // for the id (30261102_0). Skipping the load for the zone and scene we already have is ours. It
+                    // must not be taken while an event's area (ops 0x34 / 0x35) stands in for the zone's: an event
+                    // that ended or was released in mid-scene leaves its area up, and the zone-in is what brings
+                    // the zone back.
+                    let swapped = world.area.active();
+                    if swapped {
+                        log::info!("zone-in: an event's area is up; loading zone {zone} again");
+                        // A load still in flight is dropped when it lands (Task::AreaLoaded tests `want`).
+                        world.area.want = None;
+                    }
+                    let current = world.zone == Some(zone) && world.scene == Some(scene) && !swapped;
                     let pending = world.loading == Some(zone) && world.loading_scene == scene;
                     if !current && !pending {
                         world.loading = Some(zone);
@@ -22470,6 +22490,20 @@ pub(crate) fn egui_pass(ctx: &egui::Context, raw: egui::RawInput, ui: impl FnMut
 
 #[cfg(test)]
 mod tests {
+    /// A zone-in into the zone already loaded may keep the scene only while no event area is involved: one shown,
+    /// asked for or loading sends the zone-in through the load, as retail's does every time.
+    #[test]
+    fn event_area_ends_the_same_zone_shortcut() {
+        use super::AreaSwitch;
+        assert!(!AreaSwitch::default().active());
+        assert!(AreaSwitch { shown: Some(584), ..Default::default() }.active());
+        assert!(AreaSwitch { want: Some(584), ..Default::default() }.active());
+        assert!(AreaSwitch { loading: true, ..Default::default() }.active());
+        assert!(AreaSwitch { home: Some((None, None, None, None)), ..Default::default() }.active());
+        // The op's wait having ended says nothing about what is shown.
+        assert!(!AreaSwitch { done: true, ..Default::default() }.active());
+    }
+
     /// The zone-in walk's sends as a retail capture has them after c2s 0x00F: 0x0DB kind 1, 0x112 kind 0, 0x05A; again
     /// at the next zone-in, within the conquest gate's 120 s and with no reply to either request.
     #[test]
