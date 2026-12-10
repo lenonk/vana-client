@@ -689,6 +689,13 @@ pub const FUNCS: &[Func] = &[
         params: &[("id", "string", ""), ("spec", "table", "")],
         ret: "",
     },
+    Func {
+        ns: "draw",
+        name: "quad",
+        doc: "Creates or replaces a filled quad: corners (four points {x, y, z} in order around it), colour, colours (one per corner, blended across it; a corner without one takes colour). Seen from both sides, behind what stands in front of it.",
+        params: &[("id", "string", ""), ("spec", "table", "")],
+        ret: "",
+    },
     Func { ns: "draw", name: "remove", doc: "Removes a shape.", params: &[("id", "string", "")], ret: "" },
     Func { ns: "draw", name: "clear", doc: "Removes every shape of the mod.", params: &[], ret: "" },
     Func {

@@ -1,6 +1,6 @@
 # `draw`
 
-`draw` puts shapes into the 3D world: lines, flat rings, wire boxes, text labels and pictures, all placed in world
+`draw` puts shapes into the 3D world: lines, flat rings, wire boxes, filled quads, text labels and pictures, all placed in world
 coordinates (yalms) exactly as entity positions are, so you can pass an entity's `pos` straight in. Every shape has an
 id you choose; calling a function again with the same id replaces that shape, and a shape stays until you remove it
 with `draw.remove` or `draw.clear`, or the mod unloads. No permission is needed, and the calls work at any time. The
@@ -25,6 +25,7 @@ end)
 | [`draw.line(id, spec)`](#drawline) | Draws a straight line between two world points. |
 | [`draw.ring(id, spec)`](#drawring) | Draws a flat circle, outlined or filled, around a world point. |
 | [`draw.box(id, spec)`](#drawbox) | Draws the edges of an axis-aligned box. |
+| [`draw.quad(id, spec)`](#drawquad) | Draws a filled four-cornered shape, with a colour at each corner. |
 | [`draw.text(id, spec)`](#drawtext) | Draws a text label at a world point. |
 | [`draw.image(id, spec)`](#drawimage) | Draws a PNG from the mod's folder on a flat rectangle in the world. |
 | [`draw.remove(id)`](#drawremove) | Removes one of the mod's shapes. |
@@ -160,6 +161,56 @@ world's x, y and z axes (it cannot be turned).
 local p = game.player().pos
 draw.box("pillar", { at = { x = p.x, y = p.y - 1, z = p.z }, size = { 1, 2, 1 }, colour = { 0, 255, 128 } })
 ```
+
+## `draw.quad`
+
+```lua
+draw.quad(id, spec) -> nothing
+```
+
+Creates a filled shape with four corners, or replaces the shape `id` with it. Each corner can have its own colour, and
+the colours blend smoothly across the shape, so you can make soft gradients (fading `a` to 0 at an edge leaves no hard
+line there). It is seen from both sides and hidden by whatever stands in front of it, pixel by pixel.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `id` | `string` | yes | The shape's name; reusing it replaces the shape. |
+| `spec` | `table` | yes | The corners and colours (below). |
+
+**`spec` fields**
+
+| Field | Type | Default | Description |
+| --- | --- | --- | --- |
+| `corners` | list of 4 points | required | The corners in order around the shape. It is drawn as two triangles (corners 1, 2, 3 and 1, 3, 4), so four corners that are not on one plane bend along the line from corner 1 to corner 3. |
+| `colour` | colour | white | The colour of every corner that `colours` gives none for. |
+| `colours` | list of 4 colours | none | A colour per corner, in the same order as `corners`. |
+
+**Returns** nothing.
+
+**Errors**
+- `a quad's corners are four points` when `corners` is missing or does not hold exactly four entries.
+- `a point is {x, y, z}` when a corner is not a table.
+
+**Example**
+
+```lua
+-- A sheet of light standing on the ground ahead of us: bright at the bottom, clear at the top.
+local p = game.player().pos
+local glow, clear = { 110, 220, 255, 120 }, { 110, 220, 255, 0 }
+draw.quad("sheet", {
+  corners = {
+    { x = p.x - 2, y = p.y, z = p.z + 3 }, { x = p.x + 2, y = p.y, z = p.z + 3 },
+    { x = p.x + 2, y = p.y - 3, z = p.z + 3 }, { x = p.x - 2, y = p.y - 3, z = p.z + 3 },
+  },
+  colours = { glow, glow, clear, clear },
+})
+```
+
+Remember that `y` points down: a smaller `y` is higher.
+
+Older clients have no `draw.quad`; a mod listed in the catalogue checks for it (`if draw.quad then ... end`).
 
 ## `draw.text`
 
