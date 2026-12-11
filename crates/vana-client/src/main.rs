@@ -765,6 +765,16 @@ enum Cmd {
         /// The player's race (1 Hume M .. 8 Galka) for value 0x7f87.
         #[arg(long, default_value_t = 0)]
         race: u8,
+        /// The player's name in the text (default "Player").
+        #[arg(long)]
+        player: Option<String>,
+        /// The player is female (the `[his/her]` forms).
+        #[arg(long)]
+        female: bool,
+        /// Print what was said, a JSON object a line: each message with its speaker's name as shown and its text
+        /// as a mod's `message` event has it, each choice, then the end.
+        #[arg(long)]
+        json: bool,
     },
     /// Decode a .bgw / .spw to WAV: --id N (effect id, or music number with --music) or --file.
     SoundDump {
@@ -1636,11 +1646,12 @@ fn main() -> Result<()> {
             voice::probe(&name, seconds, mic, record, channel, peer)
         }
         Cmd::EventSweep { zones } => event_vm::sweep(&zones),
-        Cmd::EventRun { zone, event, target, choice, param, race } => {
+        Cmd::EventRun { zone, event, target, choice, param, race, player, female, json } => {
             let mut p = [0u32; 8];
             p.iter_mut().zip(param).for_each(|(d, s)| *d = s);
             let c: Vec<Option<u32>> = choice.iter().map(|&c| (c >= 0).then_some(c as u32)).collect();
-            event_vm::run_cli(zone, event as u16, target, p, &c, race)
+            let o = event_vm::RunOptions { choices: &c, race, player, female, json };
+            event_vm::run_cli(zone, event as u16, target, p, o)
         }
         Cmd::ItemDump { lang, key, ids } => itemshot::dump(&lang, key, &ids),
         Cmd::ItemIconShot { ids, out, lang } => itemshot::icon_shot(&ids, &out, &lang),

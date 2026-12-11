@@ -3029,6 +3029,16 @@ pub struct Scripted {
     /// Op 0xb3's request values (None: no result yet) and window.
     pub ranking: Option<[i32; 8]>,
     pub ranking_open: bool,
+    /// The zone's NPC names by id (the client's list). None: an actor is named by its index ("npc011").
+    pub listed: Option<std::collections::HashMap<u32, String>>,
+    /// The names op 0xb5 sub 0 has given since (an empty one is the list's again, as in the client).
+    pub renamed: std::collections::HashMap<u32, String>,
+    /// The player's name (the default: "Player").
+    pub player: String,
+    /// The player is female whatever `race` says (a female race is female without it).
+    pub female: bool,
+    /// The name each message's speaker had when it was said: (the message's place in `log`, the name).
+    pub said: Vec<(usize, String)>,
     running: Vec<(Busy, u32)>,
     seed: u32,
     frame: u32,
@@ -3088,6 +3098,11 @@ impl Scripted {
             time: 0,
             ranking: Some([-1, 0, 0, 0, 0, 0, 0, 0]),
             ranking_open: false,
+            listed: None,
+            renamed: Default::default(),
+            player: "Player".into(),
+            female: false,
+            said: Vec::new(),
             running: Vec::new(),
             seed: 1,
             frame: 0,
@@ -3098,6 +3113,24 @@ impl Scripted {
 impl Host for Scripted {
     fn name_refused(&self, name: &[u8]) -> bool {
         self.refused_names.iter().any(|n| n == name)
+    }
+
+    /// As the client names an actor (client/event.rs `name`): the name an event gave it, else the zone list's.
+    /// Without a list, the index.
+    fn name(&self, actor: u32) -> String {
+        if actor == PLAYER {
+            return self.player.clone();
+        }
+        let Some(listed) = &self.listed else {
+            return format!("npc{:03x}", actor & 0xfff);
+        };
+        let given = self.renamed.get(&actor).filter(|n| !n.is_empty());
+        given.or_else(|| listed.get(&actor)).cloned().unwrap_or_default()
+    }
+
+    /// As the client has it, from the race (client/event.rs `female`), so the `7f 85` forms agree with `male`.
+    fn female(&self) -> bool {
+        self.female || matches!(self.race, 2 | 4 | 6 | 7)
     }
 
     fn game_time(&self) -> u32 {
@@ -3121,7 +3154,7 @@ impl Host for Scripted {
     }
 
     fn male(&self, actor: u32) -> bool {
-        actor == PLAYER && matches!(self.race, 1 | 3 | 5 | 8)
+        actor == PLAYER && !self.female && matches!(self.race, 1 | 3 | 5 | 8)
     }
 
     fn map_ready(&self) -> bool {
@@ -3145,6 +3178,16 @@ impl Host for Scripted {
                 // Files load in a couple of frames; the motion itself plays busy_frames.
                 self.running.push((Busy::MotionLoad { actor: *actor, file: *file }, self.frame + 2));
                 self.running.push((Busy::Playing { actor: *actor, name: name.clone() }, until));
+            }
+            // The event actor's new name (the client: client/event.rs, Effect::Op 0xb5 sub 0).
+            Effect::Op { op: 0xb5, sub: Some(0), actor, args } => {
+                if let Some(Arg::Name(n)) = args.first() {
+                    self.renamed.insert(*actor, n.clone());
+                }
+            }
+            Effect::Message { speaker, .. } => {
+                let name = speaker.map(|s| self.name(s)).unwrap_or_default();
+                self.said.push((self.log.len(), name));
             }
             _ => {}
         }
@@ -3237,20 +3280,71 @@ pub fn run_scripted(rt: &mut Runtime, host: &mut Scripted, max_frames: u32) -> O
     None
 }
 
+/// `event-run --json`: what a headless run said, a JSON object a line (ours, for tools that need a scene's lines
+/// exactly as the client shows them). A message: `kind` "message", `op`, `id` (the text's id in the zone's
+/// dialogue), `speaker_id` and `speaker` (the name shown before it when it was said; null for none) and `text`,
+/// without that name and as a mod's `message` event has it (font::plain), and that event's `template` (null when
+/// nothing was filled in) and `fills`. A choice: `kind` "choice", `id`,
+/// `question`, `options` ([index, text]) and `cursor`. Then `kind` "end" with `finished` and `frames`.
+pub fn said_json(host: &Scripted, frames: Option<u32>) -> Vec<serde_json::Value> {
+    use crate::dat::font::plain;
+    let mut out = Vec::new();
+    for (k, e) in host.log.iter().enumerate() {
+        match e {
+            Effect::Message { op, speaker, id, text, template, fills, .. } => {
+                let name = host.said.iter().find(|(at, _)| *at == k).map_or("", |(_, n)| n.as_str());
+                let body = match speaker {
+                    Some(_) => text.strip_prefix(&format!("{name} : ")).unwrap_or(text),
+                    None => text,
+                };
+                out.push(serde_json::json!({
+                    "kind": "message", "op": op, "id": id,
+                    "speaker_id": speaker.filter(|&s| s != PLAYER),
+                    "speaker": speaker.map(|_| plain(name)),
+                    "text": plain(body),
+                    "template": template.as_deref().map(plain),
+                    "fills": fills.iter().map(|(k, t)| serde_json::json!({ "kind": k, "text": plain(t) })).collect::<Vec<_>>(),
+                }));
+            }
+            Effect::Choice { id, question, options, cursor } => out.push(serde_json::json!({
+                "kind": "choice", "id": id, "question": plain(question),
+                "options": options.iter().map(|(i, t)| serde_json::json!([i, plain(t)])).collect::<Vec<_>>(),
+                "cursor": cursor,
+            })),
+            _ => {}
+        }
+    }
+    out.push(serde_json::json!({ "kind": "end", "finished": frames.is_some(), "frames": frames }));
+    out
+}
+
+/// What `event-run` is asked besides the event: the answers, the player, and how to print.
+pub struct RunOptions<'a> {
+    pub choices: &'a [Option<u32>],
+    pub race: u8,
+    pub player: Option<String>,
+    pub female: bool,
+    pub json: bool,
+}
+
 /// `event-run`: runs one event headless and prints its effects.
-pub fn run_cli(
-    zone: u16,
-    event: u16,
-    target: u32,
-    params: [u32; 8],
-    choices: &[Option<u32>],
-    race: u8,
-) -> anyhow::Result<()> {
+pub fn run_cli(zone: u16, event: u16, target: u32, params: [u32; 8], o: RunOptions) -> anyhow::Result<()> {
+    let (choices, race) = (o.choices, o.race);
+    anyhow::ensure!(!(o.female && matches!(race, 1 | 3 | 5 | 8)), "--female with --race {race}, a male race");
     let index = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir())?;
     let blocks = event::load(&index, zone)?;
     let dialog = Dialog::load(&index, zone).ok();
     let mut host = Scripted::new(choices);
     host.race = race;
+    host.female = o.female;
+    if let Some(p) = o.player {
+        host.player = p;
+    }
+    if o.json {
+        // An unread list would name every speaker wrongly, so no output rather than that.
+        let names = crate::client::read_npc_names(&index, zone);
+        host.listed = Some(anyhow::Context::with_context(names, || format!("zone {zone}'s NPC names"))?);
+    }
     host.sched_ticks = Some(sched_timer(crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir())?));
     let weather = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir())?;
     host.weather = Some(Box::new(move |zone, day| crate::dat::weather::forecast_day(&weather, zone, day)));
@@ -3260,6 +3354,12 @@ pub fn run_cli(
         rt.set_names(std::sync::Arc::new(n));
     }
     let frames = run_scripted(&mut rt, &mut host, 60 * 60 * 20);
+    if o.json {
+        for line in said_json(&host, frames) {
+            println!("{line}");
+        }
+        return Ok(());
+    }
     for e in &host.log {
         println!("{}", describe(e));
     }
@@ -3604,6 +3704,61 @@ mod tests {
             host.log.iter().filter(|e| matches!(e, Effect::Op { op: 0xb5, .. })).map(|e| format!("{e:?}")).collect();
         assert_eq!(seen.len(), 1, "{seen:?}");
         assert!(seen[0].contains("sub: Some(0)") && seen[0].contains("[Name(\"Iroha\")]"), "{}", seen[0]);
+    }
+
+    /// `event-run --json` (ours): a line's speaker is named as shown when it was said, the list's name until op 0xb5
+    /// gives another, and the text comes without that name.
+    #[test]
+    fn said_json_names_the_speaker_as_shown() {
+        let actor: u32 = 0x010e_e1e9;
+        let say = |code: &mut Vec<u8>| {
+            code.push(0x2b);
+            code.extend_from_slice(&actor.to_le_bytes());
+            code.extend_from_slice(&[0x00, 0x80, 0x23]);
+        };
+        // The block's first entry is run as well as the event's own: an empty one, so each line is said once.
+        let mut code = vec![0x00];
+        say(&mut code);
+        code.extend_from_slice(&[0xb4, 0x00, 0x10, 0x00]);
+        code.extend_from_slice(b"???\0\0\0\0\0\0\0\0\0\0\0\0\0");
+        code.extend_from_slice(&[0xb5, 0x00, 0x10, 0x00]);
+        say(&mut code);
+        code.extend_from_slice(&[0x21, 0x00]);
+        let blocks = vec![event::Block { actor, events: vec![(2, 0), (1, 1)], consts: vec![7], code }];
+        let mut host = Scripted::new(&[]);
+        host.listed = Some([(actor, "Iroha".into())].into());
+        let start = Start { zone: 238, event: 1, target: actor, ..Default::default() };
+        let mut rt = Runtime::start(blocks, None, start, Memory::default(), &mut host);
+        let frames = run_scripted(&mut rt, &mut host, 600);
+        let out = said_json(&host, frames);
+        let said: Vec<(&str, &str)> = out
+            .iter()
+            .filter(|v| v["kind"] == "message")
+            .map(|v| (v["speaker"].as_str().unwrap_or("-"), v["text"].as_str().unwrap_or("-")))
+            .collect();
+        assert_eq!(said, [("Iroha", "<message 7>"), ("???", "<message 7>")]);
+        assert_eq!(out[0]["speaker_id"], actor);
+        assert!(out[0]["template"].is_null() && out[0]["fills"] == serde_json::json!([]), "nothing filled in");
+        assert_eq!(out.last().map(|v| (v["kind"].as_str(), v["finished"].as_bool())), Some((Some("end"), Some(true))));
+        // Without a list an actor is named by its index, as the text output has it.
+        assert_eq!(Scripted::new(&[]).name(actor), "npc1e9");
+        // An empty list is still a list: the name the event gave, and none for an actor it has not named.
+        host.listed = Some(Default::default());
+        assert_eq!((host.name(actor).as_str(), host.name(actor + 1).as_str()), ("???", ""));
+    }
+
+    /// The headless player's sex is one thing: the `7f 85` forms (`female`) and the gender bit (`male`) agree.
+    #[test]
+    fn scripted_player_sex_agrees() {
+        let sex = |race: u8, female: bool| {
+            let mut host = Scripted::new(&[]);
+            (host.race, host.female) = (race, female);
+            (host.female(), host.male(PLAYER))
+        };
+        assert_eq!(sex(1, false), (false, true));
+        assert_eq!(sex(2, false), (true, false), "a female race, without --female");
+        assert_eq!(sex(0, true), (true, false), "--female, without a race");
+        assert_eq!(sex(0, false), (false, false), "no race: no gender bit yet, as before");
     }
 
     /// Op 0xb4 sub 2 hands the host the 16-byte string var@2 and val@4 (the target window's event mode); sub 3 closes.

@@ -6626,19 +6626,20 @@ fn near_camera_fade(p: Vec3, eye: Vec3) -> f32 {
 /// Zone NPC names (FUN_10093bd0): file 0x1a40 + zone (0x150db + zone from 256), 0x20-byte records of
 /// name (24 bytes; the client clears +0x18) and u32 server id at +0x1c.
 fn npc_names(index: &DatIndex, zone: u16) -> HashMap<u32, String> {
+    read_npc_names(index, zone).unwrap_or_default()
+}
+
+/// `npc_names`, or why the zone's file could not be read (ours: `event-run --json` fails on it).
+pub(crate) fn read_npc_names(index: &DatIndex, zone: u16) -> anyhow::Result<HashMap<u32, String>> {
     let id = if zone < 0x100 { 0x1a40 + zone as u32 } else { 0x150db + zone as u32 };
-    let Ok(d) = index.read(id) else { return HashMap::new() };
-    d.as_chunks::<0x20>()
-        .0
-        .iter()
-        .filter_map(|r| {
-            let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
-            let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
-            (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
-        })
-        // FUN_1008a930 takes the first record with the id.
-        .rev()
-        .collect()
+    let d = index.read(id)?;
+    let names = d.as_chunks::<0x20>().0.iter().filter_map(|r| {
+        let id = u32::from_le_bytes(r[0x1c..0x20].try_into().ok()?);
+        let name = &r[..r[..0x18].iter().position(|&b| b == 0).unwrap_or(0x18)];
+        (id != 0).then(|| (id, String::from_utf8_lossy(name).into_owned()))
+    });
+    // FUN_1008a930 takes the first record with the id.
+    Ok(names.rev().collect())
 }
 
 /// The modern UI's one-line names get a space after every colon ("Door:House" -> "Door: House"); retail's target
