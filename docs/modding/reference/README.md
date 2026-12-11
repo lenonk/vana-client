@@ -61,7 +61,7 @@ actions.cast(spell, target?) -> nil
 | [draw](draw.md) | Lines, rings, boxes, labels and pictures in the 3D world. |
 | [render](render.md) | How entities look, post-process shader passes, the camera. |
 | [timers](timers.md) | Rows in the client's Timers window. |
-| [audio](audio.md) | Your mod's WAV files and the game's sounds. |
+| [audio](audio.md) | Your mod's WAV files, with a handle to stop each, and the game's sounds. |
 
 ## Files, network and other programs
 

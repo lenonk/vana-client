@@ -354,6 +354,8 @@ pub struct Host {
     dir: runtime::Shared,
     /// Sounds the mods asked for, for the app's mixer.
     pub(in crate::client) sounds: Vec<audio::Sound>,
+    /// The sounds of the mods' files that play or are on their way, shared with every mod (audio.playing).
+    pub(in crate::client) playing: audio::Shared,
     /// The bus to the other clients, open while a mod holds multibox.
     ipc: Option<ipc::Bus>,
     /// The behaviour switches mods set, by name: the mod that set it (put back when it unloads).
@@ -819,6 +821,7 @@ impl Host {
         vm.lua.set_app_data(self.dir.clone());
         vm.lua.set_app_data(self.info.clone());
         vm.lua.set_app_data(self.lobby.clone());
+        vm.lua.set_app_data(self.playing.clone());
         vm.lua.set_app_data(Recording(self.recording.clone()));
         if let Some(p) = self.gu {
             vm.lua.set_app_data(api::GuRef(p));
@@ -876,6 +879,7 @@ impl Host {
         drop(info);
         self.filters_dirty = true;
         lend_opt(&vm, w, |vm| vm.emit("unload", ()));
+        audio::unloaded(self, &vm.manifest.id);
         save(&vm, w);
         // A parked stand-in may still hold its state: its windows are gone with it.
         vm.st.borrow_mut().gone = true;
@@ -4567,6 +4571,7 @@ impl Host {
         slot.parked = host.vms.iter().map(|v| v.st.clone()).collect();
         slot.all_hidden = host.all_hidden.clone();
         slot.info = host.info.clone();
+        slot.playing = host.playing.clone();
         host
     }
 

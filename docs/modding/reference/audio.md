@@ -1,10 +1,17 @@
 # `audio`
 
-`audio` plays sounds: WAV files that ship with your mod, the game's sound effects and interface sounds, and it
-can take over the background music (hold a track of your choice, or silence it). No permission is needed. Every call
-is queued and the sound starts after the mod phase (in the lobby a call raises `not available in the lobby (before login)`); nothing plays without an audio device, and a sound is skipped
-when the game is already playing as many sounds at once as it allows. Sounds play at the player's effects volume, so
+`audio` plays sounds: WAV files in your mod's folder, the game's sound effects and interface sounds,
+and it can take over the background music (hold a track of your choice, or silence it). No permission is needed.
+Every call is queued and the sound starts after the mod phase (in the lobby a call raises `not available in the lobby (before login)`); nothing plays without an audio device (a file's sound then ends as `failed`, on the frame it was asked for). Sounds play at the player's effects volume, so
 a `volume` of 1 is as loud as the game's effects. A mod's hold on the music ends when it gives it back or unloads.
+
+A file's sound has a handle: [`audio.play`](#audioplay) returns it, and with it you can stop the sound, change its
+volume, and ask whether it still plays. Several of your sounds can play at once. A game effect
+([`audio.play_se`](#audioplay_se), [`audio.play_ui`](#audioplay_ui)) has no handle, and is skipped when the game is
+already playing as many sounds at once as it allows; a file's sound is not skipped then, but takes the place of the
+oldest effect that may give way, and no game effect takes a file's sound's place in turn. When a file's sound ends,
+however it ends, the [`sound_end`](events.md#sound_end) event says so. A mod's sounds stop when the mod unloads
+(a reload too), and every mod's sounds stop at logout, with no event then.
 
 ```lua
 -- A chime from the mod's folder when we gain a status effect.
@@ -17,7 +24,10 @@ end)
 
 | Function | What it does |
 | --- | --- |
-| [`audio.play(path, volume?)`](#audioplay) | Plays a sound file from the mod's folder. |
+| [`audio.play(path, volume?)`](#audioplay) | Plays a sound file from the mod's folder, and returns its handle. |
+| [`audio.playing(handle)`](#audioplaying) | Whether a sound you started still plays. |
+| [`audio.stop(handle)`](#audiostop) | Stops a sound you started. |
+| [`audio.volume(handle, volume)`](#audiovolume) | Changes the volume of a sound you started. |
 | [`audio.play_se(id, volume?)`](#audioplay_se) | Plays one of the game's sound effects by id. |
 | [`audio.play_ui(id)`](#audioplay_ui) | Plays one of the game's interface sounds by id. |
 | [`audio.music(id?)`](#audiomusic) | Holds the music on a game track, or gives the music back. |
@@ -27,7 +37,7 @@ end)
 ## `audio.play`
 
 ```lua
-audio.play(path, volume?) -> nothing
+audio.play(path, volume?) -> integer
 ```
 
 Plays a sound file from your mod's folder once. The file is a 16-bit PCM WAV (mono or stereo, any sample rate) or a
@@ -40,13 +50,14 @@ game sound file in the SeWave format.
 | `path` | `string` | yes | The file, relative to the mod's folder (e.g. `"sounds/ding.wav"`). |
 | `volume` | `number` | no, default `1` | 0..1 (clamped), scaled by the player's effects volume. |
 
-**Returns** nothing.
+**Returns** `integer`: the sound's handle, for [`audio.playing`](#audioplaying), [`audio.stop`](#audiostop) and
+[`audio.volume`](#audiovolume). It is yours alone: another mod cannot use it.
 
 **Errors**
 - `<path>: outside the mod's folder` when `path` contains `..` or `:`, or starts with `/`.
 - `<path>: <reason>` when the file cannot be read (for example, it does not exist).
-- `<path>: <reason> (16-bit PCM WAV, mono or stereo)` when the file is not a sound the client can play (for example an
-  8-bit or 24-bit WAV).
+- `<path>: <reason> (16-bit PCM WAV, mono or stereo)` when the file is not a sound the client can play
+  (for example an 8-bit or 24-bit WAV).
 - `bundled mods carry no sound files` for a mod that ships inside the client.
 
 **Example**
@@ -60,6 +71,86 @@ end)
 
 The file is read and checked when you call `audio.play`, so a missing or wrong file raises its error right there;
 the sound itself starts after the mod phase.
+
+## `audio.playing`
+
+```lua
+audio.playing(handle) -> boolean
+```
+
+Whether a sound you started with [`audio.play`](#audioplay) still plays. It is true from the call that started it
+(though the sound itself begins after the mod phase) until the sound has run out or been stopped.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `handle` | `integer` | yes | What `audio.play` returned. |
+
+**Returns** `boolean`: false too for a handle that is not yours. A sound the client could not start (there is no
+audio device) counts as playing until the frame's end, when it ends as `failed`.
+
+**Example**
+
+```lua
+-- Say a line, and print when it has finished.
+local line = audio.play("lines/hello.wav")
+wait_until(function() return not audio.playing(line) end)
+print("said")
+```
+
+## `audio.stop`
+
+```lua
+audio.stop(handle) -> nothing
+```
+
+Stops a sound you started, at once. Nothing happens for a sound that has ended, or a handle that is not yours.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `handle` | `integer` | yes | What `audio.play` returned. |
+
+**Returns** nothing.
+
+**Example**
+
+```lua
+-- One line at a time: a new line cuts the one before.
+local line
+local function say(path)
+  if line then audio.stop(line) end
+  line = audio.play(path)
+end
+```
+
+## `audio.volume`
+
+```lua
+audio.volume(handle, volume) -> nothing
+```
+
+Changes the volume of a sound you started, while it plays.
+
+**Parameters**
+
+| Parameter | Type | Required | Description |
+| --- | --- | --- | --- |
+| `handle` | `integer` | yes | What `audio.play` returned. |
+| `volume` | `number` | yes | 0..1 (clamped), scaled by the player's effects volume. |
+
+**Returns** nothing.
+
+**Example**
+
+```lua
+-- Follow a volume setting while a long sound plays.
+events.on("settings_changed", function(key, value)
+  if key == "volume" and music then audio.volume(music, value / 100) end
+end)
+```
 
 ## `audio.play_se`
 

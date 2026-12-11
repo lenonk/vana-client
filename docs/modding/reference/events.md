@@ -119,6 +119,7 @@ Some things hold for all of them:
 | [Crafting](#crafting) | [`synth_amount`](#synth_amount), [`synth_result`](#synth_result) |
 | [Items](#items) | [`item_add`](#item_add), [`item_remove`](#item_remove), [`item_change`](#item_change) |
 | [World](#world) | [`zone_change`](#zone_change), [`zone_text`](#zone_text), [`event_start`](#event_start), [`event_end`](#event_end), [`message`](#message), [`message_end`](#message_end), [`time_change`](#time_change), [`day_change`](#day_change), [`moon_change`](#moon_change), [`weather_change`](#weather_change) |
+| [Sound](#sound) | [`sound_end`](#sound_end) |
 | [Input and UI](#input-and-ui) | [`focus_change`](#focus_change), [`settings_changed`](#settings_changed) |
 | [Network](#network) | [`ipc_message`](#ipc_message), [events from other mods](#events-from-other-mods) |
 
@@ -883,6 +884,27 @@ The weather changed.
 ```lua
 events.on("weather_change", function(weather)
   print("Weather: " .. (res.weather(weather) or weather))
+end)
+```
+
+## Sound
+
+## `sound_end`
+
+A sound started with [`audio.play`](audio.md#audioplay) has ended. It fires once for each such sound, on the frame
+after the sound ends, so a mod that plays one sound after another needs no `frame` handler to watch them. Every mod
+gets it for every mod's sounds: ignore a handle that is not yours.
+
+| Argument | Type | Description |
+| --- | --- | --- |
+| `handle` | `integer` | What `audio.play` returned. |
+| `how` | `string` | `"finished"`: the sound ran out. `"stopped"`: [`audio.stop`](audio.md#audiostop) ended it. `"taken"`: the game was playing as many sounds at once as it allows, and another mod sound took this one's place (a game effect never does). `"failed"`: the client could not start it (no audio device, for one). |
+
+```lua
+-- Say two lines, one after the other.
+local first = audio.play("lines/one.wav")
+events.on("sound_end", function(handle, how)
+  if handle == first and how == "finished" then audio.play("lines/two.wav") end
 end)
 ```
 

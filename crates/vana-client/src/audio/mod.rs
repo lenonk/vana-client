@@ -82,6 +82,12 @@ struct Task {
 const AMBIENT: u32 = 0xffff_ff00;
 /// The chat call's voice (FUN_100380f0's task keeps its handle at +0x38).
 const CALL: u32 = 0xffff_ff02;
+/// Handles of the Lua mods' own sounds (audio.play): ours, clear of the game's (entity and scheduler handles, and
+/// the fixed ones above).
+pub const MOD_HANDLES: std::ops::Range<u32> = 0x4d4f_0000..0x4d50_0000;
+/// The mixer priority of a Lua mod's sound. Ours, not retail's: the game's effects play at 0 and its ambient loops
+/// at 20000 (kept from stealing), so a mod's sound is above the first and below the second.
+pub const MOD_PRIORITY: i32 = 10000;
 
 /// FUN_1024a1b0: a replaced flag-0x20 loop fades out over 0x96 sound steps (~2.5 s), in 60 Hz ticks for SeStop.
 const AMBIENT_FADE: i32 = 0x96 * 0x3c / 0x32;
@@ -312,15 +318,33 @@ impl Audio {
         let _ = self.tx.send(Req::Se { id, level: lv });
     }
 
-    /// A sound file's bytes (WAV or SeWave, a Lua mod's) at a level 0..127 before the effects factor.
-    pub fn play_bytes(&mut self, bytes: Arc<[u8]>, level: i32) {
-        if self.status.voices.load(std::sync::atomic::Ordering::Relaxed) >= self.max_se {
-            return;
-        }
+    /// A sound file's bytes (WAV or SeWave, a Lua mod's) at a level 0..127 before the effects factor, under `handle`
+    /// (a MOD_HANDLES one) so the mod can stop it, set its level and ask whether it still plays. Ours, not retail's:
+    /// unlike the game's plain sound call it is not refused at the effects limit but takes a voice as play_voice
+    /// does (a line a mod speaks must not be lost to a busy fight), and it is counted alive from here on. It plays
+    /// at MOD_PRIORITY, above the game's effects (0), so a new effect on a full table takes another effect's voice
+    /// and never this one; only another mod sound can take it.
+    /// False when the bytes could not be played.
+    pub fn play_bytes(&mut self, handle: u32, bytes: Arc<[u8]>, level: i32) -> bool {
         let lv = ((level as f32 * self.effects) as i32).clamp(0, 127) as u8;
-        log::debug!("mod sound: {} bytes at level {lv}", bytes.len());
-        let Some(dec) = decoder(bytes, "mod sound", 0) else { return };
-        let _ = self.tx.send(Req::Cmd(Cmd::PlaySe { dec, level: lv, pan: 0x40, priority: 0, handle: 0, limit: 0 }));
+        log::debug!("mod sound {handle:#x}: {} bytes at level {lv}", bytes.len());
+        let Some(dec) = decoder(bytes, "mod sound", handle) else { return false };
+        self.pending.borrow_mut().insert(handle);
+        let _ = self.tx.send(Req::Cmd(Cmd::PlaySe {
+            dec,
+            level: lv,
+            pan: 0x40,
+            priority: MOD_PRIORITY,
+            handle,
+            limit: self.max_se as u8,
+        }));
+        true
+    }
+
+    /// A mod sound's level 0..127 before the effects factor (audio.volume).
+    pub fn mod_level(&mut self, handle: u32, level: i32) {
+        let lv = ((level as f32 * self.effects) as i32).clamp(0, 127) as u8;
+        self.send(Cmd::SeLevel { handle, level: lv });
     }
 
     /// A positioned effect voice (FUN_100370d0 -> FUN_10036130 -> cmd 2) under `handle`; level 0..127 before the
@@ -361,6 +385,12 @@ impl Audio {
     pub fn voice_stop(&mut self, handle: u32, ticks: i32) {
         log::debug!("voice {handle:#x}: stop over {ticks}");
         self.send(Cmd::SeStop { handle, ticks });
+    }
+
+    /// Handles of the voices a new sound took the place of since the last call (ours, for the mods' `sound_end`).
+    /// Read it after `alive`: a handle that list has lost is here by then.
+    pub fn stolen(&self) -> Vec<u32> {
+        self.status.stolen.lock().map(|mut s| std::mem::take(&mut *s)).unwrap_or_default()
     }
 
     /// Handles of the voices still playing, and those the mixer has not taken yet (a voice on its way counts as
