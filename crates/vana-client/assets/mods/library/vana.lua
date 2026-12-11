@@ -496,7 +496,7 @@ function hud.portrait(id, spec) end
 ---@param spec table 
 function hud.map(id, spec) end
 
---- Creates or replaces an image from a PNG in the mod's folder: x, y, path, w and h (window pixels; default the image's size), colour (a tint).
+--- Creates or replaces an image from a PNG in the mod's folder (path), or from a sprite of the game's own menu art read from the player's game files (game: a sprite library's name, e.g. 'menu    keytops3', with index: the sprite's number in it; in place of path; only in the mod phase, not in a filter, a packet hook or an input filter): x, y, w and h (window pixels; default the image's size), colour (a tint).
 ---@param id string 
 ---@param spec table 
 function hud.image(id, spec) end
@@ -506,7 +506,7 @@ function hud.image(id, spec) end
 ---@param spec table 
 function hud.icon(id, spec) end
 
---- Changes an element's fields (only those given); false clears a colour; an image takes a new path. Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.
+--- Changes an element's fields (only those given); false clears a colour; an image takes a new path, or a new game and index (those only in the mod phase). Every element also takes window: the HUD window it belongs to ('hud' by default; hud.opacity sets a window's opacity); tip: a string or {title, text}, a tooltip shown while the pointer rests on it (false removes it); and anchor: a modern panel's name (ui.native.panels), making x and y signed offsets from one of the panel's corners (corner: top_left (the default), top_right, bottom_left, bottom_right), so the element follows the panel, and stays where a hidden panel last was (false: the window again); and top = true: drawn over every window (a drag's ghost), taking no pointer. HUD elements draw under the panels: place them beside a panel, or where a hidden one was.
 ---@param id string 
 ---@param fields table 
 function hud.set(id, fields) end

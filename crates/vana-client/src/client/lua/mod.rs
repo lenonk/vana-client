@@ -2913,6 +2913,41 @@ mod tests {
         assert_eq!(tri(&vm, "m"), Some(([[-4.0, 0.0], [10.0, 0.0], [0.0, 8.0]], [215, 190, 120, 255])));
     }
 
+    /// hud.image takes a PNG's path or a game sprite's library and index, one of them; a game sprite needs the game's
+    /// UI data, which a test has none of.
+    #[test]
+    fn hud_image_names_its_picture_one_way() {
+        let vm = Vm::new(
+            manifest::Manifest { id: "t".into(), ..Default::default() },
+            PathBuf::from("."),
+            vm::Source::Dir(PathBuf::from(".")),
+        )
+        .unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        let err = |code: &str| vm.lua.load(code).exec().unwrap_err().to_string();
+        assert!(err(r#"hud.image("a", {})"#).contains("needs path"));
+        assert!(err(r#"hud.image("a", {path = "a.png", game = "menu    keytops3", index = 1})"#).contains("not both"));
+        assert!(err(r#"hud.image("a", {game = "menu    keytops3"})"#).contains("needs index"));
+        assert!(
+            err(r#"hud.image("a", {game = "menu    keytops3", index = 516})"#).contains("UI data is not available")
+        );
+        assert!(vm.st.borrow().hud.is_empty());
+        vm.lua.load(r#"hud.rect("r", {})"#).exec().unwrap();
+        assert!(err(r#"hud.set("r", {game = "menu    keytops3"})"#).contains("needs index"));
+    }
+
+    /// A game sprite's texture key changes with its pixels (a window style's textures change under it) and keeps
+    /// its library and index before the last '#', which is what GameUi::image retires the older texture by.
+    #[test]
+    fn hud_game_sprite_key_has_its_pixels() {
+        let (a, b) = ((1, 1, vec![0, 0, 0, 255]), (1, 1, vec![255, 0, 0, 255]));
+        let (ka, kb) = (hud::game_key("menu    keytops3", 516, &a), hud::game_key("menu    keytops3", 516, &b));
+        assert_eq!(ka, hud::game_key("menu    keytops3", 516, &a));
+        assert_ne!(ka, kb);
+        assert_eq!(ka.rsplit_once('#').unwrap().0, "lua game sprite menu    keytops3#516");
+        assert_eq!(ka.rsplit_once('#').unwrap().0, kb.rsplit_once('#').unwrap().0);
+    }
+
     /// hud.bubble: the tail leaves the side facing its point and stops at its length; none for a point inside; the
     /// outline and feathering go round it.
     #[test]

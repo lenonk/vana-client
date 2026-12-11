@@ -27,7 +27,7 @@ end)
 | [`hud.bubble(id, spec)`](#hudbubble) | Creates or replaces a speech bubble with a tail pointing at a place. |
 | [`hud.bar(id, spec)`](#hudbar) | Creates or replaces a bar filled from 0 to 1. |
 | [`hud.map(id, spec)`](#hudmap) | Creates or replaces a window onto the zone's map. |
-| [`hud.image(id, spec)`](#hudimage) | Creates or replaces a PNG image from the mod's folder. |
+| [`hud.image(id, spec)`](#hudimage) | Creates or replaces an image: a PNG from the mod's folder, or a sprite of the game's own art. |
 | [`hud.portrait(id, spec)`](#hudportrait) | Creates or replaces a live portrait of an actor's face. |
 | [`hud.icon(id, spec)`](#hudicon) | Creates or replaces an item's, a status effect's, a spell's or an ability's icon. |
 | [`hud.set(id, fields)`](#hudset) | Changes some fields of an element. |
@@ -360,8 +360,18 @@ end)
 hud.image(id, spec)
 ```
 
-Creates or replaces an image from a PNG file in your mod's folder. The file is read when you call this, so a missing
-or broken file is an error at once.
+Creates or replaces an image from a PNG file in your mod's folder (`path`), or from a sprite of the game's own menu
+art (`game` and `index`). Either is read when you call this, so a missing or broken file, or a sprite the game does
+not have, is an error at once.
+
+A game sprite is read from the player's own game files as the client has them loaded (the in-game menus' sprite
+libraries), so a mod can draw the game's art without carrying a copy of it.
+
+A game sprite can only be set in the mod phase: while the mod loads, in an event handler, a command handler or a
+coroutine. Code the client runs inline has no UI data to read it from (a chat, battle or typed-line filter, a packet
+hook, an input filter or a bind's function, a `when_done` callback), and `game` raises there, as `res.status_info`
+and `game.map` do. From such a place, note what to show and make the image in the next `frame` event, or make it
+up front and switch `visible`. A `path` works anywhere.
 
 **Parameters**
 
@@ -375,7 +385,9 @@ or broken file is an error at once.
 | Field | Type | Default | Description |
 | --- | --- | --- | --- |
 | `x`, `y`, `visible`, `layer` | | | As for [every element](#places-sizes-and-layers). |
-| `path` | `string` | (required) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
+| `path` | `string` | (this or `game`) | The PNG's path inside the mod's folder, with `/` between folders, e.g. `"img/frame.png"`. It cannot leave the folder: no `..`, no leading `/`, no `:`. |
+| `game` | `string` | (this or `path`) | A sprite library of the game's menus by its name, spaces included, e.g. `"menu    keytops3"`. Needs `index`. |
+| `index` | `integer` | (required with `game`) | The sprite's number in the library, from 0. |
 | `w` | `number` | the image's width | Its drawn width in window pixels. |
 | `h` | `number` | the image's height | Its drawn height in window pixels. |
 | `colour` | `{r, g, b, a}` | white | A tint the image's colours are multiplied by; `a` fades it. |
@@ -383,7 +395,11 @@ or broken file is an error at once.
 **Returns** nothing.
 
 **Errors**
-- No `path`: a conversion error.
+- Neither `path` nor `game`: `an image needs path (a PNG) or game and index (a game sprite)`.
+- Both: `an image takes path or game, not both`.
+- `game` without `index`: `game needs index: the sprite's number in the library`.
+- A library or sprite the game's menus do not have: `no game sprite N in "..."`.
+- `game` outside the mod phase (a filter, a packet hook, an input filter, a `when_done` callback): `the game's UI data is not available here (only in the mod phase)`.
 - A path that would leave the mod's folder: `"...": outside the mod's folder`.
 - A file that cannot be read: the path and the system's reason.
 - A file that is not a PNG: the path, the reason and `(a PNG)`.
@@ -393,9 +409,11 @@ or broken file is an error at once.
 
 ```lua
 hud.image("logo", {x = -74, y = -74, path = "img/logo.png", w = 64, h = 64, colour = {255, 255, 255, 200}})
+-- The game's own map marker for a home point.
+hud.image("home", {x = 40, y = 40, game = "menu    keytops3", index = 516})
 ```
 
-`hud.set(id, {path = "img/other.png"})` swaps the picture; it takes the new file's size unless the same call gives `w` and `h`. A file changed on disk shows the next time it is loaded (`hud.image` or a `path` in `hud.set`).
+`hud.set(id, {path = "img/other.png"})` swaps the picture; it takes the new file's size unless the same call gives `w` and `h`. A file changed on disk shows the next time it is loaded (`hud.image` or a `path` in `hud.set`). `hud.set(id, {game = "...", index = N})` swaps to a game sprite the same way, in the mod phase only, as `hud.image`.
 
 ## `hud.portrait`
 
@@ -515,8 +533,8 @@ cannot change: create it again for that. A field left out keeps its value, so to
 **Returns** nothing.
 
 **Errors** No element with that id: `no HUD element "..."`. Fields of the wrong kind raise the same errors as the
-create call. A `path` on an element that is not an image: `path is an image's field`; a `path` that cannot be loaded
-raises the errors of [`hud.image`](#hudimage).
+create call. A `path` or `game` on an element that is not an image: `path and game are an image's fields`; one that cannot be
+loaded raises the errors of [`hud.image`](#hudimage).
 
 **Example**
 

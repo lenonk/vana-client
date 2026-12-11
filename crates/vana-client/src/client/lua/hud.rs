@@ -622,6 +622,46 @@ pub(super) fn load_png(
     Ok((format!("lua image {mod_id}/{path}#{:016x}", h.finish()), std::sync::Arc::new(img)))
 }
 
+/// Ours (not retail): a sprite of the game's own menu art as an image's picture, read from the player's game files
+/// as the client has them loaded: `lib` a sprite library's name ("menu    keytops3"), `index` the sprite in it.
+/// Every mod's copy of one sprite shares a texture. The key has the pixels' hash, as a PNG's has its file's: a sprite
+/// drawn from a window style's textures (GameUi::set_style) is other pixels after the style changes.
+fn load_game(lua: &Lua, lib: &str, index: usize) -> mlua::Result<(String, std::sync::Arc<(u32, u32, Vec<u8>)>)> {
+    let img = super::api::gu(lua)?
+        .sprite_rgba(lib, index)
+        .ok_or_else(|| mlua::Error::runtime(format!("no game sprite {index} in {lib:?}")))?;
+    Ok((game_key(lib, index, &img), std::sync::Arc::new(img)))
+}
+
+/// A game sprite's texture key: its library and index, then its pixels' hash.
+pub(super) fn game_key(lib: &str, index: usize, img: &(u32, u32, Vec<u8>)) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    img.hash(&mut h);
+    format!("lua game sprite {lib}#{index}#{:016x}", h.finish())
+}
+
+/// An image's picture from its fields: `path` (a PNG of the mod's folder) or `game` with `index` (`load_game`);
+/// none when the fields name neither.
+fn picture(
+    lua: &Lua,
+    src: &super::vm::Source,
+    mod_id: &str,
+    fields: &Table,
+) -> mlua::Result<Option<(String, std::sync::Arc<(u32, u32, Vec<u8>)>)>> {
+    match (fields.get::<Option<String>>("path")?, fields.get::<Option<String>>("game")?) {
+        (Some(_), Some(_)) => Err(mlua::Error::runtime("an image takes path or game, not both")),
+        (Some(p), None) => load_png(src, mod_id, &p).map(Some),
+        (None, Some(lib)) => {
+            let index = fields
+                .get::<Option<usize>>("index")?
+                .ok_or_else(|| mlua::Error::runtime("game needs index: the sprite's number in the library"))?;
+            load_game(lua, &lib, index).map(Some)
+        }
+        (None, None) => Ok(None),
+    }
+}
+
 /// A PNG's pixels as RGBA.
 pub(super) fn decode_png(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
     let mut d = png::Decoder::new(std::io::Cursor::new(bytes));
@@ -647,8 +687,8 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
     t.set(
         "image",
         lua.create_function(move |lua, (id, spec): (String, Table)| {
-            let path: String = spec.get("path")?;
-            let (key, img) = load_png(&src, &mod_id, &path)?;
+            let (key, img) = picture(lua, &src, &mod_id, &spec)?
+                .ok_or_else(|| mlua::Error::runtime("an image needs path (a PNG) or game and index (a game sprite)"))?;
             let (iw, ih) = (img.0 as f32, img.1 as f32);
             put(lua, id, Kind::Image { key, img, w: iw, h: ih, tint: [255; 4] }, spec)
         })?,
@@ -777,7 +817,7 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
         "set",
         lua.create_function(move |lua, (id, fields): (String, Table)| {
             let fields = super::api::unhooked(lua, &fields)?;
-            let png = fields.get::<Option<String>>("path")?.map(|p| load_png(&src3, &mod3, &p)).transpose()?;
+            let png = picture(lua, &src3, &mod3, &fields)?;
             let st = super::api::state(lua);
             let mut s = st.borrow_mut();
             let e = s
@@ -788,7 +828,7 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
             // A new picture: its size unless the fields give one.
             if let Some((k, i)) = png {
                 let Kind::Image { key, img, w, h, .. } = &mut e.kind else {
-                    return Err(mlua::Error::runtime("path is an image's field"));
+                    return Err(mlua::Error::runtime("path and game are an image's fields"));
                 };
                 (*w, *h) = (i.0 as f32, i.1 as f32);
                 (*key, *img) = (k, i);

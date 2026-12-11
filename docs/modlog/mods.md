@@ -769,3 +769,13 @@ held at a `<stpc>` target prompt, A runs the slot again instead of confirming th
   `gone`) in the same call shows at once. A state its mod's code holds right then is passed over (`try_borrow`).
 - `ui.native.menu_open()` now also counts a mod window with the keys inside mod calls (docs updated): map-overlay's
   Escape leaves the overlay open while such a window has the keys, as it does for the game's windows.
+- `hud.image` (and `hud.set` on an image) takes a game sprite in place of a PNG: `game` (a sprite library of the
+  in-game menus by name, e.g. "menu    keytops3") with `index` (`hud::load_game`, `GameUi::sprite_rgba`). Ours, not
+  retail: the pixels come from the menu file the client has loaded from the player's game files, so a mod can draw the
+  game's own art (the map's point markers, say) without carrying a copy. The texture is keyed by library, index and
+  the pixels' hash (`hud::game_key`), shared by every mod: a sprite whose cells use a window style's texture is other
+  pixels after `GameUi::set_style`, and the older texture goes stale as a changed PNG's does (`GameUi::image`;
+  `hud_game_sprite_key_has_its_pixels`). It needs the game's UI data, which mods have from load on but only in the mod
+  phase (`api::GuRef`, lent in `lua::frame`): in a filter, a packet hook or an input filter it raises, as
+  `res.status_info` and `game.map` do; the errors are tested (`hud_image_names_its_picture_one_way`), a sprite drawn
+  this way has not been seen in game yet.
