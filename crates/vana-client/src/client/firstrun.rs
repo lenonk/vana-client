@@ -9,9 +9,21 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// Square Enix's installer manifest and split `FXPK` parts.
-const CDN: &str = "https://download.playonline.com/installer/us";
+/// Square Enix's download of the full client, five RAR volumes (part1 is the self-extractor): the 2019 package.
+const CDN: &str = "https://gdl.square-enix.com/ffxi/download/us";
+const VOLUMES: usize = 5;
+/// 7,734,210,712 bytes, what the CDN's lengths add up to (for the estimate before the first response).
+const TOTAL: u64 = 7_734_210_712;
+
+fn volume(i: usize) -> String {
+    if i == 1 { "FFXIFullSetup_US.part1.exe".into() } else { format!("FFXIFullSetup_US.part{i}.rar") }
+}
+
+/// The fallback once those volumes are gone: FFXIDownloaderUS.exe's manifest and split `FXPK` parts. That CDN
+/// serves only requests with the downloader's User-Agent.
+const FXPK_CDN: &str = "https://download.playonline.com/installer/us";
 const MANIFEST_URL: &str = "https://download.playonline.com/installer/us/manifest_us.json";
+const FXPK_AGENT: &str = "FFXIDownloader/1.0";
 
 #[derive(serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -29,7 +41,7 @@ struct ManifestPart {
 fn fetch_manifest() -> Result<Manifest> {
     let body = super::updater::agent()
         .get(MANIFEST_URL)
-        .header("User-Agent", "FFXIDownloader/1.0")
+        .header("User-Agent", FXPK_AGENT)
         .call()
         .with_context(|| MANIFEST_URL.to_string())?
         .body_mut()
@@ -254,7 +266,7 @@ impl FirstRun {
                                 0 => {
                                     ui.label(egui::RichText::new(format!(
                                         "vana-client uses the game files of the free FINAL FANTASY XI client. Download it from Square Enix \
-                                         (about 6.8 GB) and install its game files to\n\n{}\n\nThe download is deleted once the game \
+                                         (about 7.7 GB) and install its game files to\n\n{}\n\nThe download is deleted once the game \
                                          files are installed and up to date. About 25 GB of free space is needed while it runs.",
                                         self.game_dir.display()
                                     )).size(17.0));
@@ -351,17 +363,55 @@ fn set(p: &Progress, phase: impl Into<String>, done: u64, total: u64) {
     p.total.store(total, Ordering::Relaxed);
 }
 
-/// Download, install, update, clean up.
-fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
-    let dl = game_dir.join(".download");
-    std::fs::create_dir_all(&dl).with_context(|| dl.display().to_string())?;
-    std::fs::write(game_dir.join(MARKER), b"")?;
+/// Whether to take the FXPK download: one already started, or no RAR volumes on Square Enix's server any more.
+fn use_fxpk(dl: &Path) -> bool {
+    let started = |prefix: &str| {
+        std::fs::read_dir(dl)
+            .map(|d| d.flatten().any(|e| e.file_name().to_string_lossy().starts_with(prefix)))
+            .unwrap_or(false)
+    };
+    if started("FFXI_US.p") {
+        return true;
+    }
+    if started("FFXIFullSetup_US") {
+        return false;
+    }
+    let url = format!("{CDN}/{}", volume(1));
+    // Only an answer from the server counts: with no network the RAR download's own error is shown.
+    match super::updater::agent().head(&url).call() {
+        Err(ureq::Error::StatusCode(code)) => {
+            log::warn!("{url}: HTTP {code}; downloading the FXPK installer instead");
+            true
+        }
+        _ => false,
+    }
+}
+
+/// The five RAR volumes; the first one's path.
+fn download_rar(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
+    // Bytes already on disk count toward the bar, so a resumed download starts where it was.
+    let mut before = 0u64;
+    for i in 1..=VOLUMES {
+        let dest = dl.join(volume(i));
+        if dest.is_file() {
+            before += std::fs::metadata(&dest)?.len();
+            continue;
+        }
+        let base = before;
+        super::updater::download(&format!("{CDN}/{}", volume(i)), &dest, &|d, _| {
+            set(p, format!("Downloading from Square Enix (part {i} of {VOLUMES})"), base + d, TOTAL)
+        })?;
+        before += std::fs::metadata(&dest)?.len();
+    }
+    Ok(dl.join(volume(1)))
+}
+
+/// The manifest's FXPK parts, each checked against its SHA-256; the first one's path.
+fn download_fxpk(dl: &Path, p: &Arc<Progress>) -> Result<PathBuf> {
     set(p, "Fetching installer manifest", 0, 0);
     let manifest = fetch_manifest()?;
     anyhow::ensure!(!manifest.parts.is_empty(), "installer manifest had no parts");
-    let total = manifest.total_compressed_size;
-    let count = manifest.parts.len();
-    // Bytes already on disk count toward the bar, so a resumed download starts where it was.
+    let (total, count) = (manifest.total_compressed_size, manifest.parts.len());
     let mut before = 0u64;
     for (idx, part) in manifest.parts.iter().enumerate() {
         let i = idx + 1;
@@ -372,18 +422,29 @@ fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
         }
         let _ = std::fs::remove_file(&dest);
         let base = before;
-        super::updater::download(&format!("{CDN}/{}", part.name), &dest, &|d, _| {
+        super::updater::download_as(&format!("{FXPK_CDN}/{}", part.name), &dest, Some(FXPK_AGENT), &|d, _| {
             set(p, format!("Downloading from Square Enix (part {i} of {count})"), base + d, total)
         })?;
-        anyhow::ensure!(file_sha256_matches(&dest, &part.sha256)?, "{} failed SHA-256 verification", part.name);
+        if !file_sha256_matches(&dest, &part.sha256)? {
+            let _ = std::fs::remove_file(&dest);
+            anyhow::bail!("{} failed its SHA-256 check", part.name);
+        }
         before += std::fs::metadata(&dest)?.len();
     }
+    Ok(dl.join(&manifest.parts[0].name))
+}
+
+/// Download, install, update, clean up.
+fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
+    let dl = game_dir.join(".download");
+    std::fs::create_dir_all(&dl).with_context(|| dl.display().to_string())?;
+    std::fs::write(game_dir.join(MARKER), b"")?;
+    let source = if use_fxpk(&dl) { download_fxpk(&dl, p)? } else { download_rar(&dl, p)? };
     // A finished install from an earlier, stopped run is not unpacked again.
     let root = game_dir.join("FINAL FANTASY XI");
-    let first_part = dl.join(&manifest.parts[0].name);
-    let installed = root.join("VTABLE.DAT").is_file() && !first_part.is_file();
+    let installed = root.join("VTABLE.DAT").is_file() && !source.is_file();
     let opts = crate::install::Options {
-        source: first_part,
+        source,
         staging: game_dir.join(".staging"),
         game_dir: game_dir.to_path_buf(),
         verify: true,

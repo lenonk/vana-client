@@ -142,12 +142,11 @@ pub fn decompress_compapi_lzms(src: &[u8], out: &mut [u8]) -> Result<()> {
         let want = chunk_sz.min(total_uncomp - written);
         let chunk = &src[pos..pos + comp_sz];
         let dst = &mut out[written..written + want];
-        if let Err(e) = lzms::decompress(chunk, dst) {
-            if comp_sz == want {
-                dst.copy_from_slice(chunk);
-            } else {
-                return Err(e).with_context(|| format!("decompressing LZMS chunk at offset {written}"));
-            }
+        // A chunk as long as its output is stored: some stored chunks also decode as LZMS without an error.
+        if comp_sz == want {
+            dst.copy_from_slice(chunk);
+        } else {
+            lzms::decompress(chunk, dst).with_context(|| format!("decompressing LZMS chunk at offset {written}"))?;
         }
         pos += comp_sz;
         written += want;

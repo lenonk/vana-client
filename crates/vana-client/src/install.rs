@@ -14,8 +14,15 @@ use std::sync::{Arc, Mutex};
 const PACKAGE_DIR: &str = "FFXIFullSetup_US";
 const FFXI_MSI: &str = "FINAL_FANTASY_XI/FINAL_FANTASY_XI.msi";
 const POL_MSI: &str = "PlayOnline/PlayOnlineViewer.msi";
-/// The viewer's dictionary folder under its INSTALLDIR (the "PlayOnline" folder), as `DirResolver` writes it.
+/// The viewer's dictionary folder under the "PlayOnline" folder, as `DirResolver` writes it.
 const VIEWER_DIC_DIR: &str = "SquareEnix\\PlayOnlineViewer\\data\\dic\\";
+
+/// The first of `ids` the package has, pinned to "": the 2019 packages name their root folder `DIR_FF11` /
+/// `INSTALLDIR`, the 2026 WiX rebuild (the FXPK download) `INSTALLFOLDER` / `POL_BASE_DIR`.
+fn root_of(db: &Database, ids: &[&str]) -> HashMap<String, String> {
+    let id = ids.iter().find(|id| db.directories.contains_key(**id)).unwrap_or(&ids[0]);
+    HashMap::from([(id.to_string(), String::new())])
+}
 
 #[derive(Default)]
 pub struct Progress {
@@ -166,7 +173,8 @@ fn unpack_rar(
 pub fn copy_name_dic(msi: &Path, game_dir: &Path, verify: bool) -> Result<PathBuf> {
     let (db, mut pkg) = Database::open(msi)?;
     // The row the viewer installs into its data\dic folder, as install() picks rows.
-    let resolver = DirResolver::new(&db, HashMap::from([("INSTALLDIR".to_string(), String::new())]));
+    // The "PlayOnline" folder.
+    let resolver = DirResolver::new(&db, root_of(&db, &["INSTALLDIR", "POL_BASE_DIR"]));
     let row = db
         .files
         .iter()
@@ -248,8 +256,8 @@ pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
 
     let (db, _) = Database::open(&root.join(FFXI_MSI))?;
     let install_root = opts.game_dir.join("FINAL FANTASY XI");
-    // Map DIR_FF11 to "" so every path it resolves is relative to the game folder.
-    let resolver = DirResolver::new(&db, HashMap::from([("DIR_FF11".to_string(), String::new())]));
+    // The game folder's row maps to "", so every path it resolves is relative to the game folder.
+    let resolver = DirResolver::new(&db, root_of(&db, &["DIR_FF11", "INSTALLFOLDER"]));
 
     let mut targets: HashMap<String, (PathBuf, u64)> = HashMap::new();
     for file in &db.files {

@@ -1,6 +1,6 @@
 //! Sequential CAB extraction. The `cab` crate restarts a folder's decompression for
 //! every file it opens; MSI cabinets pack thousands of files per folder, so this reads
-//! each folder once, front to back. Handles stored and MSZIP folders only.
+//! each folder once, front to back. Handles stored, MSZIP and LZX folders.
 
 use anyhow::{Result, bail};
 use md5::{Digest, Md5};
@@ -13,6 +13,26 @@ struct Folder {
     offset: u32,
     blocks: u16,
     compression: u16,
+    /// LZX window bits (15..=21), from the high byte of the compression field.
+    window_bits: u16,
+}
+
+const COMP_STORED: u16 = 0;
+const COMP_MSZIP: u16 = 1;
+const COMP_LZX: u16 = 3;
+
+fn lzx_window(bits: u16) -> Option<lzxd::WindowSize> {
+    use lzxd::WindowSize::*;
+    Some(match bits {
+        15 => KB32,
+        16 => KB64,
+        17 => KB128,
+        18 => KB256,
+        19 => KB512,
+        20 => MB1,
+        21 => MB2,
+        _ => return None,
+    })
 }
 
 struct Entry {
@@ -54,6 +74,7 @@ struct FolderStream<'a, R> {
     data_reserve: usize,
     compression: u16,
     inflate: flate2::Decompress,
+    lzx: Option<Box<lzxd::Lzxd>>,
     dict: Vec<u8>,
     block: Vec<u8>,
     pos: usize,
@@ -73,8 +94,17 @@ impl<R: Read> FolderStream<'_, R> {
         let mut data = vec![0u8; packed];
         self.r.read_exact(&mut data)?;
         self.pos = 0;
-        if self.compression == 0 {
+        if self.compression == COMP_STORED {
             self.block = data;
+            return Ok(true);
+        }
+        if let Some(lzx) = self.lzx.as_mut() {
+            // One CFDATA block is one LZX frame (32 KiB out, less for the folder's last).
+            let out = lzx
+                .decompress_next(&data, unpacked)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("LZX block: {e}")))?;
+            self.block.clear();
+            self.block.extend_from_slice(out);
             return Ok(true);
         }
         if data.len() < 2 || &data[..2] != b"CK" {
@@ -155,10 +185,23 @@ pub fn extract_all<R: Read + Seek>(
     for _ in 0..n_folders {
         let mut f = vec![0u8; 8 + folder_reserve];
         r.read_exact(&mut f)?;
-        folders.push(Folder { offset: u32le(&f, 0), blocks: u16le(&f, 4), compression: u16le(&f, 6) & 0x0f });
+        let comp = u16le(&f, 6);
+        folders.push(Folder {
+            offset: u32le(&f, 0),
+            blocks: u16le(&f, 4),
+            compression: comp & 0x0f,
+            window_bits: (comp >> 8) & 0x1f,
+        });
     }
-    if let Some(f) = folders.iter().find(|f| f.compression > 1) {
-        bail!("unsupported cabinet compression type {}", f.compression);
+    for f in &folders {
+        let ok = match f.compression {
+            COMP_STORED | COMP_MSZIP => true,
+            COMP_LZX => lzx_window(f.window_bits).is_some(),
+            _ => false,
+        };
+        if !ok {
+            bail!("unsupported cabinet compression type {} (window {})", f.compression, f.window_bits);
+        }
     }
     r.seek(SeekFrom::Start(files_offset as u64))?;
     let mut entries = Vec::with_capacity(n_files as usize);
@@ -181,6 +224,8 @@ pub fn extract_all<R: Read + Seek>(
             data_reserve,
             compression: folder.compression,
             inflate: flate2::Decompress::new(false),
+            lzx: (folder.compression == COMP_LZX)
+                .then(|| Box::new(lzxd::Lzxd::new(lzx_window(folder.window_bits).expect("checked above")))),
             dict: Vec::with_capacity(0x8000),
             block: Vec::new(),
             pos: 0,

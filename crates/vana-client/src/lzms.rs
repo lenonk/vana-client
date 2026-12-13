@@ -301,13 +301,14 @@ const OFFSET_EXTRA_BITS: [u8; 171] = [
     11, 11,
 ];
 
-/// Returns `(slot_base, extra_bits)` tables for LZMS offset slots up to `window_size`.
+/// Returns `(slot_base, extra_bits)` tables for the offset slots a `window_size` buffer can use (offsets up to
+/// `window_size - 1`, as wimlib's `lzms_get_num_offset_slots`).
 fn build_offset_tables(window_size: usize) -> (Vec<u32>, Vec<u8>) {
     let mut bases = Vec::with_capacity(OFFSET_EXTRA_BITS.len());
     let mut extra = Vec::with_capacity(OFFSET_EXTRA_BITS.len());
     let mut cur = 1u64;
     for &eb in &OFFSET_EXTRA_BITS {
-        if cur > window_size as u64 {
+        if cur >= window_size as u64 {
             break;
         }
         bases.push(cur as u32);
@@ -474,12 +475,13 @@ pub fn decompress(src: &[u8], out: &mut [u8]) -> Result<()> {
 
 /// Reverses `[MS-XCA]` LZMS x86 jump/address translation in-place.
 fn x86_unfilter(buf: &mut [u8]) {
-    if buf.len() <= 24 {
+    if buf.len() <= 17 {
         return;
     }
     let mut last_target_usages = vec![-65536i32; 65536];
     let mut last_x86_pos = -1024i32;
-    let limit = buf.len() - 24;
+    // Opcodes up to 17 bytes from the end are translated (wimlib's `tail_ptr`).
+    let limit = buf.len() - 16;
     let mut i = 1usize;
     while i < limit {
         let b0 = buf[i];
@@ -527,6 +529,14 @@ mod tests {
     fn empty_output_is_ok() {
         let mut out = [];
         decompress(&[], &mut out).unwrap();
+    }
+
+    /// As wimlib's `lzms_get_num_offset_slots`: offsets go up to `size - 1`, so a slot based at `size` is left out.
+    #[test]
+    fn offset_slots_cover_size_minus_one() {
+        assert_eq!(build_offset_tables(9).0.len(), 8);
+        assert_eq!(build_offset_tables(10).0.len(), 9);
+        assert_eq!(build_offset_tables(65536).0.len(), 171);
     }
 
     #[test]

@@ -308,9 +308,17 @@ pub fn newer(tag: &str, current: &str) -> bool {
 
 /// Downloads `url` to `dest` (through `dest.part`, resumed when one is there), reporting (bytes, total).
 pub fn download(url: &str, dest: &Path, progress: &dyn Fn(u64, u64)) -> Result<()> {
+    download_as(url, dest, None, progress)
+}
+
+/// `download` with another User-Agent, for a server that serves only its own downloader.
+pub fn download_as(url: &str, dest: &Path, user_agent: Option<&str>, progress: &dyn Fn(u64, u64)) -> Result<()> {
     let part = PathBuf::from(format!("{}.part", dest.display()));
     let have = std::fs::metadata(&part).map_or(0, |m| m.len());
     let mut req = agent().get(url);
+    if let Some(ua) = user_agent {
+        req = req.header("User-Agent", ua);
+    }
     if have > 0 {
         req = req.header("Range", &format!("bytes={have}-"));
     }

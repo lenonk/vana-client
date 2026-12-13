@@ -2335,6 +2335,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "lzxd"
+version = "0.2.7"
+
+[[package]]
 name = "mach2"
 version = "0.6.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4628,6 +4632,7 @@ dependencies = [
  "libc",
  "libloading",
  "log",
+ "lzxd",
  "md-5",
  "memchr",
  "mlua",
