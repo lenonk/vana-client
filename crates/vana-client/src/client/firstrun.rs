@@ -9,14 +9,48 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
-/// Square Enix's download of the full client, five RAR volumes (part1 is the self-extractor).
-const CDN: &str = "https://gdl.square-enix.com/ffxi/download/us";
-const VOLUMES: usize = 5;
-/// 7,734,210,712 bytes, what the CDN's lengths add up to (for the estimate before the first response).
-const TOTAL: u64 = 7_734_210_712;
+/// Square Enix's installer manifest and split `FXPK` parts.
+const CDN: &str = "https://download.playonline.com/installer/us";
+const MANIFEST_URL: &str = "https://download.playonline.com/installer/us/manifest_us.json";
 
-fn volume(i: usize) -> String {
-    if i == 1 { "FFXIFullSetup_US.part1.exe".into() } else { format!("FFXIFullSetup_US.part{i}.rar") }
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Manifest {
+    total_compressed_size: u64,
+    parts: Vec<ManifestPart>,
+}
+
+#[derive(serde::Deserialize)]
+struct ManifestPart {
+    name: String,
+    sha256: String,
+}
+
+fn fetch_manifest() -> Result<Manifest> {
+    let body = super::updater::agent()
+        .get(MANIFEST_URL)
+        .header("User-Agent", "FFXIDownloader/1.0")
+        .call()
+        .with_context(|| MANIFEST_URL.to_string())?
+        .body_mut()
+        .read_to_string()?;
+    serde_json::from_str(&body).context("parsing installer manifest")
+}
+
+fn file_sha256_matches(path: &Path, want_hex: &str) -> Result<bool> {
+    let mut file = std::fs::File::open(path)?;
+    let mut ctx = ring::digest::Context::new(&ring::digest::SHA256);
+    let mut buf = [0u8; 64 * 1024];
+    loop {
+        let n = std::io::Read::read(&mut file, &mut buf)?;
+        if n == 0 {
+            break;
+        }
+        ctx.update(&buf[..n]);
+    }
+    let digest = ctx.finish();
+    let got: String = digest.as_ref().iter().map(|b| format!("{b:02x}")).collect();
+    Ok(got.eq_ignore_ascii_case(want_hex))
 }
 
 /// The first-start window's size (fixed; the configured size applies once the game files are in).
@@ -220,7 +254,7 @@ impl FirstRun {
                                 0 => {
                                     ui.label(egui::RichText::new(format!(
                                         "vana-client uses the game files of the free FINAL FANTASY XI client. Download it from Square Enix \
-                                         (about 7.7 GB) and install its game files to\n\n{}\n\nThe download is deleted once the game \
+                                         (about 6.8 GB) and install its game files to\n\n{}\n\nThe download is deleted once the game \
                                          files are installed and up to date. About 25 GB of free space is needed while it runs.",
                                         self.game_dir.display()
                                     )).size(17.0));
@@ -322,25 +356,34 @@ fn run(game_dir: &Path, p: &Arc<Progress>) -> Result<()> {
     let dl = game_dir.join(".download");
     std::fs::create_dir_all(&dl).with_context(|| dl.display().to_string())?;
     std::fs::write(game_dir.join(MARKER), b"")?;
+    set(p, "Fetching installer manifest", 0, 0);
+    let manifest = fetch_manifest()?;
+    anyhow::ensure!(!manifest.parts.is_empty(), "installer manifest had no parts");
+    let total = manifest.total_compressed_size;
+    let count = manifest.parts.len();
     // Bytes already on disk count toward the bar, so a resumed download starts where it was.
     let mut before = 0u64;
-    for i in 1..=VOLUMES {
-        let dest = dl.join(volume(i));
-        if dest.is_file() {
+    for (idx, part) in manifest.parts.iter().enumerate() {
+        let i = idx + 1;
+        let dest = dl.join(&part.name);
+        if dest.is_file() && file_sha256_matches(&dest, &part.sha256).unwrap_or(false) {
             before += std::fs::metadata(&dest)?.len();
             continue;
         }
+        let _ = std::fs::remove_file(&dest);
         let base = before;
-        super::updater::download(&format!("{CDN}/{}", volume(i)), &dest, &|d, _| {
-            set(p, format!("Downloading from Square Enix (part {i} of {VOLUMES})"), base + d, TOTAL)
+        super::updater::download(&format!("{CDN}/{}", part.name), &dest, &|d, _| {
+            set(p, format!("Downloading from Square Enix (part {i} of {count})"), base + d, total)
         })?;
+        anyhow::ensure!(file_sha256_matches(&dest, &part.sha256)?, "{} failed SHA-256 verification", part.name);
         before += std::fs::metadata(&dest)?.len();
     }
     // A finished install from an earlier, stopped run is not unpacked again.
     let root = game_dir.join("FINAL FANTASY XI");
-    let installed = root.join("VTABLE.DAT").is_file() && !dl.join(volume(1)).is_file();
+    let first_part = dl.join(&manifest.parts[0].name);
+    let installed = root.join("VTABLE.DAT").is_file() && !first_part.is_file();
     let opts = crate::install::Options {
-        source: dl.join(volume(1)),
+        source: first_part,
         staging: game_dir.join(".staging"),
         game_dir: game_dir.to_path_buf(),
         verify: true,

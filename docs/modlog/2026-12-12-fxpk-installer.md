@@ -1,0 +1,7 @@
+## Installer (FFXIDownloaderUS / FXPK) (2026-12-12)
+
+- `FFXIDownloaderUS.exe` (591,104 B PE32, PE `TimeDateStamp` `2026-10-15 11:30:11 UTC`, signed `SQUARE ENIX CO., LTD.`) replaced the RAR5 SFX with a WinHTTP downloader fetching `https://download.playonline.com/installer/us/manifest_us.json` (`User-Agent: FFXIDownloader/1.0`).
+- Live manifest (`formatVersion: 1`, `payloadVersion: "20261029"`, `createdAt: "2026-10-29T12:49:56+09:00"`): 5 split parts `FFXI_US.p01`–`p05` (`totalCompressedSize` 6,785,015,270 B; `totalUncompressedSize` 6,803,932,672 B; `fileCount` 167; `blockSize` 8,388,608).
+- Stream format (verified at `0x403fda`–`0x40455e` in `FFXIDownloaderUS.exe` and `FFXI_US.p01`): 16-byte header `"FXPK"` + `u32` LE version `1` + `u64` LE `blockSize` (`0x800000`), followed by `(u32 comp_len, u32 uncomp_len)` blocks until EOF.
+- Each block is a Windows Compression API (`Cabinet.dll`, `COMPRESS_ALGORITHM_LZMS = 5`) buffer (24-byte header: magic `0xc0e5510a`, `hdr_sz = 24`, `alg_flags = 0x051c`, `u64 total_uncomp`, `u64 chunk_sz = 65536`, then `u32 chunk_comp_len` + raw `[MS-XCA]` LZMS chunks with x86 `E8`/`FF 15`/`48 8D` post-filter).
+- Concatenated decompressed blocks form a standard TAR archive with `FFXISetup.exe` and `FINAL_FANTASY_XI/FINAL_FANTASY_XI.msi` at the archive root (verified in block 0 against `libwim`). Inner `FFXISetup.exe` TAR mtime is `13453051551` octal (`2019-04-09 UTC`).

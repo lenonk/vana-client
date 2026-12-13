@@ -170,7 +170,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
     s
 }
 
-fn agent() -> ureq::Agent {
+pub(super) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().user_agent(concat!("vana-client/", env!("CARGO_PKG_VERSION"))).build().into()
 }
 

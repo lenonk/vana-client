@@ -3,6 +3,7 @@
 //! the name dictionary the character creator reads is copied (poldic.rs).
 
 use crate::cabx;
+use crate::fxpk;
 use crate::msi_db::{Database, DirResolver};
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::HashMap;
@@ -48,6 +49,81 @@ pub struct Options {
 /// Finds the extracted package folder under `dir`, if there is one.
 fn package_root(dir: &Path) -> Option<PathBuf> {
     [dir.to_path_buf(), dir.join(PACKAGE_DIR)].into_iter().find(|d| d.join(FFXI_MSI).is_file())
+}
+
+/// Returns ordered `FFXI_US.p01`..`pNN` part paths when `source` is an `FXPK` part or a folder holding them.
+fn fxpk_parts(source: &Path) -> Option<Vec<PathBuf>> {
+    let first = if source.is_dir() {
+        let p = source.join("FFXI_US.p01");
+        p.is_file().then_some(p)?
+    } else if source.is_file() {
+        let ext = source.extension()?.to_str()?;
+        if !ext.eq_ignore_ascii_case("p01") {
+            return None;
+        }
+        source.to_path_buf()
+    } else {
+        return None;
+    };
+    let stem = first.file_stem()?.to_string_lossy().into_owned();
+    let dir = first.parent()?.to_path_buf();
+    let mut parts = vec![first];
+    for idx in 2..=99 {
+        let next = dir.join(format!("{stem}.p{idx:02}"));
+        if !next.is_file() {
+            break;
+        }
+        parts.push(next);
+    }
+    Some(parts)
+}
+
+/// Sequential reader over split `FXPK` part files.
+struct ChainFiles {
+    paths: Vec<PathBuf>,
+    idx: usize,
+    cur: Option<std::fs::File>,
+}
+
+impl ChainFiles {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        Self { paths, idx: 0, cur: None }
+    }
+}
+
+impl std::io::Read for ChainFiles {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        loop {
+            if self.cur.is_none() {
+                let Some(path) = self.paths.get(self.idx) else {
+                    return Ok(0);
+                };
+                self.cur = Some(std::fs::File::open(path)?);
+                self.idx += 1;
+            }
+            let n = self.cur.as_mut().unwrap().read(buf)?;
+            if n > 0 {
+                return Ok(n);
+            }
+            self.cur = None;
+        }
+    }
+}
+
+/// Unpacks wanted entries from split `FXPK` (`lzms-block` + TAR) installer parts into `staging`.
+fn unpack_fxpk(
+    parts: &[PathBuf],
+    staging: &Path,
+    progress: &Progress,
+    wanted: impl Fn(&Path) -> bool,
+) -> Result<PathBuf> {
+    let total: u64 = parts.iter().filter_map(|p| std::fs::metadata(p).ok().map(|m| m.len())).sum();
+    progress.begin("Unpacking installer archive", total);
+    std::fs::create_dir_all(staging)?;
+    let reader = std::io::BufReader::new(ChainFiles::new(parts.to_vec()));
+    let fxpk = fxpk::FxpkReader::new(reader)?;
+    fxpk::extract_tar(fxpk, staging, progress, wanted)?;
+    Ok(staging.to_path_buf())
 }
 
 /// Extracts the wanted files from the multi-volume RAR self-extractor; the package folder they land in.
@@ -129,6 +205,12 @@ pub fn install_name_dic(source: &Path, game_dir: &Path, staging: &Path, progress
     if let Some(msi) = direct {
         return copy_name_dic(&msi, game_dir, true);
     }
+    if let Some(parts) = fxpk_parts(source) {
+        let root = unpack_fxpk(&parts, staging, progress, |name| name == Path::new(POL_MSI))?;
+        let copied = copy_name_dic(&root.join(POL_MSI), game_dir, true);
+        std::fs::remove_dir_all(staging).ok();
+        return copied;
+    }
     if !source.is_file() {
         bail!("{} is neither the installer, an extracted copy of it, nor {POL_MSI}", source.display());
     }
@@ -142,6 +224,16 @@ pub fn install_name_dic(source: &Path, game_dir: &Path, staging: &Path, progress
 pub fn install(opts: &Options, progress: Arc<Progress>) -> Result<()> {
     let (root, unpacked) = match package_root(&opts.source) {
         Some(root) => (root, false),
+        None if fxpk_parts(&opts.source).is_some() => {
+            let parts = fxpk_parts(&opts.source).unwrap();
+            let root = unpack_fxpk(&parts, &opts.staging, &progress, |name| {
+                name.starts_with("FINAL_FANTASY_XI") || name == Path::new(POL_MSI)
+            })?;
+            if !root.join(FFXI_MSI).is_file() {
+                bail!("archive did not contain {FFXI_MSI}");
+            }
+            (root, true)
+        }
         None if opts.source.is_file() => {
             let (game, pol) = (Path::new(PACKAGE_DIR).join("FINAL_FANTASY_XI"), Path::new(PACKAGE_DIR).join(POL_MSI));
             let root =
