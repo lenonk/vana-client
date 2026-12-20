@@ -126,6 +126,16 @@ fn bind_socket() -> Result<UdpSocket> {
     bail!("no local UDP port for the zone server: 54090 and the 50 after it 256 apart are all taken")
 }
 
+/// Sends one datagram, again when a signal interrupts the call (EINTR: a stop and continue, a debugger attaching).
+fn send_dgram(sock: &UdpSocket, dgram: &[u8]) -> std::io::Result<usize> {
+    loop {
+        match sock.send(dgram) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            r => return r,
+        }
+    }
+}
+
 /// FUN_100fdd40's raw limit: the build stops before the header and sub-packets pass 3999 bytes.
 const MAX_PAYLOAD: usize = 3999 - HEADER;
 /// FUN_100fab40 hands FUN_100dd590 a 0x550-byte buffer: a datagram that would be larger is not sent. FUN_100dc670
@@ -264,7 +274,7 @@ impl MapSession {
         log::info!("map out (login): header {} [{}]", hex::encode(&dgram[..HEADER]), sub_ids(&dgram[HEADER..]));
         let digest = Md5::digest(&dgram[HEADER..]);
         dgram.extend_from_slice(&digest);
-        self.sock.send(&dgram)?;
+        send_dgram(&self.sock, &dgram)?;
         Ok(())
     }
 
@@ -361,7 +371,7 @@ impl MapSession {
         body.extend_from_slice(&digest);
         self.cipher.encrypt(&mut body);
         dgram.extend_from_slice(&body);
-        match self.sock.send(&dgram) {
+        match send_dgram(&self.sock, &dgram) {
             Ok(_) => {
                 if let Some(t) = self.down_since.take() {
                     log::warn!("map: the link is back after {:.1} s", t.elapsed().as_secs_f32());
@@ -436,6 +446,8 @@ impl MapSession {
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
                 return Ok(None);
             }
+            // A signal cut the wait short (EINTR: a socket with a read timeout is never restarted): a quiet read.
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => return Ok(None),
             // Windows fails the read of a datagram longer than the buffer (WSAEMSGSIZE), as retail's does.
             Err(e) if e.raw_os_error() == Some(10040) => return Ok(None),
             // It fails at once rather than waiting: wait as a quiet read would.
@@ -808,5 +820,37 @@ mod tests {
         assert_eq!(s.recv(t).unwrap().unwrap().len(), 1);
         assert!(s.recv(t).unwrap().is_none());
         assert_eq!(s.key20(), ours);
+    }
+
+    /// A signal during the read (EINTR) is a quiet read, not the end of the session (#452).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn interrupted_read_is_quiet() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        extern "C" fn nop(_: libc::c_int) {}
+        // A handler without SA_RESTART; a read with a timeout fails with EINTR either way.
+        unsafe {
+            let mut sa: libc::sigaction = std::mem::zeroed();
+            sa.sa_sigaction = nop as *const () as usize;
+            libc::sigemptyset(&mut sa.sa_mask);
+            libc::sigaction(libc::SIGUSR1, &sa, std::ptr::null_mut());
+        }
+        let server = UdpSocket::bind("127.0.0.1:0").unwrap();
+        let mut s = MapSession::connect(server.local_addr().unwrap(), &[7; 20], plain_codec()).unwrap();
+        let (me, done) = (unsafe { libc::pthread_self() }, std::sync::Arc::new(AtomicBool::new(false)));
+        let d = done.clone();
+        let kicker = std::thread::spawn(move || {
+            while !d.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(50));
+                unsafe { libc::pthread_kill(me, libc::SIGUSR1) };
+            }
+        });
+        let (t, start) = (Duration::from_secs(5), std::time::Instant::now());
+        let got = s.recv(t);
+        done.store(true, Ordering::Relaxed);
+        kicker.join().unwrap();
+        assert!(matches!(got, Ok(None)), "{:?}", got.err());
+        // Back before the timeout: the signal did cut the wait short.
+        assert!(start.elapsed() < t);
     }
 }
