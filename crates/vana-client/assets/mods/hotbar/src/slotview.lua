@@ -61,6 +61,21 @@ function M.shade(macro, recasts, me)
   return { left = left, frac = frac, usable = actions.usable(act, me) }
 end
 
+function M.shades_equal(a, b)
+  if a == b then return true end
+  if not a or not b then return false end
+  for k, v in pairs(a) do
+    local o = b[k]
+    if not o or o.left ~= v.left or o.frac ~= v.frac or o.usable ~= v.usable then
+      return false
+    end
+  end
+  for k in pairs(b) do
+    if not a[k] then return false end
+  end
+  return true
+end
+
 function M.flash(st, key, draw)
   st.flash[key] = os.clock() + 0.12
   draw()

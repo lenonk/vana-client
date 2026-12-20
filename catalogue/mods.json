@@ -1334,7 +1334,7 @@
         },
         {
           "path": "mod.toml",
-          "sha256": "4b9a05864feff57ff92e037a80e602d80f2d903d70c603ae901ea3c26f2b9173",
+          "sha256": "9b3c13870ee56c340d3d7c96705e90d9933c1221515f833bf449604c2ee49223",
           "size": 4415,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/mod.toml"
         },
@@ -1346,8 +1346,8 @@
         },
         {
           "path": "src/bar.lua",
-          "sha256": "89bffda76a8849b3817960f5008dec3539a83241a1b809921a65121273d67b48",
-          "size": 22336,
+          "sha256": "bfdf7752afaf5272fa1f15b6de148190cde54ea2c45154dbac480f4673bf7cfe",
+          "size": 23250,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/bar.lua"
         },
         {
@@ -1412,14 +1412,14 @@
         },
         {
           "path": "src/overlay.lua",
-          "sha256": "c3bd7aba3c1e3dc85ce949cb26a6a0b247dd8524afa3e540de2253cda7bced9f",
-          "size": 18855,
+          "sha256": "a130e6fa9cd8ea3e5f82c8cce118282360af388cea8e7be78b637b6ad541e36d",
+          "size": 19009,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/overlay.lua"
         },
         {
           "path": "src/pad.lua",
-          "sha256": "54e8edbd82748bc7826316b75f64d7f65dca6a89c3031c5bb584f45887ecec39",
-          "size": 22197,
+          "sha256": "5029d3f53ab566d6e8d5a5b4ec70f9902d16b43831c7fb33cdda0c8ca70e0492",
+          "size": 22464,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/pad.lua"
         },
         {
@@ -1430,8 +1430,8 @@
         },
         {
           "path": "src/slotview.lua",
-          "sha256": "4aac6387b7a65e73d0bb5bf375e50fad56be697fa1057ec28b6bb779ccfbf371",
-          "size": 8608,
+          "sha256": "c2e34e8dc62b23a3b4b6a833098a1f1cb2a1ee305cb54ac9b6f03b6e1f61a955",
+          "size": 8959,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/hotbar/src/slotview.lua"
         },
         {
@@ -1462,7 +1462,7 @@
       "id": "hotbar",
       "kind": "lua",
       "name": "Hotbars",
-      "version": "1.17.0"
+      "version": "1.17.1"
     },
     {
       "authors": [],
@@ -2085,6 +2085,209 @@
       "kind": "lua",
       "name": "Minimap",
       "version": "2.0.1"
+    },
+    {
+      "authors": [
+        "Arusia"
+      ],
+      "commands": {
+        "mui-rema-scan": {
+          "help": "Scan item tables for R/E/M/A upgrade materials (heuristic); writes data/rema_materials_scan.tsv."
+        }
+      },
+      "description": "Modular HUD in an XIV-like look for mobile and overlay play. Each module hides the stock panel it replaces. Visual style only — not a port of the xiv-ui mod's behaviour.",
+      "files": [
+        {
+          "path": "data/status_duration.tsv",
+          "sha256": "6e428e0e611a1ed3fa4e7032423897fd2cbd1ed117bfabac4d0cb376e5ee8c4b",
+          "size": 2764,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/data/status_duration.tsv"
+        },
+        {
+          "path": "data/status_flags.tsv",
+          "sha256": "9df076f9b0e7e4ee113a9e3eae7e79f188b86012490aa73f7598521778c8828f",
+          "size": 4487,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/data/status_flags.tsv"
+        },
+        {
+          "path": "init.lua",
+          "sha256": "690d37bb0538e43fee29c579feb9ba1a3bfc262acfbe87b595081ee6e9edaf13",
+          "size": 1080,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/init.lua"
+        },
+        {
+          "path": "mod.toml",
+          "sha256": "6934191b63f496677dab6d60b89804fc0a45d814a56d7d0cbfcc9f2abb584828",
+          "size": 4070,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/mod.toml"
+        },
+        {
+          "path": "modules/bags.lua",
+          "sha256": "7c4cc1626054bbf9ef068fd6792401e57df85c893a2450829e2d64c8e7026f5d",
+          "size": 19952,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/bags.lua"
+        },
+        {
+          "path": "modules/bags/categories.lua",
+          "sha256": "f4c9bcca29a3120dbdbe7283e7fcd10853a355c929250fe3c080e44c0655ceb8",
+          "size": 3539,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/bags/categories.lua"
+        },
+        {
+          "path": "modules/bags/match.lua",
+          "sha256": "510ba9f26312960bd987c9b6682b426fc49064a561b3a8ac4d1d2d0488ae1abb",
+          "size": 447,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/bags/match.lua"
+        },
+        {
+          "path": "modules/bags/organize.lua",
+          "sha256": "da78b104669aee685d2e1e300805c3ab4bbc9241b318efeb8172423999b1f61c",
+          "size": 26550,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/bags/organize.lua"
+        },
+        {
+          "path": "modules/bags/rema_scan.lua",
+          "sha256": "ff87a071df2aee5b092a3af149966cf51f84cc08ca027678742f0039195febf8",
+          "size": 5276,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/bags/rema_scan.lua"
+        },
+        {
+          "path": "modules/bags/style.lua",
+          "sha256": "128cb9385e71e109b7b60070365696f6ccb7898a823c89f3d9bdda1095bff4ad",
+          "size": 447,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/bags/style.lua"
+        },
+        {
+          "path": "modules/chat.lua",
+          "sha256": "927611a07b2a4a2537e3cb09c73fe402a06ec7b6b9c5329be91a039d2fc4c719",
+          "size": 6609,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/chat.lua"
+        },
+        {
+          "path": "modules/dock.lua",
+          "sha256": "c944ff0a2f003ce1014de7567b6b6cc3d18aa7100f2857cd74dc536de9cd72ad",
+          "size": 10047,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/dock.lua"
+        },
+        {
+          "path": "modules/dock/opts.lua",
+          "sha256": "b2146a2200edcea8c973094c9ddb1bb2b5e68772a14c78b889f315d4233d94c0",
+          "size": 5810,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/dock/opts.lua"
+        },
+        {
+          "path": "modules/dock/scan.lua",
+          "sha256": "ce23dbbe3eb3347d3da2d4e388373b60e3dfb3c721c73c878d3cdcfa931bf2d9",
+          "size": 1079,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/dock/scan.lua"
+        },
+        {
+          "path": "modules/dock/style.lua",
+          "sha256": "757d6505cca4ae55b72a577d2771377a1810f5b7a98ca795685215905bc8c721",
+          "size": 339,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/dock/style.lua"
+        },
+        {
+          "path": "modules/dock/util.lua",
+          "sha256": "32604722d6924966f48c5693e193dbbceab9e63015b76a77403952a33dbd3694",
+          "size": 304,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/dock/util.lua"
+        },
+        {
+          "path": "modules/frame.lua",
+          "sha256": "daf3e9952bc96a8bd59e293da742cd755f73351b940383651cabd9235387f2ea",
+          "size": 390,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/frame.lua"
+        },
+        {
+          "path": "modules/native_hide.lua",
+          "sha256": "c437ec1314d62fce8c788e211ff8e8c50796e271bedfe237a40381b5777cadb3",
+          "size": 734,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/native_hide.lua"
+        },
+        {
+          "path": "modules/notify.lua",
+          "sha256": "8914ab960164d6259b180db177e67bca9ec9da4be4e4a3968511c3ba0450b37d",
+          "size": 4841,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/notify.lua"
+        },
+        {
+          "path": "modules/party.lua",
+          "sha256": "5c1e8230314584cb51a949bbf67be63f968db2cef913319dfac50e34f8583aa8",
+          "size": 21647,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/party.lua"
+        },
+        {
+          "path": "modules/party/status.lua",
+          "sha256": "57b09944991b24bbe5ba7f844b672daefb470bb08f1764fcb468a3ac335c3738",
+          "size": 6265,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/party/status.lua"
+        },
+        {
+          "path": "modules/party/style.lua",
+          "sha256": "b0f6edda57b81d7a9de0833f0f82c6bd5b9d2f19e26f0ca36698ea05a49e1d0f",
+          "size": 654,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/party/style.lua"
+        },
+        {
+          "path": "modules/status_packets.lua",
+          "sha256": "b0368a16ae70a63a75885149c4ce8401720af8fc42a933e60cc71b0b8df3188d",
+          "size": 927,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/status_packets.lua"
+        },
+        {
+          "path": "modules/targets.lua",
+          "sha256": "1fba42247a15f7af2cbd445b46fc45a2a34ddeb3fde84bff75f14d19517ac04a",
+          "size": 12481,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/targets.lua"
+        },
+        {
+          "path": "modules/targets/combat.lua",
+          "sha256": "70dbc4a2c42562db09d138d19e42fff9640755347ebb7a25311f3c7d984d38f1",
+          "size": 2380,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/targets/combat.lua"
+        },
+        {
+          "path": "modules/targets/debuffs.lua",
+          "sha256": "1442e109833f9fa4ba76174350b9bbc5ed7a1897e8b5d63b946f18ad27b5f44c",
+          "size": 2558,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/targets/debuffs.lua"
+        },
+        {
+          "path": "modules/targets/duration.lua",
+          "sha256": "e66c5c3937f880bd8d75ff424477adfe43a9bc74f4094fa8debd208ea5086a77",
+          "size": 569,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/targets/duration.lua"
+        },
+        {
+          "path": "modules/targets/style.lua",
+          "sha256": "f06e947008064105ae2b52b3ba87df1f4e695c2acbd9ca4efd9080e5e4d4149d",
+          "size": 721,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/targets/style.lua"
+        },
+        {
+          "path": "modules/where.lua",
+          "sha256": "43e418e2e96f7c7a2b79b16654e8f21fcd8d49a109152ffcdaa48f5ea9e8776e",
+          "size": 8220,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/where.lua"
+        },
+        {
+          "path": "modules/where/netstat.lua",
+          "sha256": "2119afc549915bc6ee52b5d8d2eb2da67eef5688272f69a34143dacbe254d00c",
+          "size": 1966,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/where/netstat.lua"
+        },
+        {
+          "path": "modules/where/style.lua",
+          "sha256": "fd51992547b32315e26d887b59e4a5683a163c89da8661348efb05d84bafd8ac",
+          "size": 457,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/mobile-ui/modules/where/style.lua"
+        }
+      ],
+      "id": "mobile-ui",
+      "kind": "lua",
+      "name": "Mobile UI",
+      "version": "0.1.45"
     },
     {
       "authors": [],

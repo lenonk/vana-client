@@ -28,6 +28,7 @@ local GOLD_OFF = { 228, 192, 119, 70 }
 local INK = { 236, 230, 214, 255 }
 
 local SPEED = 4.5 -- bars per second while growing or shrinking
+local GLOW_INTERVAL = 0.1 -- suggestion glow pulse rate (10 Hz instead of every frame)
 local PAD = 8
 
 local hidden = false   -- //hb show | hide
@@ -56,6 +57,7 @@ local function slot_of(key)
 end
 local suggested = {}   -- "kind:id" the battle menu suggests
 local shades = {}      -- "b:i" -> recast shade
+local screen_sig = nil
 local top_dock = false
 
 local function opts()
@@ -324,7 +326,7 @@ end
 -- Animation
 -- ---------------------------------------------------------------------------
 
-local anim, last = nil, nil
+local anim, last, last_glow = nil, nil, -math.huge
 
 local function busy()
   return reveal ~= wanted() or next(suggested) ~= nil
@@ -333,16 +335,26 @@ end
 local function step()
   if mode.is_pad() then return end
   local now = os.clock()
-  local dt = math.min(0.05, math.max(0, now - (last or now)))
-  last = now
   local target = wanted()
   reveal = reveal or target
-  if reveal < target then
-    reveal = math.min(target, reveal + dt * SPEED)
-  elseif reveal > target then
-    reveal = math.max(target, reveal - dt * SPEED)
+  local easing = reveal ~= target
+  if easing then
+    local dt = math.min(0.05, math.max(0, now - (last or now)))
+    last = now
+    if reveal < target then
+      reveal = math.min(target, reveal + dt * SPEED)
+    elseif reveal > target then
+      reveal = math.max(target, reveal - dt * SPEED)
+    end
+    last_glow = now
+    draw()
+  elseif next(suggested) ~= nil then
+    last = now
+    if now - last_glow >= GLOW_INTERVAL then
+      last_glow = now
+      draw()
+    end
   end
-  draw()
   if not busy() and anim then
     events.off(anim)
     anim, last = nil, nil
@@ -599,6 +611,7 @@ function M.rebuild()
     width = PAD + o.slots * o.size + (o.slots - 1) * o.gap + PAD + btn + PAD }
   eff = data.effective(main, sub)
   reveal = math.min(reveal or wanted(), o.bars)
+  shades, screen_sig = nil, nil
   if overlay.on() then
     ui.close(WIN)
     M.recasts()
@@ -625,28 +638,43 @@ function M.recasts()
   if mode.is_pad() or not geo or not eff then return end
   local r = game.recasts()
   local me = game.player()
-  shades = {}
+  local next_shades = {}
   for b = 1, geo.bars do
     for i = 1, geo.slots do
       local cell = eff[b] and eff[b][i]
-      shades[b .. ":" .. i] = cell and cell.macro and slotview.shade(cell.macro, r, me) or nil
+      next_shades[b .. ":" .. i] = cell and cell.macro and slotview.shade(cell.macro, r, me) or nil
     end
   end
+  local next_sig = overlay.screen_sig()
+  if slotview.shades_equal(shades, next_shades) and next_sig == screen_sig then return end
+  shades, screen_sig = next_shades, next_sig
   draw()
+end
+
+local function keys_equal(a, b)
+  for k in pairs(a) do if not b[k] then return false end end
+  for k in pairs(b) do if not a[k] then return false end end
+  return true
 end
 
 events.on("suggestions", function(rows)
   if mode.is_pad() then return end
-  suggested = {}
+  local next_suggested = {}
   for _, r in ipairs(rows or {}) do
-    if r.kind and r.id then suggested[r.kind .. ":" .. r.id] = true end
-    for _, g in ipairs(r.group or {}) do suggested["spell:" .. g] = true end
+    if r.kind and r.id then next_suggested[r.kind .. ":" .. r.id] = true end
+    for _, g in ipairs(r.group or {}) do next_suggested["spell:" .. g] = true end
   end
+  if keys_equal(suggested, next_suggested) then return end
+  suggested = next_suggested
+  last_glow = os.clock()
   animate()
   draw()
 end)
 
-chooser.hooks.picked = function() M.recasts() end
+chooser.hooks.picked = function()
+  shades = nil
+  M.recasts()
+end
 
 function M.rebind()
   -- Assigning keys: none bound, so their presses reach the assignment.

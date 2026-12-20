@@ -49,6 +49,7 @@ local geo = nil          -- current layout: size, slots ({x, y, side, button}), 
 local layouts = {}       -- "view:size" -> layout
 local cells = {}         -- "side:button" -> macro
 local shades = {}        -- "side:button" -> recast shade
+local screen_sig = nil
 local main, sub = nil, nil
 local built_sig = nil
 local built_view = nil   -- "all", "lt", "rt", "lr" or "none"
@@ -416,8 +417,11 @@ function M.recasts()
   if not geo then return end
   local r = game.recasts()
   local me = game.player()
-  shades = {}
-  for key, macro in pairs(cells) do shades[key] = slotview.shade(macro, r, me) end
+  local next_shades = {}
+  for key, macro in pairs(cells) do next_shades[key] = slotview.shade(macro, r, me) end
+  local next_sig = overlay.screen_sig()
+  if slotview.shades_equal(shades, next_shades) and next_sig == screen_sig then return end
+  shades, screen_sig = next_shades, next_sig
   draw()
 end
 
@@ -425,7 +429,8 @@ end
 function M.redraw()
   if not geo or not main then return end
   refresh_cells()
-  draw()
+  shades, screen_sig = nil, nil
+  M.recasts()
 end
 
 function M.tile_drag_ended()
@@ -614,6 +619,7 @@ function M.rebuild()
   idle_hover = false
   geo = layout(built_view, size)
   refresh_cells()
+  shades = nil
   if overlay.on() then
     ui.close(WIN)
     M.recasts()

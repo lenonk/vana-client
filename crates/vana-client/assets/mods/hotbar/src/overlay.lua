@@ -44,6 +44,12 @@ local function screen()
   return scr, scr.ui_scale or 1
 end
 
+function M.screen_sig()
+  if not M.on() then return nil end
+  local scr, u = screen()
+  return string.format("%d:%d:%.4f", scr.width, scr.height, u)
+end
+
 function M.clear(prefix)
   for id in pairs(live[prefix] or {}) do
     places[id] = nil
