@@ -1328,9 +1328,11 @@ impl Host for LiveHost<'_> {
                     a.play = None;
                 }
             }
-            // FUN_100b53b0 also clears the model's default name (+0x7d8), so the default comes back now.
-            // Both first stop the scheduler the last motion op started on the actor (FUN_10087d40: vtable +0x29c on
-            // +0x1ec / +0x1f4, as op 0x50), so its later motions never start: the memorandoll's 'bru0' (Sparks
+            // Ops 0x5e / 0x6b (FUN_100b72d0 / FUN_100b7160, 30261204_0) on an actor with a skeleton model: the idle
+            // name (+0x7c8), and the model's current status name blanked (+0x7d8 = "    "), so FUN_100c84b0 queues
+            // the idle now, over a looping scheduler motion too (the player's wind 'pfi' in Reisenjima Sanctorium
+            // event 0xc ends at op 0x6b 'idl0'). Both first stop the scheduler the last motion op started on the
+            // actor (FUN_10087e30, as op 0x50), so its later motions never start: the memorandoll's 'bru0' (Sparks
             // intro) would go on to its looping 'br10' shake after op 0x6b set 'idl0'.
             Effect::IdleMotion { actor, name } => {
                 let id = self.wid(actor);
@@ -1340,6 +1342,9 @@ impl Host for LiveHost<'_> {
                 self.st.idle.insert(id, name);
                 if let Some(p) = self.w.actors.get_mut(&id).and_then(|a| a.play.as_mut()) {
                     p.cut();
+                }
+                if let Some(a) = self.w.actors.get_mut(&id).filter(|a| a.character.is_some()) {
+                    a.status_blank();
                 }
             }
             Effect::Send(p) => match p {
