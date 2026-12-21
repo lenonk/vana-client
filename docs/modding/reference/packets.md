@@ -212,7 +212,7 @@ local text = "Hello!"
 packets.inject_out(0x0B5, string.pack("<BB", 0, 0) .. text .. "\0")
 ```
 
-The packet is queued. After this frame's mod phase it goes through every mod's `on_out` hooks (with `injected = true`) and is then sent. Send only packets whose layout you know: the client does not check them.
+The packet is queued. After this frame's mod phase it goes through every mod's `on_out` hooks (with `injected = true`) and is then sent. Before a zone's zone-in (at a zone change, or the login from the character screen) it is held until the client's first datagram after the zone-in has gone, then sent at once; one held when the session ends again before that (another zone change, a logout) is not sent. While a datagram of the client's own is with the `on_out` hooks, an injected packet waits for it and goes after it. Send only packets whose layout you know: the client does not check them.
 
 ## `packets.build`
 

@@ -2034,6 +2034,10 @@ struct Session<'a> {
     /// away).
     away_in: usize,
     away_out: usize,
+    /// The session's first timer datagram after the zone-in has gone (sent, or handed to the hooks).
+    opened: bool,
+    /// A mod's own batches (`packets.inject_out`, session 0) that came before that datagram, held for after it.
+    early: Vec<Vec<u8>>,
 }
 
 fn session(
@@ -2080,6 +2084,8 @@ fn session(
         hooked_in: Vec::new(),
         away_in: 0,
         away_out: 0,
+        opened: false,
+        early: Vec::new(),
     };
     loop {
         if let Some(packets) = s.receive()? {
@@ -2092,6 +2098,7 @@ fn session(
         s.retry_login()?;
         s.commands()?;
         s.send_due()?;
+        s.send_early()?;
     }
 }
 
@@ -2901,7 +2908,11 @@ impl Session<'_> {
                     if g == self.sess {
                         self.away_out = self.away_out.saturating_sub(1);
                     }
-                    if (g == 0 || g == self.sess) && !packets.is_empty() {
+                    // A mod's batch waits behind the zone-in's first datagram, behind one of ours still at the
+                    // hooks, and behind an older held one, so it never overtakes them (`send_early`).
+                    if g == 0 && (!self.opened || self.away_out > 0 || !self.early.is_empty()) {
+                        self.early.extend(packets);
+                    } else if (g == 0 || g == self.sess) && !packets.is_empty() {
                         self.map.send(&packets)?;
                         self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
                         self.tx_seen = self.map.bytes_out;
@@ -3061,11 +3072,30 @@ impl Session<'_> {
             let sent_here = !hooked && self.away_out == 0;
             self.queue.clear();
             self.last_send = Instant::now();
+            self.opened = true;
             if sent_here {
                 self.round_done();
             } else {
                 self.publish_waiting();
             }
+        }
+        Ok(())
+    }
+
+    /// A mod's held batches (`commands`), once the session's first timer datagram after the zone-in has gone and no
+    /// batch of ours is at the hooks: in the next datagram, sent at once (it carries what is still unacknowledged too).
+    /// So the zone-in's 0x00C / 0x011 go first, a mod's packet no longer goes before the server's zone-in answer, and
+    /// a mod's packet never overtakes one of ours that went to the hooks before it. Ours, not retail's: retail holds
+    /// nothing back (the connect, FUN_100fa000, clears the send queue, and each datagram, the login's too, carries
+    /// what is queued: FUN_100fab40 -> FUN_100fdd40). Seen in game: a mod's 0x114 sent beside a warp's login, then a
+    /// logout (MODLOG "A mod's packet injected before the zone-in waits for it").
+    fn send_early(&mut self) -> Result<()> {
+        if self.opened && self.away_out == 0 && !self.early.is_empty() {
+            let early = std::mem::take(&mut self.early);
+            self.map.send(&early)?;
+            self.stats.sent.fetch_add(self.map.bytes_out - self.tx_seen, Relaxed);
+            self.tx_seen = self.map.bytes_out;
+            self.publish_waiting();
         }
         Ok(())
     }
@@ -3084,6 +3114,103 @@ impl Session<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A mod's injected batch (session 0) before the zone-in is held, and goes in the next datagram after the
+    /// session's first timer datagram (the zone-in's 0x00C); after that one goes at once, unless a batch of ours is
+    /// at the hooks, which it then follows.
+    #[test]
+    fn injected_before_the_zone_in_waits_for_it() {
+        let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        server.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
+        let datagrams = || {
+            let mut buf = [0u8; 2048];
+            std::iter::from_fn(|| server.recv(&mut buf).ok()).count()
+        };
+        let mut table = vec![0u8; 2048];
+        for b in 0..=255u8 {
+            let i = (b as i8 as i32 + 0x80) as usize;
+            table[i * 4..i * 4 + 4].copy_from_slice(&(b as u32).to_le_bytes());
+            table[(i + 0x100) * 4..(i + 0x100) * 4 + 4].copy_from_slice(&8u32.to_le_bytes());
+        }
+        let codec = Codec::from_table(&table).unwrap();
+        let login = MapLogin {
+            char_id: 1,
+            name: "Test".into(),
+            map: (Ipv4Addr::LOCALHOST, 0),
+            search: (Ipv4Addr::LOCALHOST, 0),
+            key: [7; 20],
+            old_key: None,
+            lsb: None,
+            pol: None,
+        };
+        let (tx, _events) = channel();
+        let (commands, rx) = channel();
+        let (me, stats, hooks) = (Mutex::new(SelfState::default()), NetStats::default(), AtomicU8::new(0));
+        let mut s = Session {
+            addr: server.local_addr().unwrap(),
+            login: &login,
+            account: "",
+            tx: &tx,
+            rx: &rx,
+            me: &me,
+            stats: &stats,
+            hooks: &hooks,
+            sess: 1,
+            map: MapSession::connect(server.local_addr().unwrap(), &[7; 20], codec).unwrap(),
+            rx_seen: 0,
+            tx_seen: 0,
+            tries: 1,
+            answered: false,
+            zoned: false,
+            queue: Vec::new(),
+            gate: SendGate::default(),
+            last_send: Instant::now(),
+            base: 400,
+            interval: 400,
+            wanted: wanted_interval(&stats, false, None),
+            server_base: None,
+            my_index: 0,
+            npc_logged: 0,
+            hooked_in: Vec::new(),
+            away_in: 0,
+            away_out: 0,
+            opened: false,
+            early: Vec::new(),
+        };
+        let step = |s: &mut Session| {
+            s.commands().unwrap();
+            s.send_due().unwrap();
+            s.send_early().unwrap();
+        };
+        // Before the zone-in: held, nothing sent.
+        commands.send(NetCommand::SendBatch(0, vec![build(0x114, &[])])).unwrap();
+        step(&mut s);
+        assert_eq!((s.early.len(), s.map.pending(), datagrams()), (1, 0, 0));
+        // Zoned in, before the send timer: still held.
+        s.zoned = true;
+        s.last_send = Instant::now();
+        s.queue.push(build(0x00C, &[0u8; 8]));
+        step(&mut s);
+        assert_eq!((s.early.len(), s.map.pending(), datagrams()), (1, 0, 0));
+        // The timer's datagram with the 0x00C, then the held 0x114 in one of its own.
+        s.last_send = Instant::now() - Duration::from_secs(5);
+        step(&mut s);
+        assert_eq!((s.early.len(), s.map.pending(), datagrams()), (0, 2, 2));
+        // No more timer datagrams in this test (each `datagrams()` waits out its read timeout).
+        s.interval = 60_000;
+        // After that an injected batch goes at once.
+        commands.send(NetCommand::SendBatch(0, vec![build(0x114, &[])])).unwrap();
+        step(&mut s);
+        assert_eq!((s.early.len(), s.map.pending(), datagrams()), (0, 3, 1));
+        // While a batch of ours is at the hooks an injected one waits, and follows it when it comes back.
+        s.away_out = 1;
+        commands.send(NetCommand::SendBatch(0, vec![build(0x114, &[])])).unwrap();
+        step(&mut s);
+        assert_eq!((s.early.len(), s.map.pending(), datagrams()), (1, 3, 0));
+        commands.send(NetCommand::SendBatch(1, vec![build(0x05B, &[0u8; 16])])).unwrap();
+        step(&mut s);
+        assert_eq!((s.early.len(), s.away_out, s.map.pending(), datagrams()), (0, 0, 5, 2));
+    }
 
     /// LoginState by the 0x00A handler's jump table (0x100fb790): only 3, 4 and 5 are returns from PlayOnline.
     #[test]
