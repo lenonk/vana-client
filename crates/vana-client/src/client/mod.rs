@@ -6290,7 +6290,9 @@ struct Actor {
     /// Scheduler op 0x89 (drawobj +0x840 bit 1): ticks left with no head-look, and the x / z it started at (taken on
     /// the first frame); it ends early on a move of more than 1 in x or z (FUN_1005f540).
     look_hold: Option<(f32, Option<(f32, f32)>)>,
-    /// Drawobj +0x840 bit 23 (scheduler op 0xba): the status motion (idle / walk / run) is not switched.
+    /// Drawobj +0x840 bit 23 (scheduler op 0xba): the status motion (idle / walk / run) is not switched, nor queued
+    /// again after a counted motion (FUN_100c84b0, 30261204_0). Off again with event ops 0x5e / 0x6b, the actor's
+    /// unbind and the event's end (FUN_100d5520(0)).
     motion_lock: bool,
     /// Model +0x83e: the drawn override per slot (main, sub; ops 0xa7 / 0xa8 / 0x9b), and 0x9b's ticks left.
     draw_override: [bool; 2],
@@ -13577,8 +13579,12 @@ impl App {
                 (actor.alpha, actor.fade, actor.spop) = (0.0, None, true);
             }
             (actor.shadow_off, actor.noblob) = shadow;
-            // The off-hand flag is drawobj +0x840 bit 6, so a new model starts without it.
+            // The off-hand flag is drawobj +0x840 bit 6, so a new model starts without it; so is op 0xba's lock (bit
+            // 23): the drawobj's init FUN_100c5e50 (30261204_0) clears it (FUN_100d5520(0)). A lock the old model's
+            // scheduler queued (applied later this update) goes with it.
             actor.off_hand = false;
+            actor.motion_lock = false;
+            world.effects.motion_locks.retain(|&(i, _)| i != id);
             actor.source = Some(source);
             // A look already loaded is shared at once; one load serves every actor waiting for it. An actor already
             // drawn keeps its old model until the new one is on the GPU (no blink: retail drops it and its target).
@@ -20565,6 +20571,14 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
     }
 }
 
+/// FUN_100c84b0 (30261204_0) returns before it queues the status motion while +0x840 bit 23 is up (scheduler op 0xba,
+/// FUN_100d5520): the last pose of a counted motion holds while it is up, or until another motion is queued over it.
+/// Op 0x28 (the stance op) queues by itself (FUN_100580b0 case 0x28 -> FUN_100cda10), past the lock. *(ours: an empty queue still takes its
+/// stand-in.)*
+fn lock_holds(motion_lock: bool, stance: bool, empty: bool) -> bool {
+    motion_lock && !stance && !empty
+}
+
 /// Each actor's model, motion, pose, attach points and lights, the visible set and the poses up; the actors seen
 /// and those out of reach come back.
 fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer, wf: &mut WorldFrame) {
@@ -20758,8 +20772,9 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             rates.extend(v.iter().map(|_| None));
             starts.extend(v);
         }
-        // FUN_100c83c0: re-queued on a name change, a counted end or a blanked +0x7d8; a rate change alone goes on the
-        // newest entries. Op 0x28 (0x1005b12e) queues it past the +0x80 hold. *(ours: so does an empty queue, not a rod.)*
+        // FUN_100c84b0 (30261204_0): re-queued on a name change, a counted end or a blanked +0x7d8; a rate change alone
+        // goes on the newest entries. Scheduler op 0x28 (FUN_100580b0 case 0x28) queues it itself (FUN_100cda10), past
+        // the +0x80 hold. *(ours: so does an empty queue, not a rod.)*
         let stance = a.status_force.is_some_and(|b| b >= 0.0);
         if stance || !held || (!fishrod::is_rod(*id) && a.q.regions[..5].iter().all(|l| l.is_empty())) {
             // Motion and rate as FFXiMain picks them (FUN_100c6b70 / FUN_100c8930 / FUN_100c8bb0).
@@ -20789,8 +20804,10 @@ fn pose_actors(gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer
             // FUN_100c6380 tests it: the scheduler's next motion takes over from the last pose, not from the status.
             let ended = a.q.done && starts.is_empty();
             let force = a.status_force;
-            if falling {
-            } else if ended || force.is_some() || s != a.q_status {
+            let repick = ended || force.is_some() || s != a.q_status;
+            let locked = lock_holds(a.motion_lock, stance, a.q.regions[..5].iter().all(|l| l.is_empty()));
+            if falling || (repick && locked) {
+            } else if repick {
                 let (blend, carry, why) = match force {
                     Some(b) if b >= 0.0 => (b, false, "stance op"),
                     // After a counted motion: in over its out length, from the start.
@@ -22622,6 +22639,16 @@ pub(crate) fn egui_pass(ctx: &egui::Context, raw: egui::RawInput, ui: impl FnMut
 
 #[cfg(test)]
 mod tests {
+    /// Op 0xba's lock keeps a counted motion's last pose (Tenzen's knock-down in Reisenjima Sanctorium event 0xb
+    /// stayed down until his kneel); op 0x28 and an empty queue still get their status motion.
+    #[test]
+    fn motion_lock_holds_the_last_pose() {
+        assert!(lock_holds(true, false, false));
+        assert!(!lock_holds(false, false, false));
+        assert!(!lock_holds(true, true, false), "op 0x28 queues past the lock");
+        assert!(!lock_holds(true, false, true), "nothing to hold: the stand-in");
+    }
+
     /// A zone-in into the zone already loaded may keep the scene only while no event area is involved: one shown,
     /// asked for or loading sends the zone-in through the load, as retail's does every time.
     #[test]

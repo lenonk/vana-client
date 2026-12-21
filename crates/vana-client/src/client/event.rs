@@ -1328,16 +1328,18 @@ impl Host for LiveHost<'_> {
                     a.play = None;
                 }
             }
-            // FUN_100b53b0 also clears the model's default name (+0x7d8), so the default comes back now.
-            // Both first stop the scheduler the last motion op started on the actor (FUN_10087d40: vtable +0x29c on
-            // +0x1ec / +0x1f4, as op 0x50), so its later motions never start: the memorandoll's 'bru0' (Sparks
-            // intro) would go on to its looping 'br10' shake after op 0x6b set 'idl0'.
+            // Ops 0x5e / 0x6b (FUN_100b72d0 / FUN_100b7160, 30261204_0) on a skeleton actor: the idle name (+0x7c8),
+            // the model's default name blanked (+0x7d8), so the default comes back now, and the op 0xba lock off
+            // (FUN_100d5520(0)). Both first stop the scheduler the last motion op started on the actor
+            // (FUN_10087e30, as op 0x50), so its later motions never start: the memorandoll's 'bru0' (Sparks intro)
+            // would go on to its looping 'br10' shake after op 0x6b set 'idl0'.
             Effect::IdleMotion { actor, name } => {
                 let id = self.wid(actor);
                 if let Some((sched, target)) = self.st.event_sched.get(&id).cloned() {
                     self.stop_scheduler(id, target, &sched);
                 }
                 self.st.idle.insert(id, name);
+                unlock(self.w, id);
                 if let Some(p) = self.w.actors.get_mut(&id).and_then(|a| a.play.as_mut()) {
                     p.cut();
                 }
@@ -3523,6 +3525,9 @@ fn finish(w: &mut World, mut live: Box<Live>, cancelled: bool) {
         if let Some(a) = w.actors.get_mut(id) {
             a.blink_off = false;
         }
+        // FUN_100ae4e0 (30261204_0) unbinds each (FUN_1008ef20 -> FUN_100bd6e0), which takes a skeleton actor's op
+        // 0xba lock off (FUN_100d5520(0)), so its status motion comes back.
+        unlock(w, *id);
     }
     for id in &live.st.despawned {
         w.forget_entity(*id);
@@ -3900,14 +3905,26 @@ pub fn respawned(w: &mut World, id: u32) {
     }
 }
 
-/// FUN_1008ee30 from a slot reset: the actor leaves the event (+0x120 bits 7 / 8 off).
+/// FUN_1008ef20 (30261204_0) from a slot reset: the actor leaves the event (+0x120 bits 7 / 8 off). Its saved state
+/// (+0xd4) goes through FUN_100bd6e0, which takes a skeleton actor's op 0xba lock off (FUN_100d5520(0)).
 pub fn unbind(w: &mut World, id: u32) {
-    if let Some(l) = &mut w.event {
-        l.st.bound.remove(&id);
-        l.st.despawned.remove(&id);
-        l.st.poses.remove(&id);
-        l.st.detached.insert(id);
+    let Some(l) = &mut w.event else { return };
+    let was = l.st.bound.remove(&id);
+    l.st.despawned.remove(&id);
+    l.st.poses.remove(&id);
+    l.st.detached.insert(id);
+    if was {
+        unlock(w, id);
     }
+}
+
+/// FUN_100d5520(0): a skeleton actor's op 0xba lock off. A lock the effects queued this frame (`motion_locks`, applied
+/// after the event's update) goes too: retail writes the bit as the op runs, so a clear after it stands.
+fn unlock(w: &mut World, id: u32) {
+    if let Some(a) = w.actors.get_mut(&id).filter(|a| a.character.is_some()) {
+        a.motion_lock = false;
+    }
+    w.effects.motion_locks.retain(|&(i, _)| i != id);
 }
 
 /// An event holds this actor (bound, or taking part while it waits): a despawn waits for the end.
