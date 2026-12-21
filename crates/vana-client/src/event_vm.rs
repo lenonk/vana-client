@@ -3902,6 +3902,54 @@ mod tests {
         assert_eq!((rt.mem.m[1], rt.mem.m[2]), (0b100, 0x300));
     }
 
+    /// Op 0x55 (FUN_100b4be0, 30261204_0) holds only while both actors have their model (+0x120 bit 9), asked again
+    /// at each poll: a scheduler task that never ends holds the event until the actor's model is gone, then it goes on.
+    #[test]
+    fn sched_wait_ends_with_the_model() {
+        struct Freed {
+            s: Scripted,
+            model: bool,
+        }
+        impl Host for Freed {
+            fn effect(&mut self, e: Effect) {
+                self.s.effect(e)
+            }
+            fn busy(&mut self, b: &Busy) -> bool {
+                self.s.busy(b)
+            }
+            fn modelled(&self, _actor: u32) -> bool {
+                self.model
+            }
+        }
+        // op 0x45 file 0, self, self, tag, param 0; op 0x55 file 0, self, self, tag; event_end.
+        let me = [0xf8, 0xff, 0xff, 0x7f];
+        let mut code = vec![0x45, 0x00, 0x00];
+        code.extend_from_slice(&me);
+        code.extend_from_slice(&me);
+        code.extend_from_slice(b"test");
+        code.extend_from_slice(&[0x00, 0x00, 0x55, 0x00, 0x00]);
+        code.extend_from_slice(&me);
+        code.extend_from_slice(&me);
+        code.extend_from_slice(b"test");
+        code.extend_from_slice(&[0x21, 0x00]);
+        let actor = 0x010e_601b;
+        let blocks = vec![event::Block { actor, events: vec![(1, 0)], consts: vec![], code }];
+        let start = Start { zone: 230, event: 1, target: actor, ..Default::default() };
+        // The test host's frame stays 0 here, so the scheduler it started stays busy: a task that never ends.
+        let mut host = Freed { s: Scripted::new(&[]), model: true };
+        let mut rt = Runtime::start(blocks, None, start, Memory::default(), &mut host);
+        for _ in 0..60 {
+            rt.tick(&mut host, 1.0);
+        }
+        assert!(host.s.log.iter().any(|e| matches!(e, Effect::Scheduler { .. })), "the scheduler started");
+        assert!(!rt.done(), "op 0x55 holds while the task runs and the model is there");
+        host.model = false;
+        for _ in 0..5 {
+            rt.tick(&mut host, 1.0);
+        }
+        assert!(rt.done(), "the model gone, op 0x55 lets the event go on");
+    }
+
     /// Op 0x6c on an actor without a model (FUN_100b5800, +0x120 bit 9 clear) passes over it: no fade.
     #[test]
     fn fade_needs_model() {

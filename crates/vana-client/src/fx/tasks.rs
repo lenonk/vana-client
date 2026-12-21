@@ -455,6 +455,16 @@ impl Effects {
         });
     }
 
+    /// The speed of the scheduler `on_event_scheduler` just queued on (a1, a2): the start op's operand n > 1 makes it
+    /// n / the scheduler's length (FUN_100574e0 +0x9c, 30261204_0), as the camera runner's copy plays it.
+    pub fn set_event_scheduler_speed(&mut self, file: u32, name: u32, a1: Who, a2: Who, speed: f32) {
+        if let Some(p) =
+            self.pending.iter_mut().rev().find(|p| p.file == Some(file) && p.name == name && p.a1 == a1 && p.a2 == a2)
+        {
+            p.speed = speed;
+        }
+    }
+
     /// Event opcodes 0x52 and family: that scheduler's tasks on (a1, a2) end.
     pub fn stop_event_scheduler(&mut self, file: u32, name: u32, a1: Who, a2: Who) {
         self.pending.retain(|p| !(p.file == Some(file) && p.name == name && p.a1 == a1 && p.a2 == a2));
@@ -6310,6 +6320,105 @@ mod event_camera_tests {
         // cut2 and Bahamut's waves start 18.8 s in (the user's run: 19:55:21.146 against main at 19:55:02.310).
         assert!((1110..1150).contains(&shots[1].0), "{shots:?}");
         assert_eq!((shots[0].2, shots[1].2), (300.0, 420.0));
+    }
+}
+
+#[cfg(test)]
+mod event_wait_tests {
+    use super::*;
+    use crate::dat::generator::fourcc;
+
+    /// Zone 230 event 0x3a7 (DAT 57080): `sa15` turns the blur on, then the script runs `0000` (op 0x0e, alpha 0:
+    /// the blur off), waits for it (op 0x55) and stops it (op 0x52). The wait asks `event_scheduler_running`
+    /// (client/event.rs): it must be true from the start, before the effects tick, and false once `0000` has run its
+    /// op, or the stop drops the task with its op unrun and the blur stays on after the scene.
+    #[test]
+    fn scheduler_counts_as_running_until_its_ops_ran() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let index = std::sync::Arc::new(index);
+        let (Ok(f0), Ok(_)) = (index.read(0), index.read(57080)) else { return };
+        let mut fx = Effects::new();
+        fx.set_global(Library::load(0, f0).unwrap());
+        fx.set_index(index);
+        let start = std::time::Instant::now();
+        while !fx.libs_ready(&[57080]) && start.elapsed().as_secs() < 30 {
+            fx.poll_loads();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let name = u32::from_le_bytes(fourcc("0000"));
+        fx.on_event_scheduler(57080, name, Who::None, Who::None);
+        assert!(fx.event_scheduler_running(57080, name, Who::None, Who::None), "running before the effects tick");
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::ZERO,
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        let mut ops = Vec::new();
+        for _ in 0..60 {
+            if !fx.event_scheduler_running(57080, name, Who::None, Who::None) {
+                break;
+            }
+            fx.tick(&f, &crate::fx::NoActors);
+            ops.extend(std::mem::take(&mut fx.screen_ops));
+        }
+        assert!(!fx.event_scheduler_running(57080, name, Who::None, Who::None), "ended");
+        assert!(ops.iter().any(|o| o.0 == 0x0e && o.1[3] == 0), "the blur-off op ran: {ops:?}");
+    }
+
+    /// DAT 30866's `s083` is 120 ticks long; an event starts it with n = 60 (speed 0.5) and waits on it. The effects
+    /// task ends with the runner's copy (60 ticks, and the few the pending entry and the end op take), not at 120.
+    #[test]
+    fn sped_up_scheduler_ends_with_its_runner() {
+        let Ok(index) = crate::dat::DatIndex::open(&crate::config::Config::load().ffxi_dir()) else { return };
+        let index = std::sync::Arc::new(index);
+        let (Ok(f0), Ok(bytes)) = (index.read(0), index.read(30866)) else { return };
+        assert_eq!(crate::event_vm::scheduler_ticks(&bytes, "s083", 0), Some(120.0));
+        let mut fx = Effects::new();
+        fx.set_global(Library::load(0, f0).unwrap());
+        fx.set_index(index);
+        let start = std::time::Instant::now();
+        while !fx.libs_ready(&[30866]) && start.elapsed().as_secs() < 30 {
+            fx.poll_loads();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let f = Frame {
+            dt: 1.0,
+            seconds: 1.0 / 60.0,
+            dayfrac: 0.5,
+            view: Mat4::IDENTITY,
+            view_rot: Mat4::IDENTITY,
+            eye: Vec3::ZERO,
+            draw_distance: 2000.0,
+            area_light: Vec3::ONE,
+            focal: 350.0,
+            moon_phase: 0,
+            weekday: 0,
+        };
+        let name = u32::from_le_bytes(fourcc("s083"));
+        let mut ticks = |speed: Option<f32>| {
+            fx.on_event_scheduler(30866, name, Who::None, Who::None);
+            if let Some(s) = speed {
+                fx.set_event_scheduler_speed(30866, name, Who::None, Who::None, s);
+            }
+            let mut n = 0;
+            while n < 600 && fx.event_scheduler_running(30866, name, Who::None, Who::None) {
+                fx.tick(&f, &crate::fx::NoActors);
+                n += 1;
+            }
+            n
+        };
+        let slow = ticks(None);
+        let fast = ticks(Some(0.5));
+        assert!((120..=126).contains(&slow), "speed 1: {slow}");
+        assert!((60..=66).contains(&fast), "speed 0.5: {fast}");
     }
 }
 

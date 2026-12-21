@@ -1164,6 +1164,12 @@ impl Host for LiveHost<'_> {
                     (p, Some(l)) if p > 1 && total > 0.0 => l / total,
                     _ => 1.0,
                 };
+                // The effects task plays at the same speed (one task in the retail client, FUN_100574e0,
+                // 30261204_0), so op 0x55's wait on it ends with the runner's copy.
+                if speed != 1.0 {
+                    let n = u32::from_le_bytes(crate::dat::generator::fourcc(&tag));
+                    self.w.effects.set_event_scheduler_speed(file, n, who[0], who[1], speed);
+                }
                 let sc = &mut self.w.screen;
                 let now = sc.tick;
                 sc.scheds.retain(|x| !(x.file == file && x.tag == tag && x.actor == actor && x.target == target));
@@ -2259,12 +2265,33 @@ impl Host for LiveHost<'_> {
             return self.w.credits.as_ref().is_some_and(|c| !c.done);
         }
         match b {
-            Busy::Scheduler { file, tag, actor, target } => self
-                .w
-                .screen
-                .scheds
-                .iter()
-                .any(|s| s.file == *file && &s.tag == tag && s.actor == *actor && s.target == *target),
+            // Op 0x55 (FUN_100b4a40 -> FUN_100b4be0 -> FUN_10062fc0, 30261204_0) holds while the scheduler's file is
+            // listed but not ready (FUN_10073e70, FUN_10071150), or while a task of it on (actor, target) is in the
+            // effect task list (FUN_10057110). Op 0x45 made that task at once (FUN_10062f10 -> FUN_10056d70;
+            // FUN_100732a0 reads a file not in yet before it returns), so the wait outlasts its first ops. Ours has two
+            // halves: the camera runner's copy (`screen.scheds`) and the effects task, which starts at the next
+            // effects tick (`on_event_scheduler`'s pending entry). Both count: with only the runner's, a scheduler with
+            // no waits ended at once, and the op 0x52 after the wait dropped the effects task before its ops ran (zone
+            // 230 event 0x3a7's '0000' and its op 0x0e that turns the blur off, so the blur stayed on).
+            Busy::Scheduler { file, tag, actor, target } => {
+                let runner = self
+                    .w
+                    .screen
+                    .scheds
+                    .iter()
+                    .any(|s| s.file == *file && &s.tag == tag && s.actor == *actor && s.target == *target);
+                let who = |a: u32| {
+                    if a == 0 { crate::fx::sched::Who::None } else { crate::fx::sched::Who::Actor(self.wid(a)) }
+                };
+                let (a, t) = (who(*actor), who(*target));
+                runner
+                    || self.w.effects.event_scheduler_running(
+                        *file,
+                        u32::from_le_bytes(crate::dat::generator::fourcc(tag)),
+                        a,
+                        t,
+                    )
+            }
             // Done turning: FUN_10089810 stops the step schedulers.
             Busy::Turning { actor } => {
                 let id = self.wid(*actor);
@@ -2380,8 +2407,32 @@ impl Host for LiveHost<'_> {
         id == self.w.my_id || self.w.entities.contains_key(&id)
     }
 
+    /// +0x120 bit 9: the actor has its model object. FUN_1008f830 (30261204_0) sets the bit as it makes the model
+    /// (+0xa0), before the model's files are in, and clears it when the model object can't be made; FUN_100929f0
+    /// clears it as it frees the model. Ours: a character model loaded, or one on its way (a look queued for the
+    /// loader, as `remake_look` queues an event's, or its key loading), and not freed for an unload mark since. A
+    /// failed load counts as none (ours, not retail's: retail keeps the bit when only the files are bad), so a
+    /// scheduler wait on it can't hold the event for ever. Ships count once loaded, doors and lifts always (no model
+    /// to wait for; not checked against the retail client's door actors).
     fn modelled(&self, actor: u32) -> bool {
-        self.st.models.on() && self.ready(actor)
+        if !self.st.models.on() || !self.ready(actor) {
+            return false;
+        }
+        let id = self.wid(actor);
+        if self.w.ships.actors.contains_key(&id)
+            || self.w.entities.get(&id).is_some_and(|e| e.door != 0 || e.lift.is_some())
+        {
+            return true;
+        }
+        if self.w.unloaded.contains_key(&id) {
+            return false;
+        }
+        self.w.event_looks.iter().any(|(x, _)| *x == id)
+            || self
+                .w
+                .actors
+                .get(&id)
+                .is_some_and(|a| a.character.is_some() || (!a.failed && self.w.models_loading.contains(&a.key)))
     }
 
     fn name(&self, actor: u32) -> String {
