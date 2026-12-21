@@ -885,11 +885,10 @@ impl LiveHost<'_> {
         if a == PLAYER { self.w.my_id } else { a }
     }
 
-    /// Op 0xb6 (FUN_100b1150) on the event actor's look (0x16: the player's): 0 face (a model NPC's model), 1 race (its
-    /// race code), 2..0xa slot sub - 2
-    /// (face head body hands legs feet main sub range), 0xb race and slots 0..7, 0xc the fixed model val@2 (type 7),
-    /// 0x16 race, face and slots 1..8 of the player. 0xd / 0xe (race and slots with flags) and the scales 0xf / 0x17
-    /// are not applied yet.
+    /// Op 0xb6 (FUN_100b1240, 30261204_0) on the event actor's look (0x16: the player's): 0 face (a model NPC's
+    /// model), 1 race (its race code), 2..0xa slot sub - 2 (face head body hands legs feet main sub range), 0xb race
+    /// and slots 0..7, 0xc the fixed model val@2 (type 7), 0x16 race, face and slots 1..8 of the player, 0xd / 0xe a
+    /// chocobo look (race and four or five slots), 0xf / 0x17 the event actor's / player's scale.
     fn event_look(&mut self, sub: u8, actor: u32, args: &[Arg]) {
         use crate::dat::npc::NpcLook;
         let id = if matches!(sub, 0x16 | 0x17) { self.w.my_id } else { self.wid(actor) };
@@ -936,20 +935,7 @@ impl LiveHost<'_> {
             Some(super::Source::Pc(l)) | Some(super::Source::Npc(NpcLook::Equipped(l))) => l,
             _ => crate::dat::character::Look::default(),
         };
-        let set = |l: &mut crate::dat::character::Look, slot: usize, val: u16| {
-            let val = val & 0x0fff;
-            match slot {
-                0 => l.face = val,
-                1 => l.head = val,
-                2 => l.body = val,
-                3 => l.hands = val,
-                4 => l.legs = val,
-                5 => l.feet = val,
-                6 => l.main = val,
-                7 => l.sub = val,
-                _ => {}
-            }
-        };
+        let set = set_look_slot;
         let source = match sub {
             0 => {
                 set(&mut look, 0, v(0));
@@ -5100,9 +5086,44 @@ pub fn source_line(w: &mut World, source: u16, id: u16, num: [u32; 5], mode: u8,
     }
 }
 
+/// Op 0xb6's slot words (FUN_100b1240, 30261204_0): slot k (face head body hands legs feet main sub range) is the
+/// word at +0xfc + 2k, +0x10c the range for k = 8; the model loader (FUN_100d3050, 30261204_0) reads the id from its
+/// low 12 bits.
+fn set_look_slot(l: &mut crate::dat::character::Look, slot: usize, val: u16) {
+    let val = val & 0x0fff;
+    match slot {
+        0 => l.face = val,
+        1 => l.head = val,
+        2 => l.body = val,
+        3 => l.hands = val,
+        4 => l.legs = val,
+        5 => l.feet = val,
+        6 => l.main = val,
+        7 => l.sub = val,
+        8 => l.range = val,
+        _ => {}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Op 0xb6 sub 0xa (slot 8) gives an actor its range model, as the pipers' threads do (zone 244 Valeriano and
+    /// zone 82 Shrouded Piper: `event_actor_look sub 10, #67`, the pipe's file 9416 + 67 for a Hume); slot 9 and
+    /// above change nothing, and the slot nibble is dropped.
+    #[test]
+    fn look_slot_sets_the_range() {
+        let mut l = crate::dat::character::Look { race: 1, main: 3, ..Default::default() };
+        set_look_slot(&mut l, 8, 67);
+        assert_eq!((l.range, l.main), (67, 3));
+        set_look_slot(&mut l, 8, 0x8000 | 12);
+        assert_eq!(l.range, 12);
+        let before = l;
+        set_look_slot(&mut l, 9, 5);
+        assert_eq!(l, before);
+        assert_eq!(crate::dat::character::part_file(1, 8, 67), Some(9483));
+    }
 
     /// An event asks for as many missing actors as the queue has room for, less ASK_SPARE and its own recent asks,
     /// in block order; one ask still goes into a nearly full queue, never the last slot.

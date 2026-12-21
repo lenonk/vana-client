@@ -895,8 +895,8 @@ pub const SLOTS: [&str; 9] = ["face", "head", "body", "hands", "legs", "feet", "
 
 /// Per race 1..8, per slot (face head body hands legs feet main sub range): up to six
 /// (first file id, count) ranges that model ids walk in order. From FFXiMain .data: pointer per
-/// race at 0x1035f378 (retail 30261006_0; 0x10353ad8 in 2019), 9 x 48-byte records; read by the PC model
-/// loader FUN_100d2f60 (FUN_100d0ef0 in 2019).
+/// race at 0x10360378 (30261204_0), 9 x 48-byte records; read by the PC model loader FUN_100d3050
+/// (30261204_0).
 #[rustfmt::skip]
 const SLOT_RANGES: [[[(u32, u32); 6]; 9]; 8] = [
     [
