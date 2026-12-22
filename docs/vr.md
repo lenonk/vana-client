@@ -104,6 +104,11 @@ simulation, which actors are culled (from the "head" camera, whose view holds bo
 in the first eye's view space by their GPU update; the second eye draws them through one more step from the first
 eye's view to its own.
 
+Some screen effects keep a picture between frames: a zone change holds the last frame while it fades to black, a
+cutscene's crossfade (op 0x10) fades out a snapshot of the shot before the cut, and the feedback blur draws over
+the frame before. Each eye keeps its own copies (`screen_fx_right`, swapped in while the right eye draws), or the
+right eye would show the left eye's picture, which reads as one eye not fading.
+
 Not yet in VR: the name plates (they are drawn by the 2D UI where the flat camera would see them, so they are
 left out until they go into the world as objects), the upscaler, 3D LCD Mode, and the occlusion test that hides
 actors behind walls (its test boxes are made from one camera).

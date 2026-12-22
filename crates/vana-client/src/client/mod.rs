@@ -9206,6 +9206,8 @@ pub struct App {
     screen_fx_world: Option<crate::render::screenfx::ScreenFx>,
     /// The zone change crossfade's held frame.
     screen_fx_zone: Option<crate::render::screenfx::ScreenFx>,
+    /// VR: the right eye's two (held pictures and blur history are per eye); swapped in while it draws.
+    screen_fx_right: [Option<crate::render::screenfx::ScreenFx>; 2],
     effects_gpu: Option<crate::render::effects::EffectsGpu>,
     /// Lobby screen fades, and whether the window has been shown (it stays hidden until the title can draw).
     lobby_fade: LobbyFade,
@@ -9598,6 +9600,7 @@ impl App {
             screen_fx: None,
             screen_fx_world: None,
             screen_fx_zone: None,
+            screen_fx_right: [None, None],
             effects_gpu: None,
             lobby_fade: LobbyFade::default(),
             shown: false,
@@ -19490,6 +19493,7 @@ impl App {
             game_ui: &mut self.game_ui,
             screen_fx_world: &mut self.screen_fx_world,
             screen_fx_zone: &mut self.screen_fx_zone,
+            screen_fx_right: &mut self.screen_fx_right,
             effects_gpu: &mut self.effects_gpu,
             post_fx: &mut self.post_fx,
             audio: &mut self.audio,
@@ -20197,6 +20201,7 @@ struct WorldDraw<'a> {
     game_ui: &'a mut Option<GameUi>,
     screen_fx_world: &'a mut Option<crate::render::screenfx::ScreenFx>,
     screen_fx_zone: &'a mut Option<crate::render::screenfx::ScreenFx>,
+    screen_fx_right: &'a mut [Option<crate::render::screenfx::ScreenFx>; 2],
     effects_gpu: &'a mut Option<crate::render::effects::EffectsGpu>,
     post_fx: &'a mut Option<crate::render::postfx::PostFx>,
     audio: &'a mut Option<crate::audio::Audio>,
@@ -20245,6 +20250,7 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
                 g.mark("occlusion");
                 draw_effects(cx, gfx, g, w, &mut r, &wf, true, None);
                 world_overlays(cx, gfx, g, w, &mut r);
+                wf.fx_view = Some(wf.camera.view());
             }
             Some(c) => world_eyes(cx, gfx, g, w, &mut r, &mut wf, &shadow_modes, c),
         }
@@ -20276,6 +20282,10 @@ fn world_eyes(
     let mut first_view = None;
     for (k, eye) in [1usize, 0].into_iter().enumerate() {
         let first = k == 0;
+        // The right eye's screen effects in place of the left's while it draws, swapped back after.
+        if eye == 1 {
+            right_screen_fx(cx);
+        }
         (g.scene_view, g.scene_depth, g.scene_tex, g.scene_raw) = t.target(&gfx.gpu, eye, size);
         (wf.camera, g.aspect) = c.eyes[eye];
         scene_view(cx, gfx, g, w, r, wf, shadow_modes, first);
@@ -20283,6 +20293,9 @@ fn world_eyes(
         world_overlays(cx, gfx, g, w, r);
         first_view.get_or_insert(wf.camera.view());
         t.finish(&gfx.gpu, &mut g.encoder, eye, g.gamma, cx.cfg.antialias != 0, cx.cfg.grading);
+        if eye == 1 {
+            right_screen_fx(cx);
+        }
         if first {
             let enc = std::mem::replace(&mut g.encoder, gfx.gpu.device.create_command_encoder(&Default::default()));
             gfx.gpu.queue.submit([enc.finish()]);
@@ -20290,6 +20303,14 @@ fn world_eyes(
     }
     g.stereo_drawn = true;
     *cx.stereo = Some(t);
+    wf.fx_view = first_view;
+}
+
+/// VR: the right eye's screen effects (crossfade picture, held frame, blur history) swapped with the left's.
+fn right_screen_fx(cx: &mut WorldDraw) {
+    let [world, zone] = cx.screen_fx_right;
+    std::mem::swap(cx.screen_fx_world, world);
+    std::mem::swap(cx.screen_fx_zone, zone);
 }
 
 /// The world frame's values and sets, passed through its steps. It stays in the world between frames so the sets
@@ -20320,6 +20341,9 @@ struct WorldFrame {
     // pose_actors' for the shadows and the scene.
     seen: HashMap<u32, shadows::Seen>,
     far_out: HashSet<u32>,
+    /// The view the effects' last GPU update placed their elements in (kept across frames: the crossfade's
+    /// snapshot draws them before this frame's update).
+    fx_view: Option<glam::Mat4>,
 }
 
 impl WorldFrame {
@@ -20347,6 +20371,7 @@ impl WorldFrame {
             event_ids,
             seen,
             far_out,
+            fx_view: _,
         } = self;
         (*new_lamps, *ev_clock) = (None, None);
         hidden.clear();
@@ -20389,6 +20414,15 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
         let fx =
             cx.screen_fx_zone.get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, fg.scene_fmt));
         fx.hold(&gfx.gpu, &mut fg.encoder, &fg.scene_tex);
+        // VR: the right eye holds its own last frame.
+        if fg.views.is_some()
+            && let Some(t) = cx.stereo.as_mut()
+        {
+            let (_, _, tex, _) = t.target(&gfx.gpu, 1, fg.bg);
+            let fx = cx.screen_fx_right[1]
+                .get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, fg.scene_fmt));
+            fx.hold(&gfx.gpu, &mut fg.encoder, &tex);
+        }
         zc.captured = true;
     }
     let camera = App::camera(w);
@@ -20674,7 +20708,8 @@ fn world_lighting(cx: &WorldDraw, w: &mut World, r: &mut ZoneRenderer, wf: &Worl
     }
 }
 
-/// Op 0x10: the frame before the cut, drawn once offscreen from the camera it had, for the crossfade.
+/// Op 0x10: the frame before the cut, drawn once offscreen from the camera it had, for the crossfade; in VR once
+/// for each eye, into its own screen effects.
 fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r: &mut ZoneRenderer, wf: &WorldFrame) {
     let (bg, aspect, scene_fmt) = (fg.bg, fg.aspect, fg.scene_fmt);
     let scene_depth = fg.scene_depth.clone();
@@ -20683,38 +20718,54 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
     // poses; its submit so the zone uniforms keep that camera).
     if let Some(cr) = w.screen.cross.filter(|c| !c.captured) {
         if let Some(cam) = cr.camera {
-            let fx =
-                cx.screen_fx_world.get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, scene_fmt));
-            let target = fx.capture_target(&gfx.gpu, bg);
             let actors: Vec<&crate::render::ActorGpu> = w
                 .actors
                 .iter()
                 .filter(|(id, a)| !a.vanished() && !hidden.contains(id))
                 .filter_map(|(_, a)| a.gpu.as_ref())
                 .collect();
-            let mut enc = gfx.gpu.device.create_command_encoder(&Default::default());
-            // A snapshot alone: its faded actors drawn at once.
-            r.defer_faded = false;
-            r.render(&gfx.gpu, &mut enc, target, &scene_depth, &cam, aspect, &actors);
-            // Retail fades from the whole last frame, effects too (an effect sea, e.g. Qufim's, would blink out).
-            if let Some(eg) = cx.effects_gpu.as_mut() {
-                let (fog_color, fog) = r
-                    .lighting
-                    .as_ref()
-                    .map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
-                eg.draw(
-                    &gfx.gpu,
-                    &mut enc,
-                    (target, &scene_depth, bg),
-                    None,
-                    &w.effects,
-                    (cam.proj(aspect), cam.view(), cam.eye),
-                    [crate::render::NEAR, crate::render::FAR],
-                    fog_color,
-                    fog,
-                );
+            // Each picture: its camera and aspect, the screen effects it goes into, and (VR) the step from the view
+            // the effects were last placed in to its own.
+            let shots: Vec<(crate::render::Camera, f32, usize, Option<glam::Mat4>)> = match fg.views {
+                Some(v) => {
+                    let c = crate::render::stereo::cameras(&v, &cam);
+                    let from = wf.fx_view;
+                    vec![(c.eyes[0].0, c.eyes[0].1, 0, from), (c.eyes[1].0, c.eyes[1].1, 1, from)]
+                }
+                None => vec![(cam, aspect, 0, None)],
+            };
+            for (cam, aspect, eye, from) in shots {
+                let slot = if eye == 0 { &mut *cx.screen_fx_world } else { &mut cx.screen_fx_right[0] };
+                let fx = slot.get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, scene_fmt));
+                let target = fx.capture_target(&gfx.gpu, bg);
+                let mut enc = gfx.gpu.device.create_command_encoder(&Default::default());
+                // A snapshot alone: its faded actors drawn at once.
+                r.defer_faded = false;
+                r.render(&gfx.gpu, &mut enc, target, &scene_depth, &cam, aspect, &actors);
+                // Retail fades from the whole last frame, effects too (an effect sea, e.g. Qufim's, would blink out).
+                if let Some(eg) = cx.effects_gpu.as_mut() {
+                    let (fog_color, fog) = r
+                        .lighting
+                        .as_ref()
+                        .map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
+                    let (proj, view) = match from {
+                        Some(v0) => (cam.proj(aspect) * cam.view() * v0.inverse(), v0),
+                        None => (cam.proj(aspect), cam.view()),
+                    };
+                    eg.draw(
+                        &gfx.gpu,
+                        &mut enc,
+                        (target, &scene_depth, bg),
+                        None,
+                        &w.effects,
+                        (proj, view, cam.eye),
+                        [crate::render::NEAR, crate::render::FAR],
+                        fog_color,
+                        fog,
+                    );
+                }
+                gfx.gpu.queue.submit([enc.finish()]);
             }
-            gfx.gpu.queue.submit([enc.finish()]);
         }
         if let Some(c) = &mut w.screen.cross {
             c.captured = true;

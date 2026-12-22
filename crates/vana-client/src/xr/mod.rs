@@ -155,6 +155,7 @@ impl Start {
             view,
             screen_pose: None,
             origin: None,
+            last_shown: None,
             eye_size: None,
             running: false,
             format,
@@ -280,6 +281,8 @@ pub struct Xr {
     screen_pose: Option<xr::Posef>,
     /// The head's room position and heading the game's camera is anchored to (render/stereo.rs), set with the screen.
     origin: Option<(glam::Vec3, f32)>,
+    /// What the last frame showed (logged when it changes).
+    last_shown: Option<Shown>,
 }
 
 impl Xr {
@@ -514,6 +517,10 @@ impl Xr {
     /// After the frame's submit: the images go back and the frame ends with what it shows. Err drops VR.
     pub fn end_frame(&mut self) -> Result<()> {
         let Some(frame) = self.frame.take() else { return Ok(()) };
+        if self.last_shown != Some(frame.shown) {
+            log::info!("VR: showing {:?}", frame.shown);
+            self.last_shown = Some(frame.shown);
+        }
         let chains = self.screen.as_mut().map(|s| &mut s.chain).into_iter();
         let eyes = self.eyes.iter_mut().flatten();
         for c in chains.chain(eyes).chain(self.ui.as_mut()) {
