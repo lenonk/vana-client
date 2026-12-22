@@ -577,8 +577,7 @@ impl Xr {
             let q = a.pose.orientation;
             let head = (v(a.pose.position) + v(b.pose.position)) / 2.0;
             let yaw = stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
-            let menu = frame.pieces.iter().any(|(p, _)| *p == Piece::Menu);
-            self.layout.step(head, yaw, menu, self.typing, dt);
+            self.layout.step(head, yaw, self.typing, dt);
         }
         let quad = |c, width| quad(&self.space, c, pose, width);
         let blend = xr::EnvironmentBlendMode::OPAQUE;
@@ -608,9 +607,9 @@ impl Xr {
     }
 }
 
-/// The UI's parts as floating layers of their rects of `c`'s image (the atlas, `atlas` pixels, two windows wide):
-/// each piece placed by `layout`, its parts packed together (panel::pack), each part its share of the window's SPAN
-/// wide at its distance; the chat and then the menus drawn last, over the rest.
+/// The UI's parts as floating layers of their rects of `c`'s image (the atlas, `atlas` pixels, 2 x 2 window-sized
+/// cells), each at its place on the window wrapped round the head (panel::Layout); the chat drawn over the rest
+/// while typed in.
 fn piece_quads<'a>(
     space: &'a xr::Space,
     c: &'a Chain,
@@ -619,46 +618,42 @@ fn piece_quads<'a>(
     atlas: [u32; 2],
 ) -> Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
     let k = [c.size[0] as f32 / atlas[0].max(1) as f32, c.size[1] as f32 / atlas[1].max(1) as f32];
-    let window = atlas[0] as f32 / 2.0;
+    let cells = [atlas[0] / 2, atlas[1] / 2];
+    let window = cells.map(|v| v as f32);
+    // A part's rect on the window, out of its piece's cell.
+    let on_window = |p: Piece, r: &[u32; 4]| {
+        let o = crate::render::vrui::cell(p.index(), cells);
+        [(r[0] - o[0]) as f32, (r[1] - o[1]) as f32, r[2] as f32, r[3] as f32]
+    };
+    let mut chat = None;
+    for (p, r) in parts.iter().filter(|(p, _)| *p == Piece::Chat) {
+        crate::render::vrui::grow(&mut chat, on_window(*p, r));
+    }
+    let mut order: Vec<&(Piece, [u32; 4])> = parts.iter().collect();
+    if layout.chat_in_front() {
+        order.sort_by_key(|(p, _)| *p == Piece::Chat);
+    }
     let mut quads = Vec::new();
-    for piece in [Piece::Hud, Piece::Party, Piece::Chat, Piece::Menu] {
-        let rects: Vec<[u32; 4]> = parts.iter().filter(|(p, _)| *p == piece).map(|(_, r)| *r).collect();
-        if rects.is_empty() {
-            continue;
-        }
-        let offsets = panel::pack(piece, &rects);
-        let left = rects.iter().zip(&offsets).map(|(r, o)| o[0] - r[2] as f32 / 2.0).fold(f32::INFINITY, f32::min);
-        let right = rects.iter().zip(&offsets).map(|(r, o)| o[0] + r[2] as f32 / 2.0).fold(f32::NEG_INFINITY, f32::max);
-        let top = rects.iter().zip(&offsets).map(|(r, o)| o[1] + r[3] as f32 / 2.0).fold(f32::NEG_INFINITY, f32::max);
-        let bottom = rects.iter().zip(&offsets).map(|(r, o)| o[1] - r[3] as f32 / 2.0).fold(f32::INFINITY, f32::min);
-        let span = (right - left) / window * panel::SPAN;
-        let scale = (panel::widest(piece) / span.max(1e-6)).min(1.0);
-        let tall = (top - bottom) / window * panel::SPAN * scale;
-        let (at, rot, distance) = layout.place(piece, [span * scale / 2.0, tall / 2.0]);
-        // Placed by the middle of the parts' bounds, which pack keeps about the origin across but not always up.
-        let mid = (top + bottom) / 2.0;
-        let metres = panel::SPAN * scale * distance / window;
-        for (r, o) in rects.iter().zip(offsets) {
-            let sub = [
-                (r[0] as f32 * k[0]).floor() as u32,
-                (r[1] as f32 * k[1]).floor() as u32,
-                ((r[2] as f32 * k[0]).ceil() as u32).max(1),
-                ((r[3] as f32 * k[1]).ceil() as u32).max(1),
-            ];
-            let centre = at + rot * glam::Vec3::new(o[0] * metres, (o[1] - mid) * metres, 0.0);
-            quads.push(
-                xr::CompositionLayerQuad::new()
-                    .space(space)
-                    .eye_visibility(xr::EyeVisibility::BOTH)
-                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                    .sub_image(c.sub_rect(sub))
-                    .pose(xr::Posef {
-                        orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
-                        position: xr::Vector3f { x: centre.x, y: centre.y, z: centre.z },
-                    })
-                    .size(xr::Extent2Df { width: r[2] as f32 * metres, height: r[3] as f32 * metres }),
-            );
-        }
+    for (p, r) in order {
+        let sub = [
+            (r[0] as f32 * k[0]).floor() as u32,
+            (r[1] as f32 * k[1]).floor() as u32,
+            ((r[2] as f32 * k[0]).ceil() as u32).max(1),
+            ((r[3] as f32 * k[1]).ceil() as u32).max(1),
+        ];
+        let (at, rot, size) = layout.place(on_window(*p, r), window, chat.filter(|_| *p == Piece::Chat));
+        quads.push(
+            xr::CompositionLayerQuad::new()
+                .space(space)
+                .eye_visibility(xr::EyeVisibility::BOTH)
+                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                .sub_image(c.sub_rect(sub))
+                .pose(xr::Posef {
+                    orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+                    position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
+                })
+                .size(xr::Extent2Df { width: size[0], height: size[1] }),
+        );
     }
     quads
 }

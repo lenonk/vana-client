@@ -1,19 +1,21 @@
-//! VR: the UI taken apart into pieces, each shown on its own panel (xr/panel.rs places them). The UI is drawn as
-//! for the window, then again into a VR atlas of 2 x 2 cells the window's size, one piece per cell at its window
-//! place; a panel shows its piece's drawn rect from its cell. The window and the saved layout are untouched.
+//! VR: the UI taken apart into windows, each shown on its own panel at its place in the layout (xr/panel.rs wraps
+//! the window round the head). The UI is drawn as for the window, then again into a VR atlas of 2 x 2 cells the
+//! window's size, one piece per cell at its window place, so a panel shows only its own windows. The window and the
+//! saved layout are untouched.
 
-/// Which panel a window goes to.
+/// Which cell of the atlas a window is drawn in.
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash, Default)]
 #[repr(u8)]
 pub enum Piece {
-    /// Menus, prompts and everything not named below: in front while open.
+    /// Menus, prompts, mod windows and everything not named below.
     #[default]
     Menu = 0,
-    /// The target, the cast bar, status icons: small, just below the view's middle.
+    /// The target, the cast bar, status icons.
     Hud = 1,
     Party = 2,
+    /// Comes to the front while its line is typed in.
     Chat = 3,
-    /// Not shown in VR (yet).
+    /// Drawn over the world, wrong on a panel: not shown in VR (yet).
     Hidden = 4,
 }
 
@@ -39,10 +41,9 @@ pub fn of(name: &str) -> Piece {
         "party" | "alliance1" | "alliance2" | "raid1" | "raid2" | "ptcbgwin" => Piece::Party,
         n if n.starts_with("ptw") => Piece::Party,
         "chat" | "where" | "favourites" | "logwindo" | "msgline" | "inline" | "fep" => Piece::Chat,
-        "titlewin" | "helpwind" | "netstat" | "netbar" | "netmeter" | "compass" | "minimap" | "regime"
-        | "skillchains" | "dmgnum" | "voice" | "widescan" => Piece::Hidden,
-        // A Lua mod's HUD drawing (its dialogs, "mod:", are menus).
-        n if n.starts_with("timers") || n.starts_with("hud:") => Piece::Hidden,
+        "dmgnum" => Piece::Hidden,
+        // A Lua mod's HUD drawing, often over the world (its windows, "mod:", stay).
+        n if n.starts_with("hud:") => Piece::Hidden,
         _ => Piece::Menu,
     }
 }
@@ -121,7 +122,8 @@ mod tests {
         assert_eq!(of("party"), Piece::Party);
         assert_eq!(of("menu    ptw0    "), Piece::Party);
         assert_eq!(of("menu    logwindo"), Piece::Chat);
-        assert_eq!(of("timers_recasts"), Piece::Hidden);
+        assert_eq!(of("hud:zone-banner:hud"), Piece::Hidden);
+        assert_eq!(of("mod:hotbar:bars"), Piece::Menu);
         assert_eq!(of("menu    shopbuy"), Piece::Menu);
         assert_eq!(of("command"), Piece::Menu);
     }

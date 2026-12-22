@@ -84,47 +84,38 @@ from your head), so the screen is placed from the head itself: on the first fram
 space** (the head) is located in LOCAL, and the screen goes 2 m ahead of it at eye height, turned to face you. It is
 placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceSpaceChangePending`).
 
-### The UI's pieces in the world
+### The UI in the world
 
-A flat game's UI is laid out for a monitor: windows pushed to the screen's edges, sized for a screen at arm's
-length. Moved into a headset as one panel it either covers the world or sits where the eyes can't read it, so in the
-world the UI is taken apart (`render/vrui.rs`): every window goes to one of four pieces, and each piece floats where it
-suits a headset (`xr/panel.rs`).
+A flat game's UI is laid out for a monitor. Moved into a headset as one flat panel it either covers the world or sits
+where the eyes can't read it. Sorting windows into groups by name and placing the groups (the first try) put
+whatever the list didn't know, such as a mod's hotbar, in front of the eyes. So the UI keeps your layout
+(`xr/panel.rs`): the window is wrapped round your head, each window turned from its place on the screen into an
+angle, all at 1.4 m, each facing you.
 
-| Piece | What goes in it | Where it floats |
-|---|---|---|
-| HUD | the target, the cast bar, status icons | just below the view's middle, 10 degrees down |
-| Party | the party and alliance lists | to the right, its inner edge 12 degrees from the middle |
-| Chat | the log, the chat line, the location | to the left, the same way; in front while you type |
-| Menu | every menu, list, prompt and event window | in front at eye level, standing on its bottom edge |
+- Across, the window's whole width spans 90 degrees (`SPAN`): a window at the left edge is 45 degrees to your left.
+- Down, the same angle per pixel: the screen's middle is at eye level, its bottom 25 degrees below.
+- So what you put at the bottom of the screen (hotbars, gauges, the chat) is a glance down, what you put at its
+  edges is to the side, and the middle stays clear for the world, as on the monitor.
+- The chat comes to the front, a little below eye level and nearer, while you type in it.
+- What is drawn over the world rather than in a window (damage numbers, a Lua mod's HUD drawing) is not shown in VR
+  for now; on a panel it would be in the wrong place.
 
-The top bar, the network meter, the minimap, the compass, Wide Scan's tab and what the Lua mods draw on the HUD are
-not shown in VR for now. A window's piece comes from its name (`vrui::of`: a modern panel's id, a retail window's
-"menu    xxxx" name); a window not named there is a menu, so nothing goes missing.
+The whole hangs on a frame that follows the body lazily: it holds still while the head looks round it and swings back
+in front once the head has turned more than 70 degrees away (past the layout's edges, so a look at a window there
+does not move it). Pinning a HUD to the face moves it with every small head motion, which makes people ill.
 
 How it is drawn, without touching the window or the saved layout:
 
 - The UI is drawn for the window as always. Then it is drawn a second time into the **atlas**, a texture two windows
-  wide and two high: each piece into its own cell, at the place its windows have on the screen. The retail windows'
-  draws carry their piece (set as each window draws), and the renderer draws each piece's into its cell; the modern
-  UI's shapes are copied by egui layer before egui flattens them, moved into their piece's cell and drawn by a second
-  egui renderer. So a menu open over the chat log is in the menu's cell only, not on the chat's panel too.
-- Each window drawn also leaves its **box** (the rect it covered). Boxes of one piece that touch are joined (a popup
-  with the window it opened from) into **parts**. Every part is its own quad layer, cut from the atlas by OpenXR's
-  sub-image rect.
-- A piece's parts are packed together, as windows far apart on the screen would otherwise float far apart: menus side
-  by side in their order across the screen, keeping their heights (a submenu beside its row); the HUD's side by side;
-  the party's and the chat's stacked. Each part keeps its share of the screen's width (`SPAN`, 2.2 view tangent for
-  the whole width), and a piece wider than its limit (`widest`: the chat log can span the whole screen) is drawn
-  smaller.
+  wide and two high, one cell per group of windows (`render/vrui.rs`: menus, the HUD, the party, the chat), each at
+  its place on the screen. The retail windows' draws carry their group (set as each window draws); the modern UI's
+  shapes are copied by egui layer before egui flattens them and drawn by a second egui renderer. So a menu open over
+  the chat log is in the menu's cell only, not on the chat's panel too.
+- Each window drawn also leaves its **box** (the rect it covered). Boxes of one group that touch are joined into
+  **parts**. Every part is its own quad layer, cut from the atlas by OpenXR's sub-image rect, at the angle of its
+  middle on the screen.
 
-The HUD, party and chat hang on a frame that follows the body lazily: it holds still while the head looks around and
-swings back in front once the head has turned more than 45 degrees away. A menu opens where the head looks and stays
-there while open, unless the head turns more than 55 degrees from it. Pinning a HUD to the face moves it with every
-small head motion, which makes people ill; pinning it to the edges of view puts it where the lenses blur.
-
-The mouse still moves over the window's layout: its pointer is drawn on whichever part it is over, so it jumps across
-the gaps between parts.
+The mouse still moves over the window's layout: its pointer is drawn on whichever part it is over.
 
 ### The world in stereo
 
@@ -223,7 +214,7 @@ running for the real headset.
 
 ## What comes next
 
-- **Polish (phase 2).** The hidden windows back on a panel you call up (or the wrist), controller bindings and a
+- **Polish (phase 2).** Settings for the UI's span and distance, controller bindings and a
   pointer that reaches into the world and the UI's parts, comfort settings (screen shake, flashes, forced camera
   moves), the upscaler's history per eye.
 - A Settings row for VR, and Windows (the code builds there; the OpenXR loader DLL would ship with the client).
