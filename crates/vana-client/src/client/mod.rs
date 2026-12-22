@@ -9205,12 +9205,13 @@ pub struct App {
     /// drawn (layout pixels), the pieces shown with their atlas rects, and the windows' pieces last logged.
     vr_shapes: Vec<vrui::Layer>,
     vr_cursor: Option<(f32, f32)>,
-    vr_pieces: Vec<(crate::render::vrui::Piece, [u32; 4])>,
+    vr_pieces: Vec<crate::render::vrui::Part>,
     vr_names_logged: Vec<(String, crate::render::vrui::Piece)>,
     /// egui's textures freed this frame, for the headset's renderer once it has drawn.
     vr_free: Vec<egui::TextureId>,
-    vr_shown_logged: Vec<crate::render::vrui::Piece>,
+    vr_shown_logged: Vec<(crate::render::vrui::Piece, bool)>,
     vr_cursor_logged: Option<usize>,
+    vr_input_logged: vrui::Input,
     /// A world click confirmed or opened a window: this frame's click is not the windows' (FUN_10123ea0).
     swallow_click: bool,
     /// The window size the last frame drew at (the mouse pick's projection).
@@ -9642,6 +9643,7 @@ impl App {
             vr_names_logged: Vec::new(),
             vr_free: Vec::new(),
             vr_shown_logged: Vec::new(),
+            vr_input_logged: vrui::Input::None,
             vr_cursor_logged: None,
             grab_at: None,
             swallow_click: false,
@@ -15971,8 +15973,13 @@ impl App {
                 .forget_lifetime();
             r.render(&mut pass, &jobs, &screen);
         }
-        self.vr_pieces = vrui::parts(&retail, k, &modern, size);
-        let shown: Vec<_> = self.vr_pieces.iter().map(|p| p.0).collect();
+        let input = self.vr_input(&retail);
+        if input != self.vr_input_logged {
+            log::info!("VR: the keys go to {input:?}");
+            self.vr_input_logged = input.clone();
+        }
+        self.vr_pieces = vrui::parts(&retail, k, &modern, size, |p, n| input.takes(p, n));
+        let shown: Vec<_> = self.vr_pieces.iter().map(|p| (p.piece, p.input)).collect();
         if shown != self.vr_shown_logged {
             log::info!("VR: parts {:?} (retail {retail:?}, modern {modern:?})", self.vr_pieces);
             self.vr_shown_logged = shown;
@@ -15989,6 +15996,31 @@ impl App {
             lu.render_atlas(&mut g.encoder, &view, layout, size, Some(i));
         }
         extra
+    }
+
+    /// VR: the windows with the keys, which come to the middle: the chat while typed in, else the focused window
+    /// with the menus it belongs with (the modern main menu's column, the retail menu windows, which keep the keys
+    /// while one is still up after a menu had them: a window without a cursor opened from it, as Status).
+    fn vr_input(&self, retail: &[vrui::Box]) -> vrui::Input {
+        use crate::render::vrui::Piece;
+        let Phase::World(w) = &self.phase else { return vrui::Input::None };
+        if w.typing {
+            return vrui::Input::Piece(Piece::Chat);
+        }
+        if self.cfg.modern_ui {
+            return match modern::focus_panel(w) {
+                Some(f) if modern::COLUMN.contains(&f) => vrui::Input::Names(modern::COLUMN.map(String::from).to_vec()),
+                Some(f) => vrui::Input::Names(vec![f.to_string()]),
+                None => vrui::Input::None,
+            };
+        }
+        let menus = vrui::Input::RetailMenus;
+        match self.game_ui.as_ref().and_then(|g| g.vr_focus()) {
+            Some(f) if menus.takes(crate::render::vrui::of(f), f) => menus,
+            Some(f) => vrui::Input::Names(vec![f.to_string()]),
+            None if self.vr_input_logged == menus && retail.iter().any(|b| menus.takes(b.0, &b.1)) => menus,
+            None => vrui::Input::None,
+        }
     }
 
     /// VR: the mouse kept in the window while the world is in the headset (the desktop is out of sight, and a pointer
@@ -20332,7 +20364,6 @@ impl App {
     fn xr_draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, stereo: bool) {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(xr) = self.xr.as_mut() {
-            xr.set_typing(matches!(&self.phase, Phase::World(w) if w.typing));
             let pieces = &self.vr_pieces;
             match self.stereo.as_ref().filter(|_| stereo).and_then(|t| Some((t.frames()?, t.atlas()))) {
                 Some((frames, atlas)) => xr.draw_eyes(gpu, encoder, frames, atlas.map(|a| (a, pieces.as_slice()))),

@@ -19,6 +19,14 @@ pub enum Piece {
     Hidden = 4,
 }
 
+/// A part shown in VR: its piece, its rect in the atlas, whether it takes the keys (it comes to the middle).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Part {
+    pub piece: Piece,
+    pub rect: [u32; 4],
+    pub input: bool,
+}
+
 /// The pieces drawn into the atlas, by cell.
 pub const DRAWN: [Piece; 4] = [Piece::Menu, Piece::Hud, Piece::Party, Piece::Chat];
 
@@ -41,7 +49,8 @@ pub fn of(name: &str) -> Piece {
         "party" | "alliance1" | "alliance2" | "raid1" | "raid2" | "ptcbgwin" => Piece::Party,
         n if n.starts_with("ptw") => Piece::Party,
         "chat" | "where" | "favourites" | "logwindo" | "msgline" | "inline" | "fep" => Piece::Chat,
-        "dmgnum" => Piece::Hidden,
+        // Damage numbers float over the world; the top bar has no place in a headset.
+        "dmgnum" | "titlewin" | "helpwind" | "netstat" | "netbar" | "netmeter" => Piece::Hidden,
         // A Lua mod's HUD drawing, often over the world (its windows, "mod:", stay).
         n if n.starts_with("hud:") => Piece::Hidden,
         _ => Piece::Menu,
@@ -52,6 +61,7 @@ pub fn of(name: &str) -> Piece {
 pub fn slot_window(what: &str) -> Option<&'static str> {
     Some(match what {
         "chat log lines" => "menu    logwindo",
+        "help line" => "menu    helpwind",
         "target name" => "menu    targetwi",
         "member name" | "HP" | "MP" | "member away" => "menu    ptw0",
         w if w.starts_with("ally ") => "menu    raid1",
@@ -124,6 +134,7 @@ mod tests {
         assert_eq!(of("menu    logwindo"), Piece::Chat);
         assert_eq!(of("hud:zone-banner:hud"), Piece::Hidden);
         assert_eq!(of("mod:hotbar:bars"), Piece::Menu);
+        assert_eq!(of("helpwind"), Piece::Hidden);
         assert_eq!(of("menu    shopbuy"), Piece::Menu);
         assert_eq!(of("command"), Piece::Menu);
     }

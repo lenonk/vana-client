@@ -102,6 +102,7 @@ pub fn draw(gu: &mut GameUi, map: &mut Option<Overlay>, f: Option<Frame>) {
     if let (Some(m), Some(f)) = (map.as_mut(), f) {
         gu.vr_window("minimap");
         m.draw_mini(gu, f.rect, f.pos, f.facing, f.span, &f.dots, f.mix);
+        gu.vr_window("");
     }
 }
 

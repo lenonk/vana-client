@@ -873,7 +873,7 @@ struct Panels<'a> {
 
 /// The panel that takes the keys now, as the key dispatch (client/mod.rs) routes them: the prompt, the chat line, an
 /// event's choice or input, the lists, the windows the command menu opens, the main menu, the action menu.
-fn focus_panel(w: &World) -> Option<&'static str> {
+pub(crate) fn focus_panel(w: &World) -> Option<&'static str> {
     use super::{event, searchmenu, treasure};
     Some(match () {
         _ if w.confirm.is_some() => "confirm",
@@ -926,7 +926,7 @@ const ROOM_MARGIN: egui::Margin = egui::Margin { bottom: 26, ..MARGIN };
 const BOTTOM: [&str; 2] = ["chat", "party"];
 /// The right edge's column (the main menu, its submenu and the windows it opens): the panels placed from the right
 /// keep left of it; the edge windows stay put under it.
-const COLUMN: [&str; 3] = ["command", "command sub", "window"];
+pub(crate) const COLUMN: [&str; 3] = ["command", "command sub", "window"];
 /// Seconds a texture of Modern::images stays undrawn before it goes.
 const IMAGE_KEEP: f64 = 60.0;
 

@@ -18,7 +18,7 @@ mod panel;
 
 use crate::render::stereo;
 use crate::render::vrblit::{Blit, Mode};
-use crate::render::vrui::Piece;
+use crate::render::vrui::Part;
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk::{self, Handle};
 use openxr as xr;
@@ -39,6 +39,8 @@ pub struct Start {
     system: xr::SystemId,
     instance_exts: Vec<&'static CStr>,
     device_exts: Vec<&'static CStr>,
+    /// The runtime draws cylinder layers (XR_KHR_composition_layer_cylinder): the UI's parts bend round the head.
+    cylinder: bool,
 }
 
 /// The runtime's space-separated extension names, as the 'static strings wgpu-hal's callbacks take (made once).
@@ -57,6 +59,7 @@ impl Start {
         }
         let mut exts = xr::ExtensionSet::default();
         exts.khr_vulkan_enable = true;
+        exts.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
         let app = xr::ApplicationInfo {
             application_name: "vana-client",
             application_version: 1,
@@ -67,6 +70,8 @@ impl Start {
         let instance = entry.create_instance(&app, &exts, &[], &()).context("creating the OpenXR instance")?;
         let props = instance.properties().context("the runtime's properties")?;
         log::info!("VR: runtime {} {}", props.runtime_name, props.runtime_version);
+        let cylinder = available.khr_composition_layer_cylinder;
+        log::info!("VR: cylinder layers {}", if cylinder { "yes" } else { "no: flat panels round the head" });
         let system = instance.system(xr::FormFactor::HEAD_MOUNTED_DISPLAY).context("no headset found")?;
         let sys = instance.system_properties(system).context("the headset's properties")?;
         log::info!("VR: headset {:?} (vendor {:#x})", sys.system_name, sys.vendor_id);
@@ -81,7 +86,7 @@ impl Start {
         let instance_exts = ext_list(&instance.vulkan_legacy_instance_extensions(system)?);
         let device_exts = ext_list(&instance.vulkan_legacy_device_extensions(system)?);
         log::info!("VR: Vulkan instance extensions {instance_exts:?}, device extensions {device_exts:?}");
-        Ok(Self { instance, system, instance_exts, device_exts })
+        Ok(Self { instance, system, instance_exts, device_exts, cylinder })
     }
 
     /// Our Vulkan instance, made by wgpu-hal with the runtime's instance extensions added.
@@ -160,7 +165,7 @@ impl Start {
             origin: None,
             last_shown: None,
             layout: panel::Layout::default(),
-            typing: false,
+            cylinder: self.cylinder,
             last_end: None,
             eye_size: None,
             running: false,
@@ -262,7 +267,7 @@ struct Frame {
     state: xr::FrameState,
     views: Vec<xr::View>,
     shown: Shown,
-    pieces: Vec<(Piece, [u32; 4])>,
+    pieces: Vec<Part>,
     atlas: [u32; 2],
 }
 
@@ -297,10 +302,9 @@ pub struct Xr {
     origin: Option<(glam::Vec3, f32)>,
     /// What the last frame showed (logged when it changes).
     last_shown: Option<Shown>,
-    /// Where the UI's pieces float, whether the chat line is being typed in (the chat comes forward), and when the
-    /// last frame ended.
+    /// Where the UI's parts float, whether they are cylinder layers, and when the last frame ended.
     layout: panel::Layout,
-    typing: bool,
+    cylinder: bool,
     last_end: Option<std::time::Instant>,
 }
 
@@ -435,11 +439,6 @@ impl Xr {
         }
     }
 
-    /// The chat line is being typed in this frame: the chat comes to the front.
-    pub fn set_typing(&mut self, typing: bool) {
-        self.typing = typing;
-    }
-
     fn shown(&mut self, s: Shown) {
         if let Some(f) = self.frame.as_mut() {
             f.shown = s;
@@ -492,7 +491,7 @@ impl Xr {
         gpu: &crate::render::Gpu,
         enc: &mut wgpu::CommandEncoder,
         frames: [&wgpu::Texture; 2],
-        ui: Option<(&wgpu::Texture, &[(Piece, [u32; 4])])>,
+        ui: Option<(&wgpu::Texture, &[Part])>,
     ) {
         if self.frame.as_ref().is_none_or(|f| f.views.len() != 2) {
             return;
@@ -501,7 +500,7 @@ impl Xr {
         match self.eye_frames(gpu, enc, frames, atlas) {
             Ok(drawn) => {
                 let pieces = if drawn { ui.map_or(Vec::new(), |(_, p)| p.to_vec()) } else { Vec::new() };
-                let bits = pieces.iter().fold(0u8, |b, (p, _)| b | 1 << p.index());
+                let bits = pieces.iter().fold(0u8, |b, p| b | 1 << p.piece.index());
                 if let (Some(f), Some((t, _))) = (self.frame.as_mut(), ui) {
                     (f.pieces, f.atlas) = (pieces, [t.width(), t.height()]);
                 }
@@ -577,7 +576,7 @@ impl Xr {
             let q = a.pose.orientation;
             let head = (v(a.pose.position) + v(b.pose.position)) / 2.0;
             let yaw = stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
-            self.layout.step(head, yaw, self.typing, dt);
+            self.layout.step(head, yaw, frame.pieces.iter().any(|p| p.input), dt);
         }
         let quad = |c, width| quad(&self.space, c, pose, width);
         let blend = xr::EnvironmentBlendMode::OPAQUE;
@@ -593,12 +592,46 @@ impl Xr {
                     })
                     .collect();
                 let proj = xr::CompositionLayerProjection::new().space(&self.space).views(&views);
-                let quads: Vec<_> = match u.filter(|_| pieces != 0) {
-                    Some(u) => piece_quads(&self.space, u, &self.layout, &frame.pieces, frame.atlas),
-                    None => Vec::new(),
-                };
+                let ui = u.filter(|_| pieces != 0);
+                let places = ui.map_or(Vec::new(), |u| ui_places(&self.layout, &frame.pieces, frame.atlas, u.size));
+                let (mut quads, mut cylinders) = (Vec::new(), Vec::new());
+                for (u, (r, p)) in ui.into_iter().flat_map(|u| places.iter().map(move |rp| (u, rp))) {
+                    let sub = u.sub_rect(*r);
+                    let pose = |at: glam::Vec3| xr::Posef {
+                        orientation: {
+                            let q = p.rot();
+                            xr::Quaternionf { x: q.x, y: q.y, z: q.z, w: q.w }
+                        },
+                        position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
+                    };
+                    let flags = xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA;
+                    if self.cylinder {
+                        cylinders.push(
+                            xr::CompositionLayerCylinderKHR::new()
+                                .space(&self.space)
+                                .eye_visibility(xr::EyeVisibility::BOTH)
+                                .layer_flags(flags)
+                                .sub_image(sub)
+                                .pose(pose(p.axis))
+                                .radius(p.radius)
+                                .central_angle(p.angle)
+                                .aspect_ratio(p.radius * p.angle / p.height.max(1e-6)),
+                        );
+                    } else {
+                        quads.push(
+                            xr::CompositionLayerQuad::new()
+                                .space(&self.space)
+                                .eye_visibility(xr::EyeVisibility::BOTH)
+                                .layer_flags(flags)
+                                .sub_image(sub)
+                                .pose(pose(p.centre()))
+                                .size(xr::Extent2Df { width: p.flat_width(), height: p.height }),
+                        );
+                    }
+                }
                 let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = vec![&*proj];
                 layers.extend(quads.iter().map(|q| &**q));
+                layers.extend(cylinders.iter().map(|q| &**q));
                 self.stream.end(time, blend, &layers)?
             }
             _ => self.stream.end(time, blend, &[])?,
@@ -607,55 +640,40 @@ impl Xr {
     }
 }
 
-/// The UI's parts as floating layers of their rects of `c`'s image (the atlas, `atlas` pixels, 2 x 2 window-sized
-/// cells), each at its place on the window wrapped round the head (panel::Layout); the chat drawn over the rest
-/// while typed in.
-fn piece_quads<'a>(
-    space: &'a xr::Space,
-    c: &'a Chain,
+/// The UI's parts' rects in the UI chain's image (`chain` pixels: the atlas, `atlas` pixels, 2 x 2 window-sized
+/// cells, drawn at that size) and their places round the head (panel::Layout), the ones with the keys last.
+fn ui_places(
     layout: &panel::Layout,
-    parts: &[(Piece, [u32; 4])],
+    parts: &[Part],
     atlas: [u32; 2],
-) -> Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
-    let k = [c.size[0] as f32 / atlas[0].max(1) as f32, c.size[1] as f32 / atlas[1].max(1) as f32];
+    chain: [u32; 2],
+) -> Vec<([u32; 4], panel::Place)> {
     let cells = [atlas[0] / 2, atlas[1] / 2];
-    let window = cells.map(|v| v as f32);
     // A part's rect on the window, out of its piece's cell.
-    let on_window = |p: Piece, r: &[u32; 4]| {
-        let o = crate::render::vrui::cell(p.index(), cells);
-        [(r[0] - o[0]) as f32, (r[1] - o[1]) as f32, r[2] as f32, r[3] as f32]
-    };
-    let mut chat = None;
-    for (p, r) in parts.iter().filter(|(p, _)| *p == Piece::Chat) {
-        crate::render::vrui::grow(&mut chat, on_window(*p, r));
-    }
-    let mut order: Vec<&(Piece, [u32; 4])> = parts.iter().collect();
-    if layout.chat_in_front() {
-        order.sort_by_key(|(p, _)| *p == Piece::Chat);
-    }
-    let mut quads = Vec::new();
-    for (p, r) in order {
-        let sub = [
-            (r[0] as f32 * k[0]).floor() as u32,
-            (r[1] as f32 * k[1]).floor() as u32,
-            ((r[2] as f32 * k[0]).ceil() as u32).max(1),
-            ((r[3] as f32 * k[1]).ceil() as u32).max(1),
-        ];
-        let (at, rot, size) = layout.place(on_window(*p, r), window, chat.filter(|_| *p == Piece::Chat));
-        quads.push(
-            xr::CompositionLayerQuad::new()
-                .space(space)
-                .eye_visibility(xr::EyeVisibility::BOTH)
-                .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
-                .sub_image(c.sub_rect(sub))
-                .pose(xr::Posef {
-                    orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
-                    position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
-                })
-                .size(xr::Extent2Df { width: size[0], height: size[1] }),
-        );
-    }
-    quads
+    let rects: Vec<[f32; 4]> = parts
+        .iter()
+        .map(|p| {
+            let o = crate::render::vrui::cell(p.piece.index(), cells);
+            let r = p.rect;
+            [(r[0] - o[0]) as f32, (r[1] - o[1]) as f32, r[2] as f32, r[3] as f32]
+        })
+        .collect();
+    let input: Vec<bool> = parts.iter().map(|p| p.input).collect();
+    let places = layout.place(&rects, &input, cells.map(|v| v as f32));
+    let mut out: Vec<_> = parts.iter().map(|p| chain_rect(p.rect, atlas, chain)).zip(places).zip(input).collect();
+    out.sort_by_key(|(_, input)| *input);
+    out.into_iter().map(|(p, _)| p).collect()
+}
+
+/// A rect of the atlas (`atlas` pixels) in the UI chain's image (`size`, the atlas drawn smaller or as big), kept
+/// inside it (rounding up must not reach past its edge: the runtime refuses such a rect).
+fn chain_rect(r: [u32; 4], atlas: [u32; 2], size: [u32; 2]) -> [u32; 4] {
+    let k = [size[0] as f32 / atlas[0].max(1) as f32, size[1] as f32 / atlas[1].max(1) as f32];
+    let x = ((r[0] as f32 * k[0]).floor() as u32).min(size[0].saturating_sub(1));
+    let y = ((r[1] as f32 * k[1]).floor() as u32).min(size[1].saturating_sub(1));
+    let w = ((r[2] as f32 * k[0]).ceil() as u32).clamp(1, size[0] - x);
+    let h = ((r[3] as f32 * k[1]).ceil() as u32).clamp(1, size[1] - y);
+    [x, y, w, h]
 }
 
 /// A floating layer of `c`'s image at `pose`, `width` metres wide.
@@ -834,6 +852,14 @@ mod tests {
     fn runtime_extension_list_splits_on_spaces() {
         let exts = ext_list(" VK_KHR_surface  VK_KHR_external_memory_capabilities ");
         assert_eq!(exts, [c"VK_KHR_surface", c"VK_KHR_external_memory_capabilities"]);
+    }
+
+    #[test]
+    fn ui_rects_stay_inside_the_image() {
+        // The bottom right cell, scaled by 0.6 (2304 / 3840 rounds up past 1152): still inside.
+        let r = chain_rect([1920, 1080, 1920, 1080], [3840, 2160], [2304, 1296]);
+        assert!(r[0] + r[2] <= 2304 && r[1] + r[3] <= 1296 && r[2] > 0 && r[3] > 0, "{r:?}");
+        assert_eq!(chain_rect([10, 10, 0, 0], [100, 100], [100, 100]), [10, 10, 1, 1]);
     }
 
     #[test]

@@ -70,13 +70,14 @@ some things about our Vulkan setup, and the start-up order follows from that (`X
 
 ### Layers
 
-A layer is something the runtime composites for the lenses. Two kinds are used:
+A layer is something the runtime composites for the lenses. Three kinds are used:
 
 - A **projection layer**: one image per eye, each drawn from that eye's pose with that eye's field of view. The
   runtime knows the pose each image was drawn for, so if your head moved a little since (the frame took time), it
   shifts the images to match where your head is now ("reprojection"). This is the world.
-- A **quad layer**: a flat rectangle placed in space, drawn for both eyes. The UI's parts and the flat screen are
-  quads. The UI's have see-through parts (their alpha), which the runtime blends over the world.
+- A **quad layer**: a flat rectangle placed in space, drawn for both eyes. The flat screen is one.
+- A **cylinder layer**: a section of an upright cylinder, drawn for both eyes. The UI's parts are these (quads where
+  the runtime has none). They have see-through parts (their alpha), which the runtime blends over the world.
 
 The quads sit in the **LOCAL reference space**, a space fixed to the room, so they stay put when you move your
 head. Where LOCAL's origin is depends on the runtime (SteamVR puts it at its saved seated position, which can be far
@@ -89,16 +90,22 @@ placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceS
 A flat game's UI is laid out for a monitor. Moved into a headset as one flat panel it either covers the world or sits
 where the eyes can't read it. Sorting windows into groups by name and placing the groups (the first try) put
 whatever the list didn't know, such as a mod's hotbar, in front of the eyes. So the UI keeps your layout
-(`xr/panel.rs`): the window is wrapped round your head, each window turned from its place on the screen into an
-angle, all at 1.4 m, each facing you.
+(`xr/panel.rs`): the window is wrapped round your head on one upright cylinder, 1.4 m away.
 
 - Across, the window's whole width spans 90 degrees (`SPAN`): a window at the left edge is 45 degrees to your left.
-- Down, the same angle per pixel: the screen's middle is at eye level, its bottom 25 degrees below.
+- Down, the same length per pixel: the screen's middle is at eye level, its bottom about 25 degrees below.
 - So what you put at the bottom of the screen (hotbars, gauges, the chat) is a glance down, what you put at its
   edges is to the side, and the middle stays clear for the world, as on the monitor.
-- The chat comes to the front, a little below eye level and nearer, while you type in it.
-- What is drawn over the world rather than in a window (damage numbers, a Lua mod's HUD drawing) is not shown in VR
-  for now; on a panel it would be in the wrong place.
+- Every window is a section of the same cylinder, so all bend alike, the wide ones too. That is OpenXR's **cylinder
+  layer** (`XR_KHR_composition_layer_cylinder`, which Monado and SteamVR offer): a layer the runtime draws on the
+  inside of a cylinder round a point, given its radius, the angle it spans and its aspect. A runtime without it
+  gets flat quads standing upright round the same circle.
+- Windows that would overlap (they may touch on the monitor) are pushed apart, 8 pixels between them.
+- The windows that take the keys come to the middle, a little below eye level and nearer (1.2 m), drawn over the
+  rest: the chat while you type in it, the focused window with its menus (the modern main menu's column, the classic
+  menu windows, which stay there while a window without a cursor opened from them, such as Status, is up).
+- The top bar, and what is drawn over the world rather than in a window (damage numbers, a Lua mod's HUD drawing),
+  are not shown in VR.
 
 The whole hangs on a frame that follows the body lazily: it holds still while the head looks round it and swings back
 in front once the head has turned more than 70 degrees away (past the layout's edges, so a look at a window there
@@ -112,8 +119,8 @@ How it is drawn, without touching the window or the saved layout:
   shapes are copied by egui layer before egui flattens them and drawn by a second egui renderer. So a menu open over
   the chat log is in the menu's cell only, not on the chat's panel too.
 - Each window drawn also leaves its **box** (the rect it covered). Boxes of one group that touch are joined into
-  **parts**. Every part is its own quad layer, cut from the atlas by OpenXR's sub-image rect, at the angle of its
-  middle on the screen.
+  **parts** (those with the keys only with each other, so they leave the rest behind). Every part is its own layer,
+  cut from the atlas by OpenXR's sub-image rect.
 
 The mouse still moves over the window's layout: its pointer is drawn on whichever part it is over.
 

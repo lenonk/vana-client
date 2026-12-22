@@ -652,7 +652,7 @@ impl GameUi {
         self.anim_acc -= ticks;
         let (n, frame) = (self.open_ticks, self.anim_frame);
         let mut closing = Vec::new();
-        for a in self.anims.values_mut() {
+        for (name, a) in self.anims.iter_mut() {
             if a.seen == frame {
                 a.open = (a.open - ticks).max(0.0);
                 continue;
@@ -661,11 +661,12 @@ impl GameUi {
                 a.close = n;
             }
             if a.close > 0.0 {
-                closing.push((a.shape.clone(), a.close / n));
+                closing.push((name.clone(), a.shape.clone(), a.close / n));
                 a.close -= ticks;
             }
         }
-        for (shape, f) in closing {
+        for (name, shape, f) in closing {
+            self.batch.set_window(&name, crate::render::vrui::of(&name));
             self.zoom(&shape, f);
         }
         self.anims.retain(|_, a| a.seen == frame || a.close > 0.0);
@@ -2796,6 +2797,11 @@ impl GameUi {
 
     pub fn vr_names(&self) -> &[(String, crate::render::vrui::Piece)] {
         &self.vr_names
+    }
+
+    /// VR: the window with the focus (the keys), as drawn last frame.
+    pub fn vr_focus(&self) -> Option<&str> {
+        self.focus.as_ref().map(|f| f.0.as_str())
     }
 
     /// VR: the pieces into their atlas cells (after `render`); the top quads into piece `top`'s after the modern layer.
