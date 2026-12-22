@@ -10,6 +10,7 @@
 pub mod capture;
 pub mod external;
 pub mod fsr;
+pub mod fsr1;
 #[cfg(any(target_os = "linux", windows))]
 pub mod vkdevice;
 

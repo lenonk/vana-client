@@ -130,11 +130,15 @@ The mouse still moves over the window's layout: its pointer is drawn on whicheve
 
 ### The world in stereo
 
-Each eye draws the world at the size the headset asks for, times Settings' **VR Resolution** (Upscaling page,
-100 % by default). The UI is not part of those images (it goes to its own layers, below), so text stays as sharp at
-50 % as at 100 %; only the world gets softer, for about a quarter of its GPU cost. The runtime scales the smaller image
-up to the lenses. A runtime that needs a big recommended size for its own layers to look sharp (Monado's scale
-percentage) can keep it, with the world drawn smaller.
+Each eye draws the world at the size the headset asks for, or smaller by Settings' **VR Resolution** (Upscaling
+page): Native, or FSR's modes Ultra Quality 77 %, Quality 67 %, Balanced 59 %, Performance 50 %. Drawn smaller, the
+eye's finished world goes up to the headset's size through AMD FidelityFX Super Resolution 1 (`render/upscale/fsr1.rs`):
+EASU, an edge-aware upscale that keeps edges sharp where a plain stretch would blur them, then RCAS sharpening
+(Upscaling Sharpness; off skips it). FSR 1 looks at one frame only, so it never ghosts, which matters more in a
+headset than on a screen. The name plates and marks are drawn after it, at full size. The UI is not part of those
+images (it goes to its own layers, below), so text stays as sharp at 50 % as at Native; only the world gets softer.
+A runtime that needs a big recommended size for its own layers to look sharp (Monado's scale percentage) can keep it,
+with the world drawn smaller.
 
 `render/stereo.rs` makes each eye's camera from two things: the game's camera (where it is, and which way it faces
 on the level) and the head (how it moved and turned since VR began). The game camera's pitch is left out: in a

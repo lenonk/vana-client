@@ -20627,7 +20627,9 @@ fn world_eyes(
         draw_effects(cx, gfx, g, w, r, wf, first, first_view);
         world_overlays(cx, gfx, g, w, r);
         first_view.get_or_insert(wf.camera.view());
-        t.finish(&gfx.gpu, &mut g.encoder, eye, g.gamma, cx.cfg.antialias != 0, cx.cfg.grading);
+        let out = g.views.map_or(size, |v| v.out);
+        let sharpness = cx.cfg.upscale_sharpness.min(100) as f32 / 100.0;
+        t.finish(&gfx.gpu, &mut g.encoder, eye, g.gamma, cx.cfg.antialias != 0, cx.cfg.grading, out, sharpness);
         if eye == 1 {
             right_screen_fx(cx);
         }

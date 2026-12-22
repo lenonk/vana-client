@@ -408,7 +408,7 @@ impl Xr {
         let (flags, views) = self.session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &self.space)?;
         let tracked = xr::ViewStateFlags::POSITION_VALID | xr::ViewStateFlags::ORIENTATION_VALID;
         let (Some(size), true, 2) = (self.eye_size, flags.contains(tracked), views.len()) else { return Ok(None) };
-        let size = world_size(size, self.world_percent);
+        let (out, size) = (size, world_size(size, self.world_percent));
         let eye = |v: &xr::View| {
             let (p, q, f) = (v.pose.position, v.pose.orientation, v.fov);
             stereo::Eye {
@@ -427,7 +427,7 @@ impl Xr {
         if let Some(f) = self.frame.as_mut() {
             f.views = views;
         }
-        Ok(Some(stereo::Views { eyes, origin, size }))
+        Ok(Some(stereo::Views { eyes, origin, size, out }))
     }
 
     /// The screen's pose: SCREEN_DISTANCE ahead of the head at `time`, at eye height, upright and turned to face it

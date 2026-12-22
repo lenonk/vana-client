@@ -356,7 +356,7 @@ impl Fsr {
     }
 
     /// FsrRcasCon on FFX's remapped sharpness (0 none .. 1 most).
-    fn rcas_constants(sharpness: f32) -> [u32; 4] {
+    pub(super) fn rcas_constants(sharpness: f32) -> [u32; 4] {
         let stops = -2.0 * sharpness + 2.0;
         let s = (-stops).exp2();
         let h = f16_bits(s) as u32;

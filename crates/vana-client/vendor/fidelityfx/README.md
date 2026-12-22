@@ -12,5 +12,8 @@ Copyright (C) 2024 Advanced Micro Devices, Inc.
   image atomics become storage buffer atomics, SPD's coherent mip 5 gets a coherent buffer mirror, the output image
   gets a format, the sampler bindings move below wgpu's limit.
 
+- `ours/`: FSR 1's EASU and RCAS (`gpu/fsr1/ffx_fsr1.h`) as full-screen fragment passes, for VR's eyes; `gen.py`
+  builds them into `src/render/upscale/fsr1/*.wgsl`, host side `src/render/upscale/fsr1.rs`.
+
 The host side (resources, constants, dispatch order) is ours, after the SDK's `ffx_fsr3upscaler.cpp`:
 `src/render/upscale/fsr.rs`.

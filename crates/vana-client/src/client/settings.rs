@@ -818,9 +818,9 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "VR Resolution",
-            "How sharp the 3D world is drawn in a VR headset, against the size the headset asks for. Menus and text are drawn apart and stay sharp. Lower is faster (not retail).",
+            "How sharp the 3D world is drawn in a VR headset. Native draws it at the size the headset asks for; the others draw it smaller and AMD FidelityFX Super Resolution 1 scales it up, sharpened as Upscaling Sharpness says: Ultra Quality draws at 77% of the size, Quality 67%, Balanced 59%, Performance 50%. Menus and text are drawn apart and stay sharp. Lower is faster (not retail).",
             VrResolution,
-            &[(100, "100%"), (85, "85%"), (70, "70%"), (50, "50%")],
+            &[(100, "Native"), (77, "Ultra Quality"), (67, "Quality"), (59, "Balanced"), (50, "Performance")],
             Now,
         ),
     ];

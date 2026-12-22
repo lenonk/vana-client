@@ -21,13 +21,14 @@ pub struct Eye {
     pub tan: [f32; 4],
 }
 
-/// This frame's eyes, the room-space head position and heading the game's camera is anchored to, and the size each
-/// eye is drawn at.
+/// This frame's eyes, the room-space head position and heading the game's camera is anchored to, the size each
+/// eye's world is drawn at, and the size the headset asks for (FSR 1 takes the world up to it when smaller).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Views {
     pub eyes: [Eye; 2],
     pub origin: (Vec3, f32),
     pub size: [u32; 2],
+    pub out: [u32; 2],
 }
 
 /// A camera and its projection's aspect.
@@ -94,6 +95,9 @@ pub struct Targets {
     format: wgpu::TextureFormat,
     scale: [SceneScale; 2],
     frames: [Option<wgpu::Texture>; 2],
+    /// Drawn smaller than the headset asks: each eye's finished world before FSR 1 takes it up into `frames`.
+    low: [Option<wgpu::Texture>; 2],
+    fsr: Option<super::upscale::fsr1::Fsr1>,
     ui: Option<wgpu::Texture>,
     /// The UI's pieces for the headset (render/vrui.rs), two windows wide and high.
     atlas: Option<wgpu::Texture>,
@@ -107,6 +111,8 @@ impl Targets {
             format,
             scale: [SceneScale::new(gpu, format), SceneScale::new(gpu, format)],
             frames: [None, None],
+            low: [None, None],
+            fsr: None,
             ui: None,
             atlas: None,
             mirror: Blit::new(&gpu.device, format, format, Mode::Opaque),
@@ -142,7 +148,9 @@ impl Targets {
         })
     }
 
-    /// Eye `eye`'s drawn scene into its finished frame, through the scaling pass (gamma, anti-aliasing, grading).
+    /// Eye `eye`'s drawn scene into its finished frame (`out` big), through the scaling pass (gamma, anti-aliasing,
+    /// grading); drawn smaller, then through FSR 1 (sharpened at `sharpness`, 0 none .. 1 most).
+    #[allow(clippy::too_many_arguments)]
     pub fn finish(
         &mut self,
         gpu: &Gpu,
@@ -151,13 +159,37 @@ impl Targets {
         gamma: [f32; 3],
         smaa: bool,
         grading: u32,
+        out: [u32; 2],
+        sharpness: f32,
     ) {
         let Some(size) = self.scale[eye].size() else { return };
-        if self.frames[eye].as_ref().is_none_or(|f| [f.width(), f.height()] != size) {
-            self.frames[eye] = Some(Self::texture(gpu, self.format, size, "vr eye"));
+        let fits = |t: &Option<wgpu::Texture>, s: [u32; 2]| t.as_ref().is_some_and(|f| [f.width(), f.height()] == s);
+        if !fits(&self.frames[eye], out) {
+            self.frames[eye] = Some(Self::texture(gpu, self.format, out, "vr eye"));
         }
-        let view = self.frames[eye].as_ref().unwrap().create_view(&Default::default());
-        self.scale[eye].blit(gpu, encoder, &view, size, gamma, None, smaa, grading, None);
+        if size == out {
+            self.low[eye] = None;
+            let view = self.frames[eye].as_ref().unwrap().create_view(&Default::default());
+            self.scale[eye].blit(gpu, encoder, &view, size, gamma, None, smaa, grading, None);
+            return;
+        }
+        if !fits(&self.low[eye], size) {
+            self.low[eye] = Some(Self::texture(gpu, self.format, size, "vr eye low"));
+        }
+        let (low, frame) = (self.low[eye].as_ref().unwrap(), self.frames[eye].as_ref().unwrap());
+        self.scale[eye].blit(
+            gpu,
+            encoder,
+            &low.create_view(&Default::default()),
+            size,
+            gamma,
+            None,
+            smaa,
+            grading,
+            None,
+        );
+        let fsr = self.fsr.get_or_insert_with(|| super::upscale::fsr1::Fsr1::new(gpu, self.format));
+        fsr.run(gpu, encoder, low, frame, sharpness);
     }
 
     /// Eye `eye`'s finished frame to draw over, and its size.
@@ -257,8 +289,12 @@ mod tests {
         // The game camera at the origin looking along +Z, up -Y; the head where VR began, facing -Z.
         let game = Camera { eye: Vec3::ZERO, target: Vec3::new(0.0, 2.0, 10.0), up: Vec3::NEG_Y, ..Default::default() };
         let tan = [-1.0, 0.8, -0.9, 0.7];
-        let v =
-            Views { eyes: [eye(-0.032, tan), eye(0.032, tan)], origin: (Vec3::new(0.0, 1.6, 0.0), 0.0), size: [8, 8] };
+        let v = Views {
+            eyes: [eye(-0.032, tan), eye(0.032, tan)],
+            origin: (Vec3::new(0.0, 1.6, 0.0), 0.0),
+            size: [8, 8],
+            out: [8, 8],
+        };
         let c = cameras(&v, &game);
         let [l, r] = &c.eyes;
         // The left eye is to the left: the camera's right is +X (ahead +Z cross up -Y).
@@ -301,7 +337,7 @@ mod tests {
         // VR began facing +X in the room (yaw -90 degrees); since then the head stepped 0.5 m along room +X.
         let start = Quat::from_rotation_y(-std::f32::consts::FRAC_PI_2);
         let e = Eye { pos: Vec3::new(0.5, 1.6, 0.0), rot: start, tan };
-        let v = Views { eyes: [e, e], origin: (Vec3::new(0.0, 1.6, 0.0), yaw(start)), size: [8, 8] };
+        let v = Views { eyes: [e, e], origin: (Vec3::new(0.0, 1.6, 0.0), yaw(start)), size: [8, 8], out: [8, 8] };
         let c = cameras(&v, &game);
         // A step the way the head faced at the start is a step along the game camera's heading (+Z).
         assert!((c.eyes[0].0.eye - Vec3::new(10.0, 0.0, 0.5)).length() < 1e-5, "{}", c.eyes[0].0.eye);
