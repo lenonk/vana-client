@@ -107,8 +107,9 @@ impl Layout {
         moved.iter().zip(input).map(|(r, keyed)| self.put(*r, shift.filter(|_| *keyed), window)).collect()
     }
 
-    /// The pointer's place: its sprite's rect `ptr` moved with the part its `tip` is over (the topmost), else at
-    /// its place on the cylinder, so it shows between parts too.
+    /// The pointer's place: on the part its `tip` is over (the topmost), at the same pixel of it as on the screen
+    /// (a part's inside is not stretched as their places are), else at its place on the cylinder, so it shows between
+    /// parts too.
     pub fn place_pointer(
         &self,
         rects: &[[f32; 4]],
@@ -123,8 +124,16 @@ impl Layout {
         let over = (0..rects.len()).filter(|&i| inside(&rects[i])).max_by_key(|&i| (input[i], i));
         match over {
             Some(i) => {
-                let d = [moved[i][0] - rects[i][0], moved[i][1] - rects[i][1]];
-                self.put([ptr[0] + d[0], ptr[1] + d[1], ptr[2], ptr[3]], shift.filter(|_| input[i]), window)
+                let p = self.put(moved[i], shift.filter(|_| input[i]), window);
+                let (a, r) = (SPAN / window[0].max(1.0), rects[i]);
+                let off = [ptr[0] + ptr[2] / 2.0 - r[0] - r[2] / 2.0, ptr[1] + ptr[3] / 2.0 - r[1] - r[3] / 2.0];
+                Place {
+                    axis: p.axis - Vec3::Y * (off[1] * a * p.radius),
+                    yaw: p.yaw - off[0] * a,
+                    radius: p.radius,
+                    angle: ptr[2] * a,
+                    height: ptr[3] * a * p.radius,
+                }
             }
             None => self.put(ptr, None, window),
         }
@@ -316,6 +325,24 @@ mod tests {
         let m = l.place(&rects, &input, WINDOW)[0];
         assert!((p.radius - m.radius).abs() < 1e-4 && (p.axis - m.axis).length() < 0.2);
         assert!(yaw_of(p.centre()) > yaw_of(m.centre()), "left of the menu's middle");
+    }
+
+    /// In the stretched lower half the tip is drawn on the pixel of the window that a click there hits.
+    #[test]
+    fn the_tip_is_on_the_pixel_it_clicks() {
+        let mut l = Layout::default();
+        settle(&mut l, 0.0, false);
+        let bar = [200.0, 800.0, 600.0, 200.0];
+        let p = l.place(&[bar], &[false], WINDOW)[0];
+        let a = SPAN / WINDOW[0];
+        for tip in [[260.0, 820.0], [700.0, 990.0]] {
+            let q = l.place_pointer(&[bar], &[false], WINDOW, [tip[0], tip[1], 20.0, 30.0], tip);
+            // The pointer's top left corner, and the bar's pixel at the tip.
+            let (yaw, y) = (q.yaw + q.angle / 2.0, q.axis.y + q.height / 2.0);
+            let off = [tip[0] - bar[0] - bar[2] / 2.0, tip[1] - bar[1] - bar[3] / 2.0];
+            assert!((yaw - (p.yaw - off[0] * a)).abs() < 1e-5, "{tip:?}");
+            assert!((y - (p.axis.y - off[1] * a * p.radius)).abs() < 1e-5, "{tip:?}");
+        }
     }
 
     #[test]
