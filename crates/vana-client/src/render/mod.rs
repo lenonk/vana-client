@@ -23,11 +23,13 @@ pub mod screens;
 pub mod shadow;
 pub mod smaa;
 pub mod ssao;
+pub mod stereo;
 pub mod sunshadow;
 pub mod sway;
 pub mod ui;
 pub mod upload;
 pub mod upscale;
+pub mod vrblit;
 
 use crate::dat::zone::ZoneScene;
 use anyhow::{Context, Result};

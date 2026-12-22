@@ -3,16 +3,17 @@
 vana-client can show the game in a VR headset through [OpenXR](https://www.khronos.org/openxr/). It is not retail
 (FFXI never had VR) and it is off unless asked for. The code is in `crates/vana-client/src/xr/`.
 
-What works now (phase 0): the game's normal frame on a large screen floating 2 m in front of you. The world in stereo
-comes next (see "What comes next").
+What works now (phase 1): in the world, each eye sees the 3D world from its own position, so it has depth, and
+turning or moving your head looks around it. The UI (menus, chat, the map) floats on a see-through layer 2 m in
+front of you. The title screen and the lobby are shown on a large flat screen floating there instead.
 
 ## Trying it
 
 - Set `"vr": true` in the config, or run with `FFXI_VR=1` for one run. Either one is read at start-up.
 - Start your VR runtime's service first if it needs starting by hand (Monado's `monado-service`); SteamVR starts on
   its own when the client asks for it.
-- The game window stays on the desktop as usual and takes the keyboard, mouse and gamepad. The headset shows the
-  same picture.
+- The game window stays on the desktop as usual and takes the keyboard, mouse and gamepad. In the world it shows the
+  left eye's view with the UI over it; elsewhere the same picture as the headset.
 - No runtime, no headset, or any failure: the log says `VR unavailable: ...` and the game runs on the desktop only.
 - `vana-client vr-check [--seconds N]` checks VR without the game: it opens a session and shows a test pattern
   (red, green, blue and white checkered corners) for 20 s.
@@ -51,27 +52,61 @@ some things about our Vulkan setup, and the start-up order follows from that (`X
 
 ## Each frame
 
-`App::finish_frame` (client/mod.rs) calls `Xr::before_submit` just before the frame's GPU submit and
-`Xr::after_submit` just after it:
+`App::redraw` (client/mod.rs) calls `Xr::begin_frame` before anything is drawn, then `draw_eyes` (the world) or
+`draw_screen` (anywhere else) before the frame's last GPU submit, and `end_frame` after it:
 
 1. `xrWaitFrame` blocks until the runtime wants the next frame, and says when it will be on the lenses (the
    predicted display time). This paces the loop to the headset's refresh rate (90 or 120 Hz).
-2. `xrBeginFrame`.
-3. A **swapchain** image is acquired. A swapchain is a small ring of images (three here) owned by the runtime: we
-   draw into one while it shows another. The images are the runtime's; we wrap each one as a wgpu texture
-   (`texture_from_raw`, `create_texture_from_hal`) without taking ownership.
-4. The game's frame is copied out of the window's texture (which can't be sampled), then shrunk into the image by a
-   small render pass (`blit.wgsl`, below). A render pass, not a plain copy, because OpenXR wants the image back in
-   the "colour attachment" layout, which is how a render pass leaves it.
-5. The frame is submitted to the GPU, the image is released back to the runtime, and `xrEndFrame` hands the runtime
-   a list of **composition layers** to show.
+2. `xrBeginFrame`, then `xrLocateViews`: where each eye will be at that display time, and its field of view. This
+   has to come first: the world is drawn from those eye positions.
+3. A **swapchain** image is acquired per layer. A swapchain is a small ring of images (three here) owned by the
+   runtime: we draw into one while it shows another. The images are the runtime's; we wrap each one as a wgpu
+   texture (`texture_from_raw`, `create_texture_from_hal`) without taking ownership.
+4. What is to be shown is drawn into the images by a small render pass (`render/vrblit.wgsl`). A render pass, not a
+   plain copy, because OpenXR wants the image back in the "colour attachment" layout, which is how a render pass
+   leaves it.
+5. The frame is submitted to the GPU, the images are released back to the runtime, and `xrEndFrame` hands the
+   runtime a list of **composition layers** to show.
 
-The layer used now is a **quad layer**: a flat rectangle placed in space, which the runtime draws for both eyes.
-It sits in the **LOCAL reference space**, a space fixed to the room, so the screen stays put when you move your
+### Layers
+
+A layer is something the runtime composites for the lenses. Two kinds are used:
+
+- A **projection layer**: one image per eye, each drawn from that eye's pose with that eye's field of view. The
+  runtime knows the pose each image was drawn for, so if your head moved a little since (the frame took time), it
+  shifts the images to match where your head is now ("reprojection"). This is the world.
+- A **quad layer**: a flat rectangle placed in space, drawn for both eyes. The UI layer and the flat screen are
+  quads. The UI's has see-through parts (its alpha), which the runtime blends over the world.
+
+The quads sit in the **LOCAL reference space**, a space fixed to the room, so they stay put when you move your
 head. Where LOCAL's origin is depends on the runtime (SteamVR puts it at its saved seated position, which can be far
 from your head), so the screen is placed from the head itself: on the first frame the head is tracked, the **VIEW
 space** (the head) is located in LOCAL, and the screen goes 2 m ahead of it at eye height, turned to face you. It is
 placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceSpaceChangePending`).
+
+### The world in stereo
+
+`render/stereo.rs` makes each eye's camera from two things: the game's camera (where it is, and which way it faces
+on the level) and the head (how it moved and turned since VR began). The game camera's pitch is left out: in a
+headset the horizon must stay level with the room, or the world seems to tilt under you, which makes people ill.
+So the mouse or stick still turns the camera around your character, and your head looks around from there.
+
+An eye's field of view is not symmetric: each eye sees further outward than inward, and further down than up.
+OpenXR gives it as four angles. The usual projection matrix only takes one angle and an aspect ratio, so an eye's
+frustum is made from the symmetric one plus an offset (the same slot the upscaler's sub-pixel jitter uses, which
+the upscaler is off for in VR).
+
+Drawing the world twice has a catch. Each pass uploads its settings (the camera among them) with
+`queue.write_buffer`, and those uploads only land when the next batch of GPU work is submitted. Two eyes recorded
+into one submit would both see the second eye's camera. So the right eye is drawn and submitted on its own, then
+the left (`world_eyes` in client/mod.rs). What happens once a frame stays once a frame: animation, the effects'
+simulation, which actors are culled (from the "head" camera, whose view holds both eyes'). The effects are placed
+in the first eye's view space by their GPU update; the second eye draws them through one more step from the first
+eye's view to its own.
+
+Not yet in VR: the name plates (they are drawn by the 2D UI where the flat camera would see them, so they are
+left out until they go into the world as objects), the upscaler, 3D LCD Mode, and the occlusion test that hides
+actors behind walls (its test boxes are made from one camera).
 
 ### The screen's sharpness
 
@@ -102,6 +137,13 @@ each texel to linear before it filters and the shader averages linear light. The
 the GPU encodes the result back on store (a plain one gets it encoded in the shader), and a flat area's bytes come
 out exactly as the game drew them.
 
+The UI layer has transparency, which takes one more idea: **premultiplied alpha**. The UI is drawn into a cleared,
+fully transparent image instead of over the world; where a window is half see-through, its pixel ends up holding
+its colour already multiplied by its coverage (alpha), and the alpha itself. "Over" is then simply `ui + world x (1 -
+alpha)`. The window gets the layer composited exactly that way (`Mode::Over`), so it looks as it did. For the
+headset (`Mode::Layer`) the colour is divided by alpha, decoded to linear, and multiplied back, because the runtime
+composites in linear light. Text the UI adds on top (colour with no coverage) stays added light.
+
 ## Working without wearing the headset
 
 `scripts/vr/sim.sh` runs any command against a virtual headset: a Monado build's "remote" driver (no hardware is
@@ -115,10 +157,6 @@ running for the real headset.
 
 ## What comes next
 
-- **Stereo world (phase 1).** A projection layer instead of the quad: the scene drawn twice per frame, once per
-  eye, each from the eye's pose and field of view that `xrLocateViews` gives for the predicted display time. The
-  projection becomes off-axis (OpenXR gives four separate angles per eye), the head's movement drives the camera,
-  and the 2D UI moves onto a quad layer in front of you.
 - **Polish (phase 2).** Name plates and damage numbers as objects in the world, controller bindings, comfort
   settings (screen shake, flashes, forced camera moves), the upscaler's history per eye.
 - A Settings row for VR, and Windows (the code builds there; the OpenXR loader DLL would ship with the client).

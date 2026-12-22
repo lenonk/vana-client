@@ -269,6 +269,11 @@ impl SceneScale {
         (t.view.clone(), t.depth.clone(), t.tex.clone())
     }
 
+    /// The scene target's size, once made.
+    pub fn size(&self) -> Option<[u32; 2]> {
+        Some(self.target.as_ref()?.size)
+    }
+
     /// The scene texture through a plain (not sRGB) view: written and blended in gamma space.
     pub fn raw_view(&self) -> Option<wgpu::TextureView> {
         Some(self.target.as_ref()?.raw.clone())

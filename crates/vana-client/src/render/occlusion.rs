@@ -141,6 +141,14 @@ impl Occlusion {
         }
     }
 
+    /// No test this frame (VR: no eye's depth matches the camera the queries were made from): the queries and the
+    /// results go, so nothing stays hidden on an old answer.
+    pub fn skip(&mut self) {
+        self.queries.clear();
+        self.ids.clear();
+        self.results.clear();
+    }
+
     /// After the scene is drawn: the queries against its depth, into a readback copy.
     pub fn run(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, depth: &wgpu::TextureView) {
         let n = self.ids.len();

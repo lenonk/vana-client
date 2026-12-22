@@ -9305,6 +9305,8 @@ pub struct App {
     ui_k: (f32, f32),
     /// The offscreen scene target and its scaling pass (background resolution other than the window's).
     scene_scale: Option<crate::render::scale::SceneScale>,
+    /// VR: each eye's targets and frame, and the UI's layer (render/stereo.rs).
+    stereo: Option<crate::render::stereo::Targets>,
     /// The temporal upscaler's frame state (config `upscaler`, render/upscale), and whether the device can run it.
     upscale: Option<crate::render::upscale::Upscale>,
     upscale_supported: Option<bool>,
@@ -9632,6 +9634,7 @@ impl App {
             exit_requested: false,
             close_asked: false,
             scene_scale: None,
+            stereo: None,
             upscale: None,
             upscale_supported: None,
             cursor_in: false,
@@ -18495,9 +18498,10 @@ impl App {
                 );
                 (buf, path)
             });
-            self.xr_before_submit(&gfx.gpu, &mut encoder, &frame.texture);
+            self.xr_begin();
+            self.xr_draw(&gfx.gpu, &mut encoder, &frame.texture, false);
             gfx.gpu.queue.submit([encoder.finish()]);
-            self.xr_after_submit();
+            self.xr_end();
             if let Some((buf, path)) = capture {
                 match save_capture(&gfx.gpu, &buf, size, row, gfx.config.format, &path, None, None) {
                     Err(e) => log::error!("screenshot failed: {e:#}"),
@@ -19328,7 +19332,13 @@ impl App {
 
     /// The frame's GPU work set up: its encoder and GPU timer, the background size and aspect (3D LCD Mode's wider
     /// picture), the gamma, and the scene's targets (offscreen whenever the scaling pass runs).
-    fn frame_targets(&mut self, gfx: &Gfx, frame: wgpu::SurfaceTexture, size: [u32; 2]) -> FrameGpu {
+    fn frame_targets(
+        &mut self,
+        gfx: &Gfx,
+        frame: wgpu::SurfaceTexture,
+        size: [u32; 2],
+        views: Option<crate::render::stereo::Views>,
+    ) -> FrameGpu {
         let view = frame.texture.create_view(&Default::default());
         let mut encoder = gfx.gpu.device.create_command_encoder(&Default::default());
         if !self.gpu_time_checked {
@@ -19352,10 +19362,16 @@ impl App {
             _ => self.cfg.game.global.get(0xab),
         };
         let aspect = cfgapply::aspect(size, self.cfg.retail_aspect, ratio);
+        // VR: in the world each eye draws at the headset's size (render/stereo.rs), without 3D LCD Mode or the upscaler.
+        let views = views.filter(|_| matches!(self.phase, Phase::World(_)));
+        let (bg, aspect) = match &views {
+            Some(v) => (v.size, v.size[0] as f32 / v.size[1].max(1) as f32),
+            None => (bg, aspect),
+        };
         // 3D LCD Mode (config 0030): retail draws the 3D world twice through the projection shifted -/+0.006 in NDC x
         // (FUN_1000c360), a constant offset, so one picture 0.6 % wider holds both eyes; the scaling pass puts them side
         // by side, and every other frame (counter 0..3, odd) adds the strip (FUN_1000ca70 / FUN_1000afd0).
-        let lcd = self.cfg.tool("0030") != 0;
+        let lcd = self.cfg.tool("0030") != 0 && views.is_none();
         let (bg, aspect) = if lcd {
             ([(bg[0] as f32 * (1.0 + LCD_SHIFT)).round() as u32, bg[1]], aspect * (1.0 + LCD_SHIFT))
         } else {
@@ -19391,6 +19407,7 @@ impl App {
         // Neural rendering (config `neural`) runs in the same frame, with Upscaling off too.
         let neural = self.cfg.neural && crate::render::upscale::neural_status().is_ok();
         let upscaling = world_phase
+            && views.is_none()
             && !lcd
             && (self.cfg.upscaler != 0 || neural)
             && self.upscale_ready(gfx)
@@ -19410,15 +19427,23 @@ impl App {
         let below = upscaling && target_size[0] < size[0];
         crate::render::set_lod_bias(if below { (target_size[0] as f32 / size[0] as f32).log2() - 1.0 } else { 0.0 });
         let bg = target_size;
-        let (scene_view, scene_depth, scene_tex) = if scaled {
-            self.scene_scale
-                .get_or_insert_with(|| crate::render::scale::SceneScale::new(&gfx.gpu, gfx.config.format))
-                .target(&gfx.gpu, bg)
+        let (scene_view, scene_depth, scene_tex, scene_raw) = if views.is_some() {
+            // The left eye's: the world's frame begins on it (the zone change's held frame).
+            self.stereo
+                .get_or_insert_with(|| crate::render::stereo::Targets::new(&gfx.gpu, gfx.config.format))
+                .target(&gfx.gpu, 0, bg)
         } else {
-            (view.clone(), gfx.depth.clone(), frame.texture.clone())
+            let (scene_view, scene_depth, scene_tex) = if scaled {
+                self.scene_scale
+                    .get_or_insert_with(|| crate::render::scale::SceneScale::new(&gfx.gpu, gfx.config.format))
+                    .target(&gfx.gpu, bg)
+            } else {
+                (view.clone(), gfx.depth.clone(), frame.texture.clone())
+            };
+            let scene_raw = if world_phase { self.scene_scale.as_ref().and_then(|s| s.raw_view()) } else { None }
+                .unwrap_or_else(|| scene_view.clone());
+            (scene_view, scene_depth, scene_tex, scene_raw)
         };
-        let scene_raw = if world_phase { self.scene_scale.as_ref().and_then(|s| s.raw_view()) } else { None }
-            .unwrap_or_else(|| scene_view.clone());
         let scene_fmt = gfx.config.format.remove_srgb_suffix();
         let m_acquire = Instant::now();
         let m_actors = m_acquire;
@@ -19449,6 +19474,8 @@ impl App {
             snaps,
             frame_camera: None,
             motion,
+            views,
+            stereo_drawn: false,
         }
     }
 
@@ -19457,6 +19484,7 @@ impl App {
     fn draw_world(&mut self, gfx: &mut Gfx, g: &mut FrameGpu, dt: f32) {
         let Phase::World(w) = &mut self.phase else { return };
         let mut cx = WorldDraw {
+            stereo: &mut self.stereo,
             cfg: &self.cfg,
             portraits: &mut self.portraits,
             game_ui: &mut self.game_ui,
@@ -19644,6 +19672,13 @@ impl App {
             Phase::World(w) => ((1.0 - w.fade) * w.screen.ui_level(), 0.0),
             _ => (self.lobby_fade.ui, self.lobby_fade.scene),
         };
+        // VR: the window shows the left eye (the headset has both).
+        if g.stereo_drawn {
+            if let Some(t) = &self.stereo {
+                t.mirror(&gfx.gpu, encoder, &view, size);
+            }
+            return (ui_level, scene_level);
+        }
         if !matches!(self.phase, Phase::World(_)) && g.drew_world && scene_level < 0.995 {
             let fx = self
                 .screen_fx
@@ -19767,7 +19802,8 @@ impl App {
                 self.mouse.draw(lu, self.index.as_ref(), at.0, at.1, dt, s, fs);
             }
             g.counts.ui_vertices = lu.vertex_count();
-            lu.scene_depth = g.drew_world.then(|| scene_depth.clone());
+            // In VR the UI's layer floats apart from the eyes' scenes: nothing to test against.
+            lu.scene_depth = (g.drew_world && !g.stereo_drawn).then(|| scene_depth.clone());
             mark!("blit");
             perf::timed(
                 || "ui render".into(),
@@ -19915,7 +19951,7 @@ impl App {
     ) {
         let (shoot, script_shot, game_shot) = shots;
         let [t0, m_update, m_ui] = times;
-        let FrameGpu { frame, mut encoder, mut gpu_time, m_acquire, m_actors, counts, .. } = g;
+        let FrameGpu { frame, mut encoder, mut gpu_time, m_acquire, m_actors, counts, stereo_drawn, .. } = g;
         let row = (size[0] * 4).div_ceil(256) * 256;
         let capture = (shoot && gfx.config.usage.contains(wgpu::TextureUsages::COPY_SRC)).then(|| {
             let buf = gfx.gpu.device.create_buffer(&wgpu::BufferDescriptor {
@@ -19941,9 +19977,9 @@ impl App {
         if let Some(t) = gpu_time.as_mut() {
             t.finish(&mut encoder);
         }
-        self.xr_before_submit(&gfx.gpu, &mut encoder, &frame.texture);
+        self.xr_draw(&gfx.gpu, &mut encoder, &frame.texture, stereo_drawn);
         perf::timed(|| "submit".into(), || gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()])));
-        self.xr_after_submit();
+        self.xr_end();
         if let Some(t) = gpu_time.as_mut() {
             t.after_submit();
         }
@@ -20021,25 +20057,41 @@ impl App {
         self.gfx = Some(gfx);
     }
 
-    /// VR (client/xr): waits for the runtime's frame and records the window's frame onto the headset's screen. A
-    /// failure ends VR; the window goes on.
-    fn xr_before_submit(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture) {
+    /// VR (client/xr): waits for the headset's frame and begins it; the eyes it is to be drawn for, None with no VR or
+    /// nothing to draw. A failure ends VR; the window goes on.
+    fn xr_begin(&mut self) -> Option<crate::render::stereo::Views> {
         #[cfg(any(target_os = "linux", windows))]
-        if let Some(xr) = self.xr.as_mut()
-            && let Err(e) = xr.before_submit(gpu, encoder, frame)
-        {
-            log::warn!("VR stopped: {e:#}");
-            self.xr = None;
+        if let Some(xr) = self.xr.as_mut() {
+            match xr.begin_frame() {
+                Ok(v) => return v,
+                Err(e) => {
+                    log::warn!("VR stopped: {e:#}");
+                    self.xr = None;
+                }
+            }
+        }
+        None
+    }
+
+    /// VR: what the headset shows this frame: the eyes' frames and the UI's layer when the world drew in stereo, else
+    /// the window's frame on the floating screen.
+    fn xr_draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, stereo: bool) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(xr) = self.xr.as_mut() {
+            match self.stereo.as_ref().filter(|_| stereo).and_then(|t| Some((t.frames()?, t.ui()))) {
+                Some((frames, ui)) => xr.draw_eyes(gpu, encoder, frames, ui),
+                None => xr.draw_screen(gpu, encoder, frame),
+            }
         }
         #[cfg(not(any(target_os = "linux", windows)))]
-        let _ = (gpu, encoder, frame);
+        let _ = (gpu, encoder, frame, stereo);
     }
 
     /// VR, after the submit: the headset's frame ends.
-    fn xr_after_submit(&mut self) {
+    fn xr_end(&mut self) {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(xr) = self.xr.as_mut()
-            && let Err(e) = xr.after_submit()
+            && let Err(e) = xr.end_frame()
         {
             log::warn!("VR stopped: {e:#}");
             self.xr = None;
@@ -20077,12 +20129,24 @@ impl App {
                 return;
             }
         };
-        let mut g = self.frame_targets(&gfx, frame, size);
+        let views = self.xr_begin();
+        let mut g = self.frame_targets(&gfx, frame, size, views);
         self.draw_world(&mut gfx, &mut g, dt);
         self.draw_lobby_scenes(&gfx, &mut g, dt);
         let levels = self.finish_scene(&gfx, &mut g, size);
+        // VR: the UI draws into its own layer (the headset shows it floating), then over the window as before.
+        let window_view = match self.stereo.as_mut().filter(|_| g.stereo_drawn) {
+            Some(t) => Some(std::mem::replace(&mut g.view, t.ui_layer(&gfx.gpu, &mut g.encoder, size))),
+            None => None,
+        };
         self.draw_game_ui(&gfx, &mut g, size, dt, levels);
         let extra = self.draw_egui(&mut gfx, &mut g, size, &jobs, pixels_per_point);
+        if let Some(v) = window_view {
+            g.view = v;
+            if let Some(t) = &self.stereo {
+                t.ui_over(&gfx.gpu, &mut g.encoder, &g.view);
+            }
+        }
         self.record_frame(&gfx, &mut g, size);
         self.finish_frame(gfx, g, size, extra, (shoot, script_shot, game_shot), [t0, m_update, m_ui]);
     }
@@ -20119,11 +20183,15 @@ struct FrameGpu {
     frame_camera: Option<crate::render::upscale::FrameCamera>,
     /// The actor motion pass's target for this frame's camera.
     motion: Option<crate::render::upscale::MotionTarget>,
+    /// VR: the eyes this frame draws the world for, and whether it did (both eyes' frames are this frame's).
+    views: Option<crate::render::stereo::Views>,
+    stereo_drawn: bool,
 }
 
 /// What the world's frame uses of the app besides the world, borrowed beside it: its steps take the world and its
 /// renderer at once.
 struct WorldDraw<'a> {
+    stereo: &'a mut Option<crate::render::stereo::Targets>,
     cfg: &'a Config,
     portraits: &'a mut portrait::Portraits,
     game_ui: &'a mut Option<GameUi>,
@@ -20145,6 +20213,12 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
         c.tick(dt * 60.0);
     }
     world_prepare(cx, gfx, g, w, &mut wf, dt);
+    // VR: what is decided once a frame (culling, posing, the shadow casters) from the head, then each eye drawn.
+    let game_camera = wf.camera;
+    let stereo = g.views.map(|v| crate::render::stereo::cameras(&v, &game_camera));
+    if let Some(c) = &stereo {
+        (wf.camera, g.aspect) = c.head;
+    }
     if g.upscaling {
         wf.camera.jitter = g.jitter;
         g.frame_camera = Some(crate::render::upscale::FrameCamera { camera: wf.camera, aspect: g.aspect });
@@ -20163,12 +20237,59 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
         cross_capture(cx, gfx, g, w, &mut r, &wf);
         pose_actors(gfx, g, w, &mut r, &mut wf);
         let shadow_modes = shadow_setup(cx, gfx, g, w, &mut r, &mut wf);
-        draw_scene(cx, gfx, g, w, &mut r, &wf, shadow_modes);
-        draw_effects(cx, gfx, g, w, &mut r, &wf);
-        world_overlays(cx, gfx, g, w, &mut r, &wf);
+        scene_prepare(cx, gfx, g, w, &mut r, &wf);
+        match &stereo {
+            None => {
+                scene_view(cx, gfx, g, w, &mut r, &wf, &shadow_modes, true);
+                r.occl.run(&gfx.gpu, &mut g.encoder, &g.scene_depth);
+                g.mark("occlusion");
+                draw_effects(cx, gfx, g, w, &mut r, &wf, true, None);
+                world_overlays(cx, gfx, g, w, &mut r);
+            }
+            Some(c) => world_eyes(cx, gfx, g, w, &mut r, &mut wf, &shadow_modes, c),
+        }
+        // The game's camera, not the eyes': an event's camera starts from it.
+        w.last_camera = Some(game_camera);
+        g.drew_world = true;
         w.renderer = Some(r);
     }
     w.frame = wf;
+}
+
+/// VR: the world drawn for each eye into its targets and finished, the right eye first in a submit of its own: every
+/// pass writes its uniforms through the queue, which lands them at the next submit.
+#[allow(clippy::too_many_arguments)]
+fn world_eyes(
+    cx: &mut WorldDraw,
+    gfx: &mut Gfx,
+    g: &mut FrameGpu,
+    w: &mut World,
+    r: &mut ZoneRenderer,
+    wf: &mut WorldFrame,
+    shadow_modes: &[(u32, u8, shadows::Seen)],
+    c: &crate::render::stereo::Cameras,
+) {
+    let Some(mut t) = cx.stereo.take() else { return };
+    let size = g.bg;
+    // The occlusion queries were made from the head's camera, which no eye's depth matches.
+    r.occl.skip();
+    let mut first_view = None;
+    for (k, eye) in [1usize, 0].into_iter().enumerate() {
+        let first = k == 0;
+        (g.scene_view, g.scene_depth, g.scene_tex, g.scene_raw) = t.target(&gfx.gpu, eye, size);
+        (wf.camera, g.aspect) = c.eyes[eye];
+        scene_view(cx, gfx, g, w, r, wf, shadow_modes, first);
+        draw_effects(cx, gfx, g, w, r, wf, first, first_view);
+        world_overlays(cx, gfx, g, w, r);
+        first_view.get_or_insert(wf.camera.view());
+        t.finish(&gfx.gpu, &mut g.encoder, eye, g.gamma, cx.cfg.antialias != 0, cx.cfg.grading);
+        if first {
+            let enc = std::mem::replace(&mut g.encoder, gfx.gpu.device.create_command_encoder(&Default::default()));
+            gfx.gpu.queue.submit([enc.finish()]);
+        }
+    }
+    g.stereo_drawn = true;
+    *cx.stereo = Some(t);
 }
 
 /// The world frame's values and sets, passed through its steps. It stays in the world between frames so the sets
@@ -21476,27 +21597,19 @@ fn shadow_setup(
     shadow_modes
 }
 
-/// The drawn actors, mips, the camera list and sway, then the scene, the portraits, ground shadows, refraction and
-/// the occlusion queries.
-fn draw_scene(
-    cx: &mut WorldDraw,
-    gfx: &mut Gfx,
-    fg: &mut FrameGpu,
-    w: &mut World,
-    r: &mut ZoneRenderer,
+/// What the actors drawn this frame are: not hidden, out of reach, culled or faded out; in one order every frame.
+fn drawn_actors<'a>(
+    actors: &'a HashMap<u32, Actor>,
+    me: u32,
+    visible: &HashSet<u32>,
     wf: &WorldFrame,
-    shadow_modes: Vec<(u32, u8, shadows::Seen)>,
-) {
-    let (bg, aspect, scene_fmt) = (fg.bg, fg.aspect, fg.scene_fmt);
-    let (scene_depth, scene_tex, scene_raw) = (fg.scene_depth.clone(), fg.scene_tex.clone(), fg.scene_raw.clone());
-    let dt = wf.dt;
-    let WorldFrame { camera, hidden, places, portrait_cams, far_out, .. } = wf;
+) -> Vec<(u32, &'a crate::render::ActorGpu)> {
+    let WorldFrame { hidden, far_out, .. } = wf;
     // FUN_100cbde0: a drawn alpha under 0.0001 is not drawn (the near-camera fade, first person). A character
     // with +0xb2 bit 0 set (FUN_100c63d0's tests and the occlusion, not in `visible`) is not drawn either;
     // ours is never culled by them, nor are actors without a skeleton (props, ships).
-    let culled = |id: &u32, a: &Actor| a.character.is_some() && *id != w.my_id && !w.visible.contains(id);
-    let mut drawn: Vec<(u32, &crate::render::ActorGpu)> = w
-        .actors
+    let culled = |id: &u32, a: &Actor| a.character.is_some() && *id != me && !visible.contains(id);
+    let mut drawn: Vec<(u32, &crate::render::ActorGpu)> = actors
         .iter()
         .filter(|(id, a)| !a.vanished() && !hidden.contains(id) && !far_out.contains(id) && !culled(id, a))
         .filter_map(|(id, a)| Some((*id, a.gpu.as_ref()?)))
@@ -21505,13 +21618,27 @@ fn draw_scene(
     // One order every frame (a map's order changes with each new map): which overlapping edges blend over
     // which, and which actors take the 64 shine and fade slots, stay put.
     drawn.sort_unstable_by_key(|d| d.0);
-    let actors: Vec<&crate::render::ActorGpu> = drawn.iter().map(|d| d.1).collect();
-    let drawn_map: HashMap<u32, &crate::render::ActorGpu> = drawn.into_iter().collect();
+    drawn
+}
+
+/// Once a frame before the scene: the counts, mips, the camera list, the scenery's switches and sway, and the
+/// refracting actors.
+fn scene_prepare(
+    cx: &mut WorldDraw,
+    gfx: &mut Gfx,
+    fg: &mut FrameGpu,
+    w: &mut World,
+    r: &mut ZoneRenderer,
+    wf: &WorldFrame,
+) {
+    let dt = wf.dt;
+    let WorldFrame { camera, hidden, places, .. } = wf;
+    let drawn = drawn_actors(&w.actors, w.my_id, &w.visible, wf).len();
     fg.counts = perf::Counts {
         entities: w.entities.len(),
         actors: w.actors.len(),
         posed: fg.counts.posed,
-        drawn: actors.len(),
+        drawn,
         zone_draws: r.draw_count(),
         ui_vertices: 0,
         fx: [(0, 0); 3],
@@ -21557,6 +21684,37 @@ fn draw_scene(
         steps,
         crate::dat::zone::SWAY_TAGS.iter().position(|t| *t == crate::dat::weather::weather_tag(w.weather)),
     );
+    // Refracting actors: drawn by draw_effects, among the effects and the faded actors by depth.
+    let culled = |id: &u32, a: &Actor| a.character.is_some() && *id != w.my_id && !w.visible.contains(id);
+    fg.refracting = w
+        .actors
+        .iter()
+        .filter(|(id, a)| !a.vanished() && !hidden.contains(id) && !culled(id, a) && places.contains_key(id))
+        .filter(|(_, a)| a.gpu.as_ref().is_some_and(|g| g.refract.is_some() && g.alpha >= 1e-4))
+        .map(|(&id, _)| id)
+        .collect();
+}
+
+/// The scene from the frame's camera (an eye's in VR): the scenery and the drawn actors, the portraits (`first`
+/// view only) and the ground shadows.
+#[allow(clippy::too_many_arguments)]
+fn scene_view(
+    cx: &mut WorldDraw,
+    gfx: &mut Gfx,
+    fg: &mut FrameGpu,
+    w: &mut World,
+    r: &mut ZoneRenderer,
+    wf: &WorldFrame,
+    shadow_modes: &[(u32, u8, shadows::Seen)],
+    first: bool,
+) {
+    let (bg, aspect, scene_fmt) = (fg.bg, fg.aspect, fg.scene_fmt);
+    let (scene_depth, scene_tex, scene_raw) = (fg.scene_depth.clone(), fg.scene_tex.clone(), fg.scene_raw.clone());
+    let dt = wf.dt;
+    let WorldFrame { camera, portrait_cams, .. } = wf;
+    let drawn = drawn_actors(&w.actors, w.my_id, &w.visible, wf);
+    let actors: Vec<&crate::render::ActorGpu> = drawn.iter().map(|d| d.1).collect();
+    let drawn_map: HashMap<u32, &crate::render::ActorGpu> = drawn.into_iter().collect();
     // FUN_1001d240's helper target for faded actors (drawn opaque, then blended as one quad), composited after the
     // effects (draw_effects' end) as retail's sorted transparent list puts them over what is behind them.
     r.prepare_faded(&gfx.gpu, &scene_tex);
@@ -21569,11 +21727,20 @@ fn draw_scene(
     );
     fg.mark("scene");
     // The portraits, of actors drawn this frame.
-    let want: Vec<(lua::hud::Wanted, crate::render::Camera, &crate::render::ActorGpu)> =
-        portrait_cams.iter().filter_map(|(p, c)| Some((*p, *c, *drawn_map.get(&p.entity)?))).collect();
-    let drawn =
-        cx.portraits.draw(&gfx.gpu, &mut gfx.egui_renderer, cx.game_ui.as_mut(), r, &mut fg.encoder, scene_fmt, &want);
-    w.lua.set_portraits(drawn);
+    if first {
+        let want: Vec<(lua::hud::Wanted, crate::render::Camera, &crate::render::ActorGpu)> =
+            portrait_cams.iter().filter_map(|(p, c)| Some((*p, *c, *drawn_map.get(&p.entity)?))).collect();
+        let drawn = cx.portraits.draw(
+            &gfx.gpu,
+            &mut gfx.egui_renderer,
+            cx.game_ui.as_mut(),
+            r,
+            &mut fg.encoder,
+            scene_fmt,
+            &want,
+        );
+        w.lua.set_portraits(drawn);
+    }
     // The actors' ground shadows over the scene (client/shadows.rs, render/shadow.rs).
     if !r.has_shadow_texture()
         && let Some(t) = w.index.as_ref().and_then(|i| shadows::kage_texture(i))
@@ -21581,39 +21748,21 @@ fn draw_scene(
         r.set_shadow_texture(&gfx.gpu, &t, scene_fmt);
     }
     if let Some(g) = w.ground.as_ref() {
-        let casters = shadows::casters(&mut w.shadow_slots, g, shadow_modes, &drawn_map);
+        let casters = shadows::casters(&mut w.shadow_slots, g, shadow_modes.to_vec(), &drawn_map);
         let sun = r.lighting.map_or([0.0; 4], |l| [l.actor_dir.x, l.actor_dir.y, l.actor_dir.z, 1.0]);
+        // Their fades step once a frame: a second eye's pass steps them by almost nothing.
+        let ticks = if first { (dt * 60.0).max(1e-3) } else { 1e-3 };
         perf::timed(
             || "shadows".into(),
-            || {
-                r.draw_shadows(
-                    &gfx.gpu,
-                    &mut fg.encoder,
-                    &scene_raw,
-                    &scene_depth,
-                    bg,
-                    g,
-                    &casters,
-                    sun,
-                    (dt * 60.0).max(1e-3),
-                )
-            },
+            || r.draw_shadows(&gfx.gpu, &mut fg.encoder, &scene_raw, &scene_depth, bg, g, &casters, sun, ticks),
         );
     }
     fg.mark("shadows");
-    // Refracting actors: drawn by draw_effects, among the effects and the faded actors by depth.
-    fg.refracting = w
-        .actors
-        .iter()
-        .filter(|(id, a)| !a.vanished() && !hidden.contains(id) && !culled(id, a) && places.contains_key(id))
-        .filter(|(_, a)| a.gpu.as_ref().is_some_and(|g| g.refract.is_some() && g.alpha >= 1e-4))
-        .map(|(&id, _)| id)
-        .collect();
-    r.occl.run(&gfx.gpu, &mut fg.encoder, &scene_depth);
-    fg.mark("occlusion");
 }
 
-/// The effect generators: their tick, sounds and lights, the GPU update, then the draw.
+/// The effect generators: their tick, sounds and lights and the GPU update (`tick`: once a frame, from its first
+/// view), then the draw. A later view (VR's second eye) draws the elements the update placed for `first_view`.
+#[allow(clippy::too_many_arguments)]
 fn draw_effects(
     cx: &mut WorldDraw,
     gfx: &Gfx,
@@ -21621,6 +21770,8 @@ fn draw_effects(
     w: &mut World,
     r: &mut ZoneRenderer,
     wf: &WorldFrame,
+    tick: bool,
+    first_view: Option<glam::Mat4>,
 ) {
     let (bg, aspect, scene_fmt) = (fg.bg, fg.aspect, fg.scene_fmt);
     let (scene_depth, scene_tex, scene_raw) = (fg.scene_depth.clone(), fg.scene_tex.clone(), fg.scene_raw.clone());
@@ -21633,7 +21784,7 @@ fn draw_effects(
     // Its pipelines are made while the zone still goes up (behind the loading indicator), not on the
     // first shown frame.
     let Some(eg) = crate::render::effects::kept(cx.effects_gpu, &gfx.gpu, scene_fmt) else { return };
-    if let Some(l) = &new_lamps {
+    if tick && let Some(l) = &new_lamps {
         eg.set_lamps(&gfx.gpu, &l.iter().map(|l| (l.pos, l.slot, l.template, l.colour)).collect::<Vec<_>>());
     }
     if !eg.has_dmgnum()
@@ -21641,7 +21792,7 @@ fn draw_effects(
     {
         eg.set_dmgnum(&gfx.gpu, lib, image);
     }
-    if !r.ready(&gfx.gpu) {
+    if tick && !r.ready(&gfx.gpu) {
         eg.upload_pending(&gfx.gpu, &mut w.effects);
     }
     // The faded actors render left out (defer_faded) and the refracting ones, farthest first: each is drawn where it
@@ -21654,7 +21805,7 @@ fn draw_effects(
         .enumerate()
         .map(|(k, (key, a))| (key, Late::Faded(a, k)))
         .collect();
-    let refracting = std::mem::take(&mut fg.refracting);
+    let refracting = fg.refracting.clone();
     late.extend(
         refracting
             .iter()
@@ -21672,118 +21823,128 @@ fn draw_effects(
     let mut late_done = 0;
     if r.ready(&gfx.gpu) {
         let view = camera.view();
-        let mut view_rot = view;
-        view_rot.w_axis = glam::Vec4::W;
-        let minute =
-            w.clock.map(|(t, at)| crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32())).unwrap_or(720.0);
-        // Ops 0x77 / 0xa9 hold the clock (FUN_100b8710 / FUN_100bab50).
-        let minute = ev_clock.map_or(minute, |c| c.minute as f32);
-        let held_moon = ev_clock.and_then(|c| c.moon_weekday());
-        let f = crate::fx::Frame {
-            dt: (dt * 60.0).max(1e-3),
-            seconds: dt,
-            dayfrac: minute / 1440.0,
-            view,
-            view_rot,
-            eye: camera.eye,
-            // FUN_100496f0: an emitter without its range shows within the scenery's draw distance
-            // (none: Settings' Draw Distance at Unlimited).
-            draw_distance: if r.clip[0] > 0.0 { r.clip[0] } else { 2000.0 },
-            // Op 0x8f: the actor's area env, else the zone; areas are not loaded *(the zone's)*.
-            area_light: r.lighting.map_or(Vec3::ONE, |l| l.area),
-            focal: 192.0 / (camera.fov_y * 0.5).tan(),
-            // FUN_10184dc0: ((Vana day of now + 12 h) / 7) % 12 (one Vana minute = 2.4 s).
-            // Op 0xa9 (DAT_1065cb20): both from the held clock.
-            moon_phase: if let Some((m, _)) = held_moon {
-                m
-            } else {
-                w.clock.map_or(0, |(t, at)| {
-                    ((((t as f64 + at.elapsed().as_secs_f64()) / 2.4 + 720.0) / 1440.0) as u64 / 7 % 12) as u32
-                })
-            },
-            weekday: if let Some((_, d)) = held_moon {
-                d
-            } else {
-                w.clock
-                    .map_or(0, |(t, at)| (((t as f64 + at.elapsed().as_secs_f64()) / 2.4 / 1440.0) as u64 & 7) as u32)
-            },
-        };
-        let party: Vec<u32> =
-            std::iter::once(w.my_id).chain(w.party.party().map(|m| m.id).filter(|&id| id != w.my_id)).collect();
-        let ship_fx = ships::fx_actors(&w.ships, &w.entities);
-        let door_fx: HashMap<u32, Vec<glam::Mat4>> = w
-            .entities
-            .iter()
-            .filter(|(_, e)| e.door != 0)
-            .filter_map(|(id, e)| Some((*id, r.door_frames(e.door)?)))
-            .collect();
-        let fa = FxActors {
-            actors: &w.actors,
-            places,
-            contacts: &w.contacts,
-            entities: &w.entities,
-            me: w.my_id,
-            me_moving: w.moving,
-            me_strafe: w.my_strafe,
-            pet: w.my_pet,
-            party,
-            my_index: w.my_index,
-            areas: &w.area_lights,
-            ground: w.ground.as_ref(),
-            bells: w.game.get(0x99) & 2 != 0,
-            furniture: &w.furniture.pieces,
-            ships: &ship_fx,
-            model_hidden,
-            drops,
-            wades: &w.wades,
-            doors: &door_fx,
-        };
-        if let Some(g) = &w.ground {
-            w.effects.set_covered(g.covered(camera.eye));
-        }
-        if let Some(a) = &cx.audio {
-            w.effects.set_alive(a.alive());
-        }
-        w.effects.filter = (w.game.get(0x92), matches!(w.my_motion.status, 1 | 3));
-        w.effects.weapon_effect_off = w.game.get(0xbe) == 1;
-        // Misc.'s weather density (LAB_101aa650 case 0x3b: DAT_10456a68 = the value as a float).
-        w.effects.weather_density = if w.weather_forced { 1.0 } else { w.game.get(0x3b) as f32 };
-        w.effects.reg.aspect = aspect;
-        perf::timed(|| "effects".into(), || w.effects.tick(&f, &fa));
-        event::camera_frame(&mut w.screen, &w.effects, &fa, f.dt);
-        fg.counts.fx = w.effects.counts();
-        if cx.fx_census.is_none_or(|t| t.elapsed().as_secs() >= 60) {
-            *cx.fx_census = Some(Instant::now());
-            let top: Vec<String> = w.effects.census().into_iter().take(8).map(|(n, k)| format!("{n} x{k}")).collect();
-            let [t, g, e] = fg.counts.fx;
-            log::info!(
-                "effects live: tasks {}/{}, generators {}/{}, elements {}/{}; most: {}",
-                t.0,
-                t.1,
-                g.0,
-                g.1,
-                e.0,
-                e.1,
-                top.join(", ")
+        if tick {
+            let mut view_rot = view;
+            view_rot.w_axis = glam::Vec4::W;
+            let minute =
+                w.clock.map(|(t, at)| crate::dat::weather::vana_minute(t, at.elapsed().as_secs_f32())).unwrap_or(720.0);
+            // Ops 0x77 / 0xa9 hold the clock (FUN_100b8710 / FUN_100bab50).
+            let minute = ev_clock.map_or(minute, |c| c.minute as f32);
+            let held_moon = ev_clock.and_then(|c| c.moon_weekday());
+            let f = crate::fx::Frame {
+                dt: (dt * 60.0).max(1e-3),
+                seconds: dt,
+                dayfrac: minute / 1440.0,
+                view,
+                view_rot,
+                eye: camera.eye,
+                // FUN_100496f0: an emitter without its range shows within the scenery's draw distance
+                // (none: Settings' Draw Distance at Unlimited).
+                draw_distance: if r.clip[0] > 0.0 { r.clip[0] } else { 2000.0 },
+                // Op 0x8f: the actor's area env, else the zone; areas are not loaded *(the zone's)*.
+                area_light: r.lighting.map_or(Vec3::ONE, |l| l.area),
+                focal: 192.0 / (camera.fov_y * 0.5).tan(),
+                // FUN_10184dc0: ((Vana day of now + 12 h) / 7) % 12 (one Vana minute = 2.4 s).
+                // Op 0xa9 (DAT_1065cb20): both from the held clock.
+                moon_phase: if let Some((m, _)) = held_moon {
+                    m
+                } else {
+                    w.clock.map_or(0, |(t, at)| {
+                        ((((t as f64 + at.elapsed().as_secs_f64()) / 2.4 + 720.0) / 1440.0) as u64 / 7 % 12) as u32
+                    })
+                },
+                weekday: if let Some((_, d)) = held_moon {
+                    d
+                } else {
+                    w.clock.map_or(0, |(t, at)| {
+                        (((t as f64 + at.elapsed().as_secs_f64()) / 2.4 / 1440.0) as u64 & 7) as u32
+                    })
+                },
+            };
+            let party: Vec<u32> =
+                std::iter::once(w.my_id).chain(w.party.party().map(|m| m.id).filter(|&id| id != w.my_id)).collect();
+            let ship_fx = ships::fx_actors(&w.ships, &w.entities);
+            let door_fx: HashMap<u32, Vec<glam::Mat4>> = w
+                .entities
+                .iter()
+                .filter(|(_, e)| e.door != 0)
+                .filter_map(|(id, e)| Some((*id, r.door_frames(e.door)?)))
+                .collect();
+            let fa = FxActors {
+                actors: &w.actors,
+                places,
+                contacts: &w.contacts,
+                entities: &w.entities,
+                me: w.my_id,
+                me_moving: w.moving,
+                me_strafe: w.my_strafe,
+                pet: w.my_pet,
+                party,
+                my_index: w.my_index,
+                areas: &w.area_lights,
+                ground: w.ground.as_ref(),
+                bells: w.game.get(0x99) & 2 != 0,
+                furniture: &w.furniture.pieces,
+                ships: &ship_fx,
+                model_hidden,
+                drops,
+                wades: &w.wades,
+                doors: &door_fx,
+            };
+            if let Some(g) = &w.ground {
+                w.effects.set_covered(g.covered(camera.eye));
+            }
+            if let Some(a) = &cx.audio {
+                w.effects.set_alive(a.alive());
+            }
+            w.effects.filter = (w.game.get(0x92), matches!(w.my_motion.status, 1 | 3));
+            w.effects.weapon_effect_off = w.game.get(0xbe) == 1;
+            // Misc.'s weather density (LAB_101aa650 case 0x3b: DAT_10456a68 = the value as a float).
+            w.effects.weather_density = if w.weather_forced { 1.0 } else { w.game.get(0x3b) as f32 };
+            w.effects.reg.aspect = aspect;
+            perf::timed(|| "effects".into(), || w.effects.tick(&f, &fa));
+            event::camera_frame(&mut w.screen, &w.effects, &fa, f.dt);
+            fg.counts.fx = w.effects.counts();
+            if cx.fx_census.is_none_or(|t| t.elapsed().as_secs() >= 60) {
+                *cx.fx_census = Some(Instant::now());
+                let top: Vec<String> =
+                    w.effects.census().into_iter().take(8).map(|(n, k)| format!("{n} x{k}")).collect();
+                let [t, g, e] = fg.counts.fx;
+                log::info!(
+                    "effects live: tasks {}/{}, generators {}/{}, elements {}/{}; most: {}",
+                    t.0,
+                    t.1,
+                    g.0,
+                    g.1,
+                    e.0,
+                    e.1,
+                    top.join(", ")
+                );
+            }
+            w.ambient = w.effects.ambient(minute);
+            // Effect sounds (fx/sound.rs) to the sound thread; without audio they are dropped.
+            for c in std::mem::take(&mut w.effects.sound_cmds) {
+                let Some(a) = &mut cx.audio else { break };
+                play_fx_sound(a, c);
+            }
+            eg.set_lights(&r.lights);
+            // Lit effect elements take the boosted SetLight (FUN_1000bf30) and AMBIENT (FUN_10188e00).
+            let b = r.light_boost;
+            eg.set_light(
+                r.lighting
+                    .as_ref()
+                    .map(|l| (l.dir, crate::render::boosted(l.diffuse, b), crate::render::boosted(l.ambient, b))),
             );
+            eg.set_depth(Some((&scene_depth, camera.proj(aspect))));
+            perf::timed(|| "effects upload".into(), || eg.update(&gfx.gpu, &mut fg.encoder, &mut w.effects, &f));
+            fg.mark("fx update");
         }
-        w.ambient = w.effects.ambient(minute);
-        // Effect sounds (fx/sound.rs) to the sound thread; without audio they are dropped.
-        for c in std::mem::take(&mut w.effects.sound_cmds) {
-            let Some(a) = &mut cx.audio else { break };
-            play_fx_sound(a, c);
-        }
-        eg.set_lights(&r.lights);
-        // Lit effect elements take the boosted SetLight (FUN_1000bf30) and AMBIENT (FUN_10188e00).
-        let b = r.light_boost;
-        eg.set_light(
-            r.lighting
-                .as_ref()
-                .map(|l| (l.dir, crate::render::boosted(l.diffuse, b), crate::render::boosted(l.ambient, b))),
-        );
-        eg.set_depth(Some((&scene_depth, camera.proj(aspect))));
-        perf::timed(|| "effects upload".into(), || eg.update(&gfx.gpu, &mut fg.encoder, &mut w.effects, &f));
-        fg.mark("fx update");
+        // The elements sit in the update's view space: a later eye goes from it to its own (proj x view x first^-1);
+        // the world-space ones (ground projections) take the first view.
+        let (proj, view) = match first_view {
+            Some(v0) => (camera.proj(aspect) * view * v0.inverse(), v0),
+            None => (camera.proj(aspect), view),
+        };
         let (fog_color, fog) =
             r.lighting.as_ref().map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
         let keys: Vec<f32> = late.iter().map(|p| p.0).collect();
@@ -21793,7 +21954,7 @@ fn draw_effects(
             (&scene_raw, &scene_depth, bg),
             Some(&scene_tex),
             &w.effects,
-            (camera.proj(aspect), camera.view(), camera.eye),
+            (proj, view, camera.eye),
             [crate::render::NEAR, crate::render::FAR],
             fog_color,
             fog,
@@ -21817,17 +21978,9 @@ enum Late<'a> {
 
 /// Over the finished scene: the mods' shapes and post passes, layout mode's lines, the held zone frame and the
 /// screen effects.
-fn world_overlays(
-    cx: &mut WorldDraw,
-    gfx: &Gfx,
-    fg: &mut FrameGpu,
-    w: &mut World,
-    r: &mut ZoneRenderer,
-    wf: &WorldFrame,
-) {
+fn world_overlays(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World, r: &mut ZoneRenderer) {
     let (bg, scene_fmt) = (fg.bg, fg.scene_fmt);
     let (scene_depth, scene_tex, scene_raw) = (fg.scene_depth.clone(), fg.scene_tex.clone(), fg.scene_raw.clone());
-    let WorldFrame { camera, .. } = wf;
     // The Lua mods' world shapes, then layout mode's overlay over the finished scene.
     r.render_world_shapes(&mut fg.encoder, &scene_raw, &scene_depth);
     r.render_lines(&mut fg.encoder, &scene_raw);
@@ -21861,8 +22014,6 @@ fn world_overlays(
         fx.draw_all(&gfx.gpu, &mut fg.encoder, &scene_raw, Some(&scene_tex), bg, cross, flash, blur, m);
     }
     fg.mark("screen fx");
-    w.last_camera = Some(*camera);
-    fg.drew_world = true;
 }
 
 impl FrameGpu {
