@@ -578,12 +578,13 @@ fn cstr(b: &[u8]) -> String {
     b.iter().take_while(|&&c| c != 0).map(|&c| c as char).collect()
 }
 
-/// FUN_10106cd0 / FUN_10106de0: one decrypted reply packet's rows into `out`.
+/// FUN_10106e20 / FUN_10106f30: one decrypted reply packet's rows into `out`; types 4 / 0x15 are lists, 5 / 6
+/// histories (FUN_100e1c30, its table at 0x100e2820; LSB answers both history forms with 5).
 fn ah_decode(r: &[u8], d: usize, kind: u8, total: u16, out: &mut AhReply) {
     let u16_at = |o: usize| u16::from_le_bytes([r[o], r[o + 1]]);
     let u32_at = |o: usize| u32::from_le_bytes(r[o..o + 4].try_into().unwrap());
     match kind & 0x1f {
-        0x15 => {
+        4 | 0x15 => {
             out.total = total;
             let mut o = 0x18;
             while o + 10 <= d {
@@ -591,7 +592,7 @@ fn ah_decode(r: &[u8], d: usize, kind: u8, total: u16, out: &mut AhReply) {
                 o += 10;
             }
         }
-        5 if d >= 0x20 => {
+        5 | 6 if d >= 0x20 => {
             out.head = Some((u16_at(0x18), u32_at(0x1a), u16_at(0x1e)));
             let mut o = 0x20;
             while o + 40 <= d {
@@ -739,9 +740,11 @@ mod tests {
         r[0x22..0x24].copy_from_slice(&4097u16.to_le_bytes());
         r[0x24..0x28].copy_from_slice(&3u32.to_le_bytes());
         r[0x28..0x2c].copy_from_slice(&u32::MAX.to_le_bytes());
-        let mut out = AhReply::default();
-        ah_decode(&r, r.len(), 0x95, 16, &mut out);
-        assert_eq!((out.total, out.items.clone()), (16, vec![(4096, 10, 20), (4097, 3, -1)]));
+        for kind in [0x95, 0x84] {
+            let mut out = AhReply::default();
+            ah_decode(&r, r.len(), kind, 16, &mut out);
+            assert_eq!((out.total, out.items.clone()), (16, vec![(4096, 10, 20), (4097, 3, -1)]), "{kind:#x}");
+        }
         let mut h = vec![0u8; 0x20 + 40];
         h[0x18..0x1a].copy_from_slice(&4096u16.to_le_bytes());
         h[0x1a..0x1e].copy_from_slice(&10u32.to_le_bytes());
@@ -750,13 +753,16 @@ mod tests {
         h[0x24..0x28].copy_from_slice(&4_070_908_800u32.to_le_bytes());
         h[0x28..0x30].copy_from_slice(b"M.H.M.U.");
         h[0x38..0x3d].copy_from_slice(b"Nine\0");
-        let mut out = AhReply::default();
-        ah_decode(&h, h.len(), 0x85, 0, &mut out);
-        assert_eq!(out.head, Some((4096, 10, 35)));
-        assert_eq!(
-            out.sales,
-            vec![AhSale { price: 15, date: 4_070_908_800, seller: "M.H.M.U.".into(), buyer: "Nine".into() }]
-        );
+        // Both history types (FUN_100e1c30's table); LSB sends only 0x85.
+        for kind in [0x85, 0x86] {
+            let mut out = AhReply::default();
+            ah_decode(&h, h.len(), kind, 0, &mut out);
+            assert_eq!(out.head, Some((4096, 10, 35)), "{kind:#x}");
+            assert_eq!(
+                out.sales,
+                vec![AhSale { price: 15, date: 4_070_908_800, seller: "M.H.M.U.".into(), buyer: "Nine".into() }]
+            );
+        }
     }
 
     fn hex(s: &str) -> Vec<u8> {
