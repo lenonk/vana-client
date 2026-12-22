@@ -30,6 +30,7 @@ pub mod ui;
 pub mod upload;
 pub mod upscale;
 pub mod vrblit;
+pub mod vrui;
 
 use crate::dat::zone::ZoneScene;
 use anyhow::{Context, Result};

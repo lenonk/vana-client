@@ -344,6 +344,8 @@ pub struct GameUi {
     batch: UiBatch,
     /// VR: what each eye draws over its finished frame (the marks over actors), rebuilt each frame.
     eye_batches: [UiBatch; 2],
+    /// VR: the windows drawn this frame and their pieces (logged when they change).
+    vr_names: Vec<(String, crate::render::vrui::Piece)>,
     /// The modern frame for the retail windows (made on first use; None inside when the pack has none).
     modern_frame: Option<Option<crate::render::ui::ModernFrame>>,
     /// The theme the modern skin is made from (config `modern_theme`), and the modern layer's read of it that it was
@@ -505,6 +507,7 @@ impl GameUi {
             views: Vec::new(),
             batch: UiBatch::default(),
             eye_batches: Default::default(),
+            vr_names: Vec::new(),
             modern_frame: None,
             skin_theme: crate::config::DEFAULT_THEME.into(),
             skin_read: 0,
@@ -554,6 +557,11 @@ impl GameUi {
     }
 
     fn gate(&mut self, name: &str, shape: Shape) -> bool {
+        let piece = crate::render::vrui::of(name);
+        self.batch.set_window(name, piece);
+        if !self.vr_names.iter().any(|(n, _)| n == name) {
+            self.vr_names.push((name.to_string(), piece));
+        }
         // A suspended window is not drawn: its close plays, and its open once the walk lets it back.
         if !self.want(name) {
             return false;
@@ -2105,6 +2113,7 @@ impl GameUi {
     /// Starts an empty frame (the HUD frame: name plates, then the windows).
     pub fn clear(&mut self) {
         self.batch = UiBatch::default();
+        self.vr_names.clear();
         self.batch.modern = self.skin();
         self.batch.ttf = self.ttf_text;
         self.log_top = None;
@@ -2765,6 +2774,45 @@ impl GameUi {
     /// Quads pushed from now on (the mouse cursor) are drawn by [`GameUi::render_top`], over the modern layer.
     pub fn start_top(&mut self) {
         self.batch.start_top();
+    }
+
+    /// VR: each window's box drawn this frame with its piece and name (layout pixels), and the windows drawn with their
+    /// pieces.
+    pub fn vr_boxes(&self) -> &[(crate::render::vrui::Piece, String, [f32; 4])] {
+        &self.batch.boxes
+    }
+
+    /// VR: what is drawn from now on is HUD text slot `what`'s window's (render/vrui.rs).
+    pub fn vr_slot(&mut self, what: &str) {
+        if let Some(name) = crate::render::vrui::slot_window(what) {
+            self.vr_window(name);
+        }
+    }
+
+    /// VR: what is drawn from now on is window `name`'s, drawn without the window gate (render/vrui.rs).
+    pub fn vr_window(&mut self, name: &str) {
+        self.batch.set_window(name, crate::render::vrui::of(name));
+    }
+
+    pub fn vr_names(&self) -> &[(String, crate::render::vrui::Piece)] {
+        &self.vr_names
+    }
+
+    /// VR: the pieces into their atlas cells (after `render`); the top quads into piece `top`'s after the modern layer.
+    pub fn render_atlas(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        view: &wgpu::TextureView,
+        layout: [u32; 2],
+        size: [u32; 2],
+        top: Option<usize>,
+    ) {
+        if let Some(r) = self.renderer.as_mut() {
+            match top {
+                None => r.render_atlas(encoder, view, layout, size, &self.batch),
+                Some(i) => r.render_atlas_top(encoder, view, layout, size, &self.batch, i),
+            }
+        }
     }
 
     /// The top quads, after the modern layer's pass.

@@ -491,6 +491,7 @@ pub fn push_window_alpha(
     dy: f32,
     a: f32,
 ) -> (f32, f32) {
+    b.set_window(&m.name, super::vrui::of(&m.name));
     let (x, y) = window_pos(m, w, h, 1.0, 1.0);
     let (fx, fy, fw, fh) = frame_rect(m, w, h, 1.0, 1.0);
     let (y, fy) = (y + dy, fy + dy);

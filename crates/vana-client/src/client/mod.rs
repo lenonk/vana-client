@@ -185,6 +185,7 @@ mod unity;
 mod viewhouse;
 mod voicechat;
 mod voyage;
+mod vrui;
 mod wepfx;
 mod winhits;
 mod zonefade;
@@ -392,16 +393,6 @@ fn typing_elsewhere(w: &World) -> bool {
 /// A window that has the focus or blocks targeting (FUN_101585f0's T+0x74 bit 0 / T+0x6a; ours the open windows).
 fn world_window_open(w: &World) -> bool {
     w.action_menu.is_some() || window_over_actions(w)
-}
-
-/// VR: a window is in use, so the UI's panel stands in front of the eyes: a menu or list, a text field, an event's
-/// text waiting for a key or its choice. The action menu only out of battle (it stays up while engaged).
-fn ui_in_use(w: &World) -> bool {
-    window_over_actions(w)
-        || (w.action_menu.is_some() && w.my_motion.status != 1)
-        || text_field_open(w)
-        || event::prompt(w)
-        || event::choice_ready(w)
 }
 
 /// FUN_101a33e0's tests, in its order.
@@ -4788,10 +4779,12 @@ fn world_hud(
         blockers.push(log.rect);
     }
     // The software keyboard (FUN_101af440).
+    gu.vr_window("");
     if let Some(r) = swkbd::draw(gu, world, sw, sh) {
         blockers.push(r);
     }
     // The chat line ("menu    inline") (16, H - 38), (textw + 14) x 22, windowps 37; FUN_101b7fd0.
+    gu.vr_window("menu    inline");
     if world.typing && !world.modern {
         let (x, y, w) = (16.0, sh - 38.0, tw + 14.0);
         gu.frame(x, y, w, 22.0);
@@ -4895,6 +4888,7 @@ fn world_hud(
             blockers.push(cmdhint::draw(gu, &h, x, y));
         }
     }
+    gu.vr_window("");
     if let Some(inp) = event::input(world).filter(|_| !world.modern) {
         let text = String::from_utf8_lossy(&inp.text).into_owned();
         blockers.extend(draw_event_input(gu, inp.kind, &text, inp.caret, sw, sh));
@@ -4905,11 +4899,14 @@ fn world_hud(
     // The status icons are layer 0 (registry +0x29): every window draws over them.
     if !world.modern {
         if !world.lua.hides("buffs") {
+            gu.vr_window("menu    buff");
             buffs::draw(gu, world, sw, sh);
         }
         if !world.lua.hides("party") {
+            gu.vr_window("menu    ptw0");
             buffs::draw_party(gu, world, sw, sh, region);
         }
+        gu.vr_window("");
     }
     fishing::draw_gauge(gu, world, sw, sh);
     blockers.extend(moogle::draw(gu, world, sw, sh));
@@ -5178,6 +5175,7 @@ fn world_hud(
         }
     }
     for t in &slots {
+        gu.vr_slot(t.what);
         match t.what {
             "target name" => {
                 // FUN_101501a0: FUN_101c9fa0(W - 13, L + 5, T + 6, name, the name-plate colour, centred), split into
@@ -5302,6 +5300,7 @@ fn world_hud(
             gu.party_hand_at(fx, fy, tint);
         }
     }
+    gu.vr_window("");
 
     // The K.O. window ("menu    dead", FUN_1012def0): "Time Left:" baked in its frame sprite, the time "%d:%02d" (minutes
     // unwrapped) at (+75, +6) in the sprite font, child 1 "Back to Home Point" with the hand while it has the focus.
@@ -9116,6 +9115,8 @@ struct Gfx {
     depth: wgpu::TextureView,
     egui_ctx: egui::Context,
     egui_renderer: egui_wgpu::Renderer,
+    /// VR: a second egui renderer for the headset's UI atlas (client/vrui.rs), given the same textures.
+    vr_egui: Option<egui_wgpu::Renderer>,
 }
 
 /// Scripted run for testing: log in, pick a character, optionally walk, screenshot, log out.
@@ -9200,6 +9201,16 @@ pub struct App {
     /// logged (in the window, shown, placed).
     vr_confined: bool,
     vr_ptr_logged: Option<(bool, bool, bool)>,
+    /// VR: the modern layer's shapes this frame by layer and piece (client/vrui.rs), where the pointer's sprite was
+    /// drawn (layout pixels), the pieces shown with their atlas rects, and the windows' pieces last logged.
+    vr_shapes: Vec<vrui::Layer>,
+    vr_cursor: Option<(f32, f32)>,
+    vr_pieces: Vec<(crate::render::vrui::Piece, [u32; 4])>,
+    vr_names_logged: Vec<(String, crate::render::vrui::Piece)>,
+    /// egui's textures freed this frame, for the headset's renderer once it has drawn.
+    vr_free: Vec<egui::TextureId>,
+    vr_shown_logged: Vec<crate::render::vrui::Piece>,
+    vr_cursor_logged: Option<usize>,
     /// A world click confirmed or opened a window: this frame's click is not the windows' (FUN_10123ea0).
     swallow_click: bool,
     /// The window size the last frame drew at (the mouse pick's projection).
@@ -9625,6 +9636,13 @@ impl App {
             look_grab: None,
             vr_confined: false,
             vr_ptr_logged: None,
+            vr_shapes: Vec::new(),
+            vr_cursor: None,
+            vr_pieces: Vec::new(),
+            vr_names_logged: Vec::new(),
+            vr_free: Vec::new(),
+            vr_shown_logged: Vec::new(),
+            vr_cursor_logged: None,
             grab_at: None,
             swallow_click: false,
             window_size: [1, 1],
@@ -15881,6 +15899,98 @@ impl App {
         self.mouse.visible = false;
     }
 
+    /// VR: the modern layer's shapes by layer and piece, copied at the pass's end before egui drains them.
+    fn vr_capture(&mut self, ctx: &egui::Context) {
+        self.vr_shapes.clear();
+        #[cfg(any(target_os = "linux", windows))]
+        if self.xr.is_some()
+            && let Phase::World(_) = &self.phase
+        {
+            let names = self.modern.as_ref().filter(|_| self.cfg.modern_ui).map(|m| m.vr_layers.borrow().clone());
+            let names = names.unwrap_or_default();
+            self.vr_shapes = vrui::capture(ctx, &names);
+            let mut seen: Vec<_> = names.values().map(|n| (n.clone(), crate::render::vrui::of(n))).collect();
+            if let Some(lu) = &self.game_ui {
+                seen.extend(lu.vr_names().iter().cloned());
+            }
+            seen.sort_by(|a, b| a.0.cmp(&b.0));
+            seen.dedup();
+            if seen != self.vr_names_logged {
+                log::info!("VR: windows by piece {seen:?}");
+                self.vr_names_logged = seen;
+            }
+        }
+    }
+
+    /// VR: the UI's pieces into the headset's atlas (render/vrui.rs): the retail windows' runs, the modern layer's
+    /// shapes, then the pointer's sprite into the piece it is over. Returns egui-wgpu's command buffers.
+    fn draw_vr_ui(&mut self, gfx: &mut Gfx, g: &mut FrameGpu, size: [u32; 2], ppp: f32) -> Vec<wgpu::CommandBuffer> {
+        let (cursor, shapes) = (self.vr_cursor.take(), std::mem::take(&mut self.vr_shapes));
+        let Some(t) = self.stereo.as_mut() else { return Vec::new() };
+        let view = t.ui_atlas(&gfx.gpu, &mut g.encoder, size);
+        let layout = self.cfg.ui_size(size);
+        let k = [size[0] as f32 / layout[0].max(1) as f32, size[1] as f32 / layout[1].max(1) as f32];
+        let mut retail = Vec::new();
+        if self.ui_drawn
+            && let Some(lu) = self.game_ui.as_mut()
+        {
+            retail = lu.vr_boxes().to_vec();
+            lu.render_atlas(&mut g.encoder, &view, layout, size, None);
+        }
+        let (shapes, modern) = vrui::into_cells(shapes, ppp, size);
+        let mut extra = Vec::new();
+        if let Some(r) = gfx.vr_egui.as_mut()
+            && !shapes.is_empty()
+        {
+            let screen = egui_wgpu::ScreenDescriptor {
+                size_in_pixels: crate::render::vrui::atlas_size(size),
+                pixels_per_point: ppp,
+            };
+            let mut jobs = gfx.egui_ctx.tessellate(shapes, ppp);
+            // A native texture only the window's renderer has (the portrait) is left out.
+            jobs.retain(|j| match &j.primitive {
+                egui::epaint::Primitive::Mesh(m) => r.texture(&m.texture_id).is_some(),
+                egui::epaint::Primitive::Callback(_) => false,
+            });
+            extra = r.update_buffers(&gfx.gpu.device, &gfx.gpu.queue, &mut g.encoder, &jobs, &screen);
+            let mut pass = g
+                .encoder
+                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("vr egui"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view,
+                        depth_slice: None,
+                        resolve_target: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Load, store: wgpu::StoreOp::Store },
+                    })],
+                    depth_stencil_attachment: None,
+                    timestamp_writes: None,
+                    occlusion_query_set: None,
+                    multiview_mask: None,
+                })
+                .forget_lifetime();
+            r.render(&mut pass, &jobs, &screen);
+        }
+        self.vr_pieces = vrui::parts(&retail, k, &modern, size);
+        let shown: Vec<_> = self.vr_pieces.iter().map(|p| p.0).collect();
+        if shown != self.vr_shown_logged {
+            log::info!("VR: parts {:?} (retail {retail:?}, modern {modern:?})", self.vr_pieces);
+            self.vr_shown_logged = shown;
+        }
+        let under = cursor.and_then(|at| vrui::piece_at(&self.vr_pieces, size, (at.0 * k[0], at.1 * k[1])));
+        if under != self.vr_cursor_logged {
+            log::info!("VR: the pointer is over {:?}", under.map(crate::render::vrui::Piece::from_index));
+            self.vr_cursor_logged = under;
+        }
+        if let Some(i) = under
+            && self.ui_drawn
+            && let Some(lu) = self.game_ui.as_mut()
+        {
+            lu.render_atlas(&mut g.encoder, &view, layout, size, Some(i));
+        }
+        extra
+    }
+
     /// VR: the mouse kept in the window while the world is in the headset (the desktop is out of sight, and a pointer
     /// gone to another monitor would click there); a look drag's grab takes over meanwhile.
     fn vr_pointer(&mut self, gfx: &Gfx, stereo: bool) {
@@ -19316,7 +19426,15 @@ impl App {
         let ctx = gfx.egui_ctx.clone();
         self.update_netwait(dt);
         let before = self.ui_snap();
-        let mut output = perf::timed(|| "egui".into(), || ctx.run_ui(raw, |ui| self.ui(ui.ctx(), size)));
+        let mut output = perf::timed(
+            || "egui".into(),
+            || {
+                ctx.run_ui(raw, |ui| {
+                    self.ui(ui.ctx(), size);
+                    self.vr_capture(ui.ctx());
+                })
+            },
+        );
         // Presses no key event took (no world this frame, or a window's text field had the keys).
         self.numpad_presses.clear();
         self.egui_deltas.append(std::mem::take(&mut output.textures_delta));
@@ -19907,9 +20025,10 @@ impl App {
                 // Over the modern layer too: drawn after its pass.
                 lu.start_top();
                 self.mouse.draw(lu, self.index.as_ref(), at.0, at.1, dt, s, fs);
+                self.vr_cursor = Some(at);
             }
             g.counts.ui_vertices = lu.vertex_count();
-            // In VR the UI's layer floats apart from the eyes' scenes: nothing to test against.
+            // In VR the UI's pieces float apart from the eyes' scenes: nothing to test against.
             lu.scene_depth = (g.drew_world && !g.stereo_drawn).then(|| scene_depth.clone());
             // VR: each eye's plates and cursors, through its camera (their images load with the render below).
             lu.clear_eyes();
@@ -19983,6 +20102,9 @@ impl App {
         for (id, deltas) in &textures.set {
             for delta in deltas {
                 gfx.egui_renderer.update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
+                if let Some(r) = gfx.vr_egui.as_mut() {
+                    r.update_texture(&gfx.gpu.device, &gfx.gpu.queue, *id, delta);
+                }
             }
         }
         let extra = gfx.egui_renderer.update_buffers(&gfx.gpu.device, &gfx.gpu.queue, encoder, jobs, &screen);
@@ -20018,6 +20140,8 @@ impl App {
         for id in &textures.free {
             gfx.egui_renderer.free_texture(id);
         }
+        // The headset's renderer frees them after its pass (draw_vr_ui), later this frame.
+        self.vr_free.extend(textures.free.iter().copied());
         textures.clear();
         extra
     }
@@ -20208,9 +20332,10 @@ impl App {
     fn xr_draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, stereo: bool) {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(xr) = self.xr.as_mut() {
-            xr.set_ui_in_use(matches!(&self.phase, Phase::World(w) if ui_in_use(w)));
-            match self.stereo.as_ref().filter(|_| stereo).and_then(|t| Some((t.frames()?, t.ui()))) {
-                Some((frames, ui)) => xr.draw_eyes(gpu, encoder, frames, ui),
+            xr.set_typing(matches!(&self.phase, Phase::World(w) if w.typing));
+            let pieces = &self.vr_pieces;
+            match self.stereo.as_ref().filter(|_| stereo).and_then(|t| Some((t.frames()?, t.atlas()))) {
+                Some((frames, atlas)) => xr.draw_eyes(gpu, encoder, frames, atlas.map(|a| (a, pieces.as_slice()))),
                 None => xr.draw_screen(gpu, encoder, frame),
             }
         }
@@ -20272,7 +20397,15 @@ impl App {
             None => None,
         };
         self.draw_game_ui(&gfx, &mut g, size, dt, levels);
-        let extra = self.draw_egui(&mut gfx, &mut g, size, &jobs, pixels_per_point);
+        let mut extra = self.draw_egui(&mut gfx, &mut g, size, &jobs, pixels_per_point);
+        if window_view.is_some() {
+            extra.extend(self.draw_vr_ui(&mut gfx, &mut g, size, pixels_per_point));
+        }
+        for id in std::mem::take(&mut self.vr_free) {
+            if let Some(r) = gfx.vr_egui.as_mut() {
+                r.free_texture(&id);
+            }
+        }
         if let Some(v) = window_view {
             g.view = v;
             if let Some(t) = &self.stereo {
@@ -22375,11 +22508,16 @@ impl ApplicationHandler for App {
             Some(gpu.max_texture_2d as usize),
         );
         let egui_renderer = egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default());
+        #[cfg(any(target_os = "linux", windows))]
+        let vr = self.xr.is_some();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let vr = false;
+        let vr_egui = vr.then(|| egui_wgpu::Renderer::new(&gpu.device, config.format, Default::default()));
         // Zone, posing and mip pipelines are compiled now, off this thread.
         gpu.warm(&[config.format]);
         window.request_redraw();
         self.next_frame = Some(Instant::now());
-        self.gfx = Some(Gfx { window, gpu, surface, config, depth, egui_ctx, egui_state, egui_renderer });
+        self.gfx = Some(Gfx { window, gpu, surface, config, depth, egui_ctx, egui_state, egui_renderer, vr_egui });
     }
 
     /// The raw motion while a look drag holds the pointer locked.

@@ -1044,7 +1044,9 @@ pub(super) fn draw(gu: &mut super::super::game_ui::GameUi, w: &World, top: bool)
     for (mod_id, e) in elements(host).into_iter().filter(|(_, e)| e.top == top && (!w.modern || game_drawn(e))) {
         let Some((px, py)) = place(&e, &panels, win) else { continue };
         // Its HUD window's opacity, over everything it draws.
-        let o = host.window_opacity(&w.window_opacity, &format!("hud:{mod_id}:{}", e.window));
+        let key = format!("hud:{mod_id}:{}", e.window);
+        gu.vr_window(&key);
+        let o = host.window_opacity(&w.window_opacity, &key);
         gu.opacity((o < 1.0).then_some(o));
         let (x, y) = (px * k.0, py * k.1);
         let r = match &e.kind {

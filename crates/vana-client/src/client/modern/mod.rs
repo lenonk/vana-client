@@ -121,6 +121,8 @@ pub struct Modern {
     edit: std::cell::RefCell<edit::State>,
     /// Tab groups: the members drawn last frame and this frame by host, the tab picked, and each tab's rect this frame.
     tabs_seen: std::cell::RefCell<HashMap<String, Vec<String>>>,
+    /// VR: each panel's layer this frame, by panel id (render/vrui.rs takes the UI apart by them).
+    pub vr_layers: std::cell::RefCell<HashMap<egui::LayerId, String>>,
     tabs_now: std::cell::RefCell<HashMap<String, Vec<String>>>,
     /// The member each group drew this frame.
     tabs_drawn: std::cell::RefCell<HashMap<String, String>>,
@@ -257,6 +259,7 @@ impl Modern {
             appear: Default::default(),
             edit: Default::default(),
             tabs_seen: Default::default(),
+            vr_layers: Default::default(),
             tabs_now: Default::default(),
             tabs_drawn: Default::default(),
             outlined: Default::default(),
@@ -332,6 +335,7 @@ impl Modern {
         *self.tabs_seen.borrow_mut() = std::mem::take(&mut *self.tabs_now.borrow_mut());
         self.tabs_drawn.borrow_mut().clear();
         self.tab_rects.borrow_mut().clear();
+        self.vr_layers.borrow_mut().clear();
     }
 
     /// A tab group that drew nothing (its shown member closed, the members that came before it passed over) keeps last
@@ -1851,6 +1855,7 @@ impl<'a> Panels<'a> {
                 }
                 g.dragged().then(|| g.drag_delta())
             });
+        m.vr_layers.borrow_mut().insert(shown.response.layer_id, id.to_string());
         // Opening: rising into place as it fades in.
         if opened < 1.0 {
             ctx.transform_layer_shapes(

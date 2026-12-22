@@ -1,7 +1,7 @@
 //! VR through OpenXR (ours, not retail; config `vr`). The OpenXR loader finds the runtime the system names (SteamVR,
 //! Monado, WiVRn, ...), so nothing here knows which one runs. In the world each eye gets its own view of it (a
-//! projection layer; render/stereo.rs) with the UI on a floating layer in front; elsewhere (the lobby) the game's
-//! frame is shown on a floating screen.
+//! projection layer; render/stereo.rs) with the UI's pieces on floating layers around it (render/vrui.rs,
+//! xr/panel.rs); elsewhere (the lobby) the game's frame is shown on a floating screen.
 //!
 //! Start-up order, which OpenXR's Vulkan binding (XR_KHR_vulkan_enable) dictates:
 //! 1. `Start::new`: the OpenXR instance and the headset (the "system"), and the Vulkan extensions the runtime needs.
@@ -18,6 +18,7 @@ mod panel;
 
 use crate::render::stereo;
 use crate::render::vrblit::{Blit, Mode};
+use crate::render::vrui::Piece;
 use anyhow::{Context, Result, anyhow, bail};
 use ash::vk::{self, Handle};
 use openxr as xr;
@@ -158,8 +159,8 @@ impl Start {
             screen_pose: None,
             origin: None,
             last_shown: None,
-            panel: panel::Panel::default(),
-            ui_in_use: false,
+            layout: panel::Layout::default(),
+            typing: false,
             last_end: None,
             eye_size: None,
             running: false,
@@ -223,9 +224,14 @@ impl Chain {
 
     fn sub_image(&self) -> xr::SwapchainSubImage<'_, xr::Vulkan> {
         let [w, h] = self.size;
+        self.sub_rect([0, 0, w, h])
+    }
+
+    /// Part (x, y, w, h) of the image.
+    fn sub_rect(&self, r: [u32; 4]) -> xr::SwapchainSubImage<'_, xr::Vulkan> {
         xr::SwapchainSubImage::new().swapchain(&self.chain).image_array_index(0).image_rect(xr::Rect2Di {
-            offset: xr::Offset2Di { x: 0, y: 0 },
-            extent: xr::Extent2Di { width: w as i32, height: h as i32 },
+            offset: xr::Offset2Di { x: r[0] as i32, y: r[1] as i32 },
+            extent: xr::Extent2Di { width: r[2] as i32, height: r[3] as i32 },
         })
     }
 }
@@ -244,17 +250,20 @@ struct Screen {
 enum Shown {
     Nothing,
     Screen,
-    /// Each eye's view, and the UI layer when there is one.
+    /// Each eye's view, and the UI's pieces shown (bits by Piece).
     Eyes {
-        ui: bool,
+        pieces: u8,
     },
 }
 
-/// A frame begun with the runtime: its display time, the eyes it was drawn for, and what it shows.
+/// A frame begun with the runtime: its display time, the eyes it was drawn for, what it shows, and the UI's pieces
+/// with their rects in the UI's atlas (pixels) and the atlas's size.
 struct Frame {
     state: xr::FrameState,
     views: Vec<xr::View>,
     shown: Shown,
+    pieces: Vec<(Piece, [u32; 4])>,
+    atlas: [u32; 2],
 }
 
 /// A running VR session. Fields drop in order: what was made from the session (the swapchains, the spaces) before
@@ -288,9 +297,10 @@ pub struct Xr {
     origin: Option<(glam::Vec3, f32)>,
     /// What the last frame showed (logged when it changes).
     last_shown: Option<Shown>,
-    /// The UI's panel over the world, whether a window is in use (it rises in front), and when the last frame ended.
-    panel: panel::Panel,
-    ui_in_use: bool,
+    /// Where the UI's pieces float, whether the chat line is being typed in (the chat comes forward), and when the
+    /// last frame ended.
+    layout: panel::Layout,
+    typing: bool,
     last_end: Option<std::time::Instant>,
 }
 
@@ -320,7 +330,7 @@ impl Xr {
                 xr::Event::InstanceLossPending(_) => bail!("the runtime is going away"),
                 xr::Event::ReferenceSpaceChangePending(_) => {
                     (self.screen_pose, self.origin) = (None, None);
-                    self.panel.reset();
+                    self.layout.reset();
                 }
                 _ => {}
             }
@@ -338,7 +348,7 @@ impl Xr {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         let time = state.predicted_display_time;
-        self.frame = Some(Frame { state, views: Vec::new(), shown: Shown::Nothing });
+        self.frame = Some(Frame { state, views: Vec::new(), shown: Shown::Nothing, pieces: Vec::new(), atlas: [1, 1] });
         if self.screen_pose.is_none() {
             self.screen_pose = self.place_screen(time);
         }
@@ -425,9 +435,9 @@ impl Xr {
         }
     }
 
-    /// A window is in use this frame: the UI's panel stands in front of the eyes, not below them.
-    pub fn set_ui_in_use(&mut self, in_use: bool) {
-        self.ui_in_use = in_use;
+    /// The chat line is being typed in this frame: the chat comes to the front.
+    pub fn set_typing(&mut self, typing: bool) {
+        self.typing = typing;
     }
 
     fn shown(&mut self, s: Shown) {
@@ -475,19 +485,28 @@ impl Xr {
         Ok(())
     }
 
-    /// Each eye's finished frame into its swapchain, and the UI (premultiplied, at the window's size) onto its layer.
+    /// Each eye's finished frame into its swapchain, and the UI's atlas (premultiplied; render/vrui.rs) with its
+    /// pieces' rects onto the UI's layers.
     pub fn draw_eyes(
         &mut self,
         gpu: &crate::render::Gpu,
         enc: &mut wgpu::CommandEncoder,
         frames: [&wgpu::Texture; 2],
-        ui: Option<&wgpu::Texture>,
+        ui: Option<(&wgpu::Texture, &[(Piece, [u32; 4])])>,
     ) {
         if self.frame.as_ref().is_none_or(|f| f.views.len() != 2) {
             return;
         }
-        match self.eye_frames(gpu, enc, frames, ui) {
-            Ok(ui) => self.shown(Shown::Eyes { ui }),
+        let atlas = ui.filter(|(_, p)| !p.is_empty()).map(|(t, _)| t);
+        match self.eye_frames(gpu, enc, frames, atlas) {
+            Ok(drawn) => {
+                let pieces = if drawn { ui.map_or(Vec::new(), |(_, p)| p.to_vec()) } else { Vec::new() };
+                let bits = pieces.iter().fold(0u8, |b, (p, _)| b | 1 << p.index());
+                if let (Some(f), Some((t, _))) = (self.frame.as_mut(), ui) {
+                    (f.pieces, f.atlas) = (pieces, [t.width(), t.height()]);
+                }
+                self.shown(Shown::Eyes { pieces: bits })
+            }
             Err(e) => log::warn!("VR: no image this frame: {e:#}"),
         }
     }
@@ -518,11 +537,12 @@ impl Xr {
         if self.layer.as_ref().is_none_or(|b| b.src_format != ui.format()) {
             self.layer = Some(Blit::new(&gpu.device, ui.format(), self.format, Mode::Layer));
         }
-        let size = screen_size([ui.width(), ui.height()], self.density, panel::WIDTH / panel::DISTANCE);
+        // The atlas is two windows wide.
+        let size = screen_size([ui.width(), ui.height()], self.density, 2.0 * panel::SPAN);
         if self.ui.as_ref().is_none_or(|c| c.size != size) {
             self.ui = None;
             self.ui = Some(make_chain(&self.session, gpu, self.format, size, "vr ui")?);
-            log::info!("VR: UI layer {}x{} from {}x{}", size[0], size[1], ui.width(), ui.height());
+            log::info!("VR: UI atlas {}x{} from {}x{}", size[0], size[1], ui.width(), ui.height());
         }
         let (chain, blit) = (self.ui.as_mut().unwrap(), self.layer.as_ref().unwrap());
         let i = chain.acquire()?;
@@ -551,26 +571,20 @@ impl Xr {
         let now = std::time::Instant::now();
         let dt = self.last_end.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
         self.last_end = Some(now);
-        // The UI's panel, from the head as the eyes were drawn (between them, facing their way).
-        let ui_pose = match frame.views.as_slice() {
-            [a, b] => {
-                let v = |p: xr::Vector3f| glam::Vec3::new(p.x, p.y, p.z);
-                let q = a.pose.orientation;
-                let head = (v(a.pose.position) + v(b.pose.position)) / 2.0;
-                let yaw = stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
-                let (at, rot) = self.panel.step(head, yaw, self.ui_in_use, dt);
-                xr::Posef {
-                    orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
-                    position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
-                }
-            }
-            _ => pose,
-        };
+        // The UI's pieces, from the head as the eyes were drawn (between them, facing their way).
+        if let [a, b] = frame.views.as_slice() {
+            let v = |p: xr::Vector3f| glam::Vec3::new(p.x, p.y, p.z);
+            let q = a.pose.orientation;
+            let head = (v(a.pose.position) + v(b.pose.position)) / 2.0;
+            let yaw = stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
+            let menu = frame.pieces.iter().any(|(p, _)| *p == Piece::Menu);
+            self.layout.step(head, yaw, menu, self.typing, dt);
+        }
         let quad = |c, width| quad(&self.space, c, pose, width);
         let blend = xr::EnvironmentBlendMode::OPAQUE;
         match (frame.shown, self.screen.as_ref(), self.eyes.as_ref(), self.ui.as_ref()) {
             (Shown::Screen, Some(s), _, _) => self.stream.end(time, blend, &[&quad(&s.chain, SCREEN_WIDTH)])?,
-            (Shown::Eyes { ui }, _, Some(eyes), u) => {
+            (Shown::Eyes { pieces }, _, Some(eyes), u) => {
                 let views: Vec<_> = frame
                     .views
                     .iter()
@@ -580,19 +594,73 @@ impl Xr {
                     })
                     .collect();
                 let proj = xr::CompositionLayerProjection::new().space(&self.space).views(&views);
-                match u.filter(|_| ui) {
-                    Some(u) => {
-                        let q = self::quad(&self.space, u, ui_pose, panel::WIDTH)
-                            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA);
-                        self.stream.end(time, blend, &[&*proj, &*q])?
-                    }
-                    None => self.stream.end(time, blend, &[&*proj])?,
-                }
+                let quads: Vec<_> = match u.filter(|_| pieces != 0) {
+                    Some(u) => piece_quads(&self.space, u, &self.layout, &frame.pieces, frame.atlas),
+                    None => Vec::new(),
+                };
+                let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = vec![&*proj];
+                layers.extend(quads.iter().map(|q| &**q));
+                self.stream.end(time, blend, &layers)?
             }
             _ => self.stream.end(time, blend, &[])?,
         }
         Ok(())
     }
+}
+
+/// The UI's parts as floating layers of their rects of `c`'s image (the atlas, `atlas` pixels, two windows wide):
+/// each piece placed by `layout`, its parts packed together (panel::pack), each part its share of the window's SPAN
+/// wide at its distance; the chat and then the menus drawn last, over the rest.
+fn piece_quads<'a>(
+    space: &'a xr::Space,
+    c: &'a Chain,
+    layout: &panel::Layout,
+    parts: &[(Piece, [u32; 4])],
+    atlas: [u32; 2],
+) -> Vec<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
+    let k = [c.size[0] as f32 / atlas[0].max(1) as f32, c.size[1] as f32 / atlas[1].max(1) as f32];
+    let window = atlas[0] as f32 / 2.0;
+    let mut quads = Vec::new();
+    for piece in [Piece::Hud, Piece::Party, Piece::Chat, Piece::Menu] {
+        let rects: Vec<[u32; 4]> = parts.iter().filter(|(p, _)| *p == piece).map(|(_, r)| *r).collect();
+        if rects.is_empty() {
+            continue;
+        }
+        let offsets = panel::pack(piece, &rects);
+        let left = rects.iter().zip(&offsets).map(|(r, o)| o[0] - r[2] as f32 / 2.0).fold(f32::INFINITY, f32::min);
+        let right = rects.iter().zip(&offsets).map(|(r, o)| o[0] + r[2] as f32 / 2.0).fold(f32::NEG_INFINITY, f32::max);
+        let top = rects.iter().zip(&offsets).map(|(r, o)| o[1] + r[3] as f32 / 2.0).fold(f32::NEG_INFINITY, f32::max);
+        let bottom = rects.iter().zip(&offsets).map(|(r, o)| o[1] - r[3] as f32 / 2.0).fold(f32::INFINITY, f32::min);
+        let span = (right - left) / window * panel::SPAN;
+        let scale = (panel::widest(piece) / span.max(1e-6)).min(1.0);
+        let tall = (top - bottom) / window * panel::SPAN * scale;
+        let (at, rot, distance) = layout.place(piece, [span * scale / 2.0, tall / 2.0]);
+        // Placed by the middle of the parts' bounds, which pack keeps about the origin across but not always up.
+        let mid = (top + bottom) / 2.0;
+        let metres = panel::SPAN * scale * distance / window;
+        for (r, o) in rects.iter().zip(offsets) {
+            let sub = [
+                (r[0] as f32 * k[0]).floor() as u32,
+                (r[1] as f32 * k[1]).floor() as u32,
+                ((r[2] as f32 * k[0]).ceil() as u32).max(1),
+                ((r[3] as f32 * k[1]).ceil() as u32).max(1),
+            ];
+            let centre = at + rot * glam::Vec3::new(o[0] * metres, (o[1] - mid) * metres, 0.0);
+            quads.push(
+                xr::CompositionLayerQuad::new()
+                    .space(space)
+                    .eye_visibility(xr::EyeVisibility::BOTH)
+                    .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+                    .sub_image(c.sub_rect(sub))
+                    .pose(xr::Posef {
+                        orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+                        position: xr::Vector3f { x: centre.x, y: centre.y, z: centre.z },
+                    })
+                    .size(xr::Extent2Df { width: r[2] as f32 * metres, height: r[3] as f32 * metres }),
+            );
+        }
+    }
+    quads
 }
 
 /// A floating layer of `c`'s image at `pose`, `width` metres wide.

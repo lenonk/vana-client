@@ -3,6 +3,7 @@
 use super::Gpu;
 use super::Put;
 use super::mtext::{self, Face};
+use super::vrui::{self, Piece};
 use crate::dat::ui::{Cell, SpriteLib, UiFile, UiImage};
 use anyhow::Result;
 use bytemuck::{Pod, Zeroable};
@@ -80,6 +81,8 @@ struct Run {
     count: u32,
     /// Scissor (x, y, w, h) in pixels, as the log's FUN_1015b390 viewport.
     clip: Option<[f32; 4]>,
+    /// The VR piece its window goes to (render/vrui.rs).
+    piece: Piece,
 }
 
 /// Quads collected in draw order, split into runs by texture, blend and clip.
@@ -101,6 +104,12 @@ pub struct UiBatch {
     opacity: Option<f32>,
     /// The hand drawn last (the focused window's cursor): the window, its cursor child and that child's rect.
     pub hand: Option<(String, u16, [f32; 4])>,
+    /// VR: the piece quads pushed now go to, and each window's box drawn this frame with its piece and name (layout
+    /// pixels; the top runs left out). A new box starts with each window.
+    piece: Piece,
+    pub boxes: Vec<(Piece, String, [f32; 4])>,
+    box_open: bool,
+    box_name: String,
 }
 
 impl UiBatch {
@@ -527,6 +536,35 @@ impl UiBatch {
                 depth: self.depth.unwrap_or(-1.0),
             });
         }
+        if self.top.is_none() {
+            let (xs, ys) = (corners.map(|c| c[0]), corners.map(|c| c[1]));
+            let x0 = xs.iter().copied().fold(f32::INFINITY, f32::min);
+            let y0 = ys.iter().copied().fold(f32::INFINITY, f32::min);
+            let x1 = xs.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let y1 = ys.iter().copied().fold(f32::NEG_INFINITY, f32::max);
+            let r = [x0, y0, x1 - x0, y1 - y0];
+            if let Some(r) = self.clip.map_or(Some(r), |c| vrui::clip(r, c))
+                && r[2] > 0.0
+                && r[3] > 0.0
+            {
+                match self.boxes.last_mut() {
+                    Some((_, _, b)) if self.box_open => {
+                        let mut g = Some(*b);
+                        vrui::grow(&mut g, r);
+                        *b = g.unwrap_or(r);
+                    }
+                    _ => {
+                        // Drawn outside any window: named by its first texture, for the log.
+                        let name = match std::mem::take(&mut self.box_name) {
+                            n if n.is_empty() => format!("?{}", texture.unwrap_or("-")),
+                            n => n,
+                        };
+                        self.boxes.push((self.piece, name, r));
+                        self.box_open = true;
+                    }
+                }
+            }
+        }
         // A run before the top mark is closed.
         let open = self.top.is_none_or(|t| self.runs.len() > t);
         if let Some(r) = self.runs.last_mut()
@@ -534,11 +572,13 @@ impl UiBatch {
             && r.texture.as_deref() == texture
             && r.blend == blend
             && r.clip == self.clip
+            && r.piece == self.piece
         {
             r.count += 6;
             return;
         }
-        self.runs.push(Run { texture: texture.map(str::to_string), blend, first, count: 6, clip: self.clip });
+        let (clip, piece) = (self.clip, self.piece);
+        self.runs.push(Run { texture: texture.map(str::to_string), blend, first, count: 6, clip, piece });
     }
 
     /// Quads pushed from now on are drawn by [`UiRenderer::render_top`], after the modern layer.
@@ -569,6 +609,13 @@ impl UiBatch {
                 }
             }
         }
+    }
+
+    /// VR: quads pushed from now on are window `name`'s, on `piece`'s panel.
+    pub fn set_window(&mut self, name: &str, piece: Piece) {
+        self.piece = piece;
+        self.box_open = false;
+        self.box_name = name.to_string();
     }
 
     /// Quads pushed from now on are drawn at this opacity (their window's); None = as given.
@@ -604,6 +651,8 @@ impl UiBatch {
             r.first += base;
             self.runs.push(r);
         }
+        self.boxes.extend(other.boxes);
+        self.box_open = false;
         if other.hand.is_some() {
             self.hand = other.hand;
         }
@@ -1381,7 +1430,7 @@ impl UiRenderer {
         let Some(vb) = vb else { return };
         pass.set_bind_group(0, &slot.globals, &[]);
         pass.set_vertex_buffer(0, vb.slice(..bytes.len() as u64));
-        self.draw_runs(&mut pass, &batch.runs[runs], kx, ky, size);
+        self.draw_runs(&mut pass, batch.runs[runs].iter(), kx, ky, [0, 0], size);
     }
 
     /// The batch's top runs (the mouse cursor) over what is drawn since [`UiRenderer::render`], from the vertices it
@@ -1413,10 +1462,88 @@ impl UiRenderer {
         });
         pass.set_bind_group(0, &main.globals, &[]);
         pass.set_vertex_buffer(0, vb.slice(..(batch.vertices.len() * std::mem::size_of::<UiVertex>()) as u64));
-        self.draw_runs(&mut pass, &batch.runs[top..], kx, ky, size);
+        self.draw_runs(&mut pass, batch.runs[top..].iter(), kx, ky, [0, 0], size);
     }
 
-    fn draw_runs(&self, pass: &mut wgpu::RenderPass<'_>, runs: &[Run], kx: f32, ky: f32, size: [u32; 2]) {
+    /// VR: each piece's runs into its cell of the atlas (`target`, vrui::atlas_size(size)), from the vertices
+    /// [`UiRenderer::render`] uploaded this frame.
+    pub fn render_atlas(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layout: [u32; 2],
+        size: [u32; 2],
+        batch: &UiBatch,
+    ) {
+        let end = batch.top.unwrap_or(batch.runs.len()).min(batch.runs.len());
+        let mut pass = self.atlas_pass(encoder, target, wgpu::LoadOp::Load);
+        let Some((main, vb)) = self.slots[0].as_ref().and_then(|s| Some((s, &s.vertices.as_ref()?.0))) else { return };
+        if batch.vertices.is_empty() {
+            return;
+        }
+        let (kx, ky) = (size[0] as f32 / layout[0].max(1) as f32, size[1] as f32 / layout[1].max(1) as f32);
+        pass.set_bind_group(0, &main.globals, &[]);
+        pass.set_vertex_buffer(0, vb.slice(..(batch.vertices.len() * std::mem::size_of::<UiVertex>()) as u64));
+        for (i, piece) in vrui::DRAWN.iter().enumerate() {
+            let at = vrui::cell(i, size);
+            pass.set_viewport(at[0] as f32, at[1] as f32, size[0] as f32, size[1] as f32, 0.0, 1.0);
+            let runs = batch.runs[..end].iter().filter(|r| r.piece == *piece);
+            self.draw_runs(&mut pass, runs, kx, ky, at, size);
+        }
+    }
+
+    /// VR: the top runs (the mouse cursor) into piece `i`'s cell of the atlas, after the modern layer's.
+    pub fn render_atlas_top(
+        &mut self,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layout: [u32; 2],
+        size: [u32; 2],
+        batch: &UiBatch,
+        i: usize,
+    ) {
+        let Some(top) = batch.top.filter(|&t| t < batch.runs.len()) else { return };
+        let mut pass = self.atlas_pass(encoder, target, wgpu::LoadOp::Load);
+        let Some((main, vb)) = self.slots[0].as_ref().and_then(|s| Some((s, &s.vertices.as_ref()?.0))) else { return };
+        let (kx, ky) = (size[0] as f32 / layout[0].max(1) as f32, size[1] as f32 / layout[1].max(1) as f32);
+        let at = vrui::cell(i, size);
+        pass.set_bind_group(0, &main.globals, &[]);
+        pass.set_vertex_buffer(0, vb.slice(..(batch.vertices.len() * std::mem::size_of::<UiVertex>()) as u64));
+        pass.set_viewport(at[0] as f32, at[1] as f32, size[0] as f32, size[1] as f32, 0.0, 1.0);
+        self.draw_runs(&mut pass, batch.runs[top..].iter(), kx, ky, at, size);
+    }
+
+    fn atlas_pass<'a>(
+        &self,
+        encoder: &'a mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        load: wgpu::LoadOp<wgpu::Color>,
+    ) -> wgpu::RenderPass<'a> {
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vr ui atlas"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations { load, store: wgpu::StoreOp::Store },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        })
+    }
+
+    /// `runs` scissored to their clips (layout units times k) inside the `size` box at `at` of the target.
+    fn draw_runs<'r>(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        runs: impl Iterator<Item = &'r Run>,
+        kx: f32,
+        ky: f32,
+        at: [u32; 2],
+        size: [u32; 2],
+    ) {
         let [width, height] = size;
         for r in runs {
             let (x, y, w, h) = match r.clip {
@@ -1433,7 +1560,7 @@ impl UiRenderer {
             if w == 0 || h == 0 {
                 continue;
             }
-            pass.set_scissor_rect(x, y, w, h);
+            pass.set_scissor_rect(at[0] + x, at[1] + y, w, h);
             pass.set_pipeline(&self.pipelines[&r.blend]);
             let tex = r.texture.as_ref().and_then(|t| self.textures.get(t)).unwrap_or(&self.white);
             pass.set_bind_group(1, tex, &[]);

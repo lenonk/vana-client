@@ -100,6 +100,7 @@ pub fn prepare(gu: &GameUi, w: &mut World, sw: f32) {
 /// Draws what `prepare` set up (after the HUD's clear, under the party / target windows and the menus).
 pub fn draw(gu: &mut GameUi, map: &mut Option<Overlay>, f: Option<Frame>) {
     if let (Some(m), Some(f)) = (map.as_mut(), f) {
+        gu.vr_window("minimap");
         m.draw_mini(gu, f.rect, f.pos, f.facing, f.span, &f.dots, f.mix);
     }
 }

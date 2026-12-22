@@ -95,6 +95,8 @@ pub struct Targets {
     scale: [SceneScale; 2],
     frames: [Option<wgpu::Texture>; 2],
     ui: Option<wgpu::Texture>,
+    /// The UI's pieces for the headset (render/vrui.rs), two windows wide and high.
+    atlas: Option<wgpu::Texture>,
     mirror: Blit,
     over: Blit,
 }
@@ -106,6 +108,7 @@ impl Targets {
             scale: [SceneScale::new(gpu, format), SceneScale::new(gpu, format)],
             frames: [None, None],
             ui: None,
+            atlas: None,
             mirror: Blit::new(&gpu.device, format, format, Mode::Opaque),
             over: Blit::new(&gpu.device, format, format, Mode::Over),
         }
@@ -208,8 +211,31 @@ impl Targets {
         self.over.draw(encoder, window, &bind, None, None);
     }
 
-    pub fn ui(&self) -> Option<&wgpu::Texture> {
-        self.ui.as_ref()
+    /// The UI's atlas for a window `size` big, cleared: its pieces draw into their cells.
+    pub fn ui_atlas(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, size: [u32; 2]) -> wgpu::TextureView {
+        let want = super::vrui::atlas_size(size);
+        if self.atlas.as_ref().is_none_or(|t| [t.width(), t.height()] != want) {
+            self.atlas = Some(Self::texture(gpu, self.format, want, "vr ui atlas"));
+        }
+        let view = self.atlas.as_ref().unwrap().create_view(&Default::default());
+        encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("vr ui atlas clear"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &view,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            ..Default::default()
+        });
+        view
+    }
+
+    pub fn atlas(&self) -> Option<&wgpu::Texture> {
+        self.atlas.as_ref()
     }
 }
 

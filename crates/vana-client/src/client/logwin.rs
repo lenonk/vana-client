@@ -1195,6 +1195,7 @@ impl LogWin {
         chat: &super::combat::ChatLog,
     ) -> Option<(f32, f32, String)> {
         let [x0, y0, w, h] = f.rect;
+        gu.vr_window("menu    logwindo");
         // FUN_10162510: only while there are visible lines; from the displayed line up (FUN_101622e0), whole pixels.
         let a = &self.anim;
         if a.vis <= 0 || h <= 0.0 {

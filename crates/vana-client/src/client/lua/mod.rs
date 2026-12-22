@@ -4910,6 +4910,7 @@ pub(super) fn draw_classic(gu: &mut super::game_ui::GameUi, w: &World, hud: bool
         if let Some(win) = w.lua.vms[v].st.borrow().windows.iter().find(|x| x.id == id && hud_layer(x) == hud) {
             // Its opacity (per-window opacity), over the whole window.
             let o = w.lua.window_opacity(&w.window_opacity, &format!("mod:{}:{id}", w.lua.vms[v].manifest.id));
+            gu.vr_window(&format!("{}:{}:{id}", if hud { "hud" } else { "mod" }, w.lua.vms[v].manifest.id));
             gu.opacity((o < 1.0).then_some(o));
             out.push(win.draw_classic(gu, Some(w), x, y));
             gu.opacity(None);

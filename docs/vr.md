@@ -75,8 +75,8 @@ A layer is something the runtime composites for the lenses. Two kinds are used:
 - A **projection layer**: one image per eye, each drawn from that eye's pose with that eye's field of view. The
   runtime knows the pose each image was drawn for, so if your head moved a little since (the frame took time), it
   shifts the images to match where your head is now ("reprojection"). This is the world.
-- A **quad layer**: a flat rectangle placed in space, drawn for both eyes. The UI layer and the flat screen are
-  quads. The UI's has see-through parts (its alpha), which the runtime blends over the world.
+- A **quad layer**: a flat rectangle placed in space, drawn for both eyes. The UI's parts and the flat screen are
+  quads. The UI's have see-through parts (their alpha), which the runtime blends over the world.
 
 The quads sit in the **LOCAL reference space**, a space fixed to the room, so they stay put when you move your
 head. Where LOCAL's origin is depends on the runtime (SteamVR puts it at its saved seated position, which can be far
@@ -84,19 +84,47 @@ from your head), so the screen is placed from the head itself: on the first fram
 space** (the head) is located in LOCAL, and the screen goes 2 m ahead of it at eye height, turned to face you. It is
 placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceSpaceChangePending`).
 
-### The UI's panel in the world
+### The UI's pieces in the world
 
-In the world the UI is one panel (`xr/panel.rs`), placed again every frame from the head. VR games rarely pin a HUD
-to the face (it moves with every small head motion, which makes people ill) or to the edges of view (the lenses are
-sharp only in the middle, and reading at the edges strains the eyes). So:
+A flat game's UI is laid out for a monitor: windows pushed to the screen's edges, sized for a screen at arm's
+length. Moved into a headset as one panel it either covers the world or sits where the eyes can't read it, so in the
+world the UI is taken apart (`render/vrui.rs`): every window goes to one of four pieces, and each piece floats where it
+suits a headset (`xr/panel.rs`).
 
-- It follows the body lazily: it holds still while the head looks around, and swings back in front once the head
-  has turned more than 35 degrees away (50 while a window is in use). It follows the head's position softly.
-- At rest it sits 1.4 m away, 18 degrees below the eye line and tilted up to face the eyes: the HUD is a glance
-  down, the world ahead is clear.
-- While a window is in use (`ui_in_use` in client/mod.rs: a menu or list, a text field, an event's text waiting for
-  a key or its choice; the action menu only out of battle) it rises to 4 degrees below the eye line, and comes round
-  to where the head looks when one opens.
+| Piece | What goes in it | Where it floats |
+|---|---|---|
+| HUD | the target, the cast bar, status icons | just below the view's middle, 10 degrees down |
+| Party | the party and alliance lists | to the right, its inner edge 12 degrees from the middle |
+| Chat | the log, the chat line, the location | to the left, the same way; in front while you type |
+| Menu | every menu, list, prompt and event window | in front at eye level, standing on its bottom edge |
+
+The top bar, the network meter, the minimap, the compass, Wide Scan's tab and what the Lua mods draw on the HUD are
+not shown in VR for now. A window's piece comes from its name (`vrui::of`: a modern panel's id, a retail window's
+"menu    xxxx" name); a window not named there is a menu, so nothing goes missing.
+
+How it is drawn, without touching the window or the saved layout:
+
+- The UI is drawn for the window as always. Then it is drawn a second time into the **atlas**, a texture two windows
+  wide and two high: each piece into its own cell, at the place its windows have on the screen. The retail windows'
+  draws carry their piece (set as each window draws), and the renderer draws each piece's into its cell; the modern
+  UI's shapes are copied by egui layer before egui flattens them, moved into their piece's cell and drawn by a second
+  egui renderer. So a menu open over the chat log is in the menu's cell only, not on the chat's panel too.
+- Each window drawn also leaves its **box** (the rect it covered). Boxes of one piece that touch are joined (a popup
+  with the window it opened from) into **parts**. Every part is its own quad layer, cut from the atlas by OpenXR's
+  sub-image rect.
+- A piece's parts are packed together, as windows far apart on the screen would otherwise float far apart: menus side
+  by side in their order across the screen, keeping their heights (a submenu beside its row); the HUD's side by side;
+  the party's and the chat's stacked. Each part keeps its share of the screen's width (`SPAN`, 2.2 view tangent for
+  the whole width), and a piece wider than its limit (`widest`: the chat log can span the whole screen) is drawn
+  smaller.
+
+The HUD, party and chat hang on a frame that follows the body lazily: it holds still while the head looks around and
+swings back in front once the head has turned more than 45 degrees away. A menu opens where the head looks and stays
+there while open, unless the head turns more than 55 degrees from it. Pinning a HUD to the face moves it with every
+small head motion, which makes people ill; pinning it to the edges of view puts it where the lenses blur.
+
+The mouse still moves over the window's layout: its pointer is drawn on whichever part it is over, so it jumps across
+the gaps between parts.
 
 ### The world in stereo
 
@@ -137,7 +165,7 @@ An eye's batch uses a canvas of UI pixels sized so a mark covers the same share 
 `MARK_SCALE` (1.5) times larger, since a headset has fewer pixels to a degree (`stereo::mark_canvas`). Damage
 numbers need none of this: they are effects, drawn in the world already.
 
-The mouse pointer is the game's sprite on the UI layer, drawn in VR even when the hardware mouse is on (the
+The mouse pointer is the game's sprite, drawn on the UI part it is over in VR even when the hardware mouse is on (the
 headset cannot show the system's arrow). Clicks still land where the flat camera would put them, not where the eye
 sees the world; pointing into the world in VR is for the controllers.
 
@@ -178,7 +206,8 @@ The UI layer has transparency, which takes one more idea: **premultiplied alpha*
 fully transparent image instead of over the world; where a window is half see-through, its pixel ends up holding
 its colour already multiplied by its coverage (alpha), and the alpha itself. "Over" is then simply `ui + world x (1 -
 alpha)`. The window gets the layer composited exactly that way (`Mode::Over`), so it looks as it did. For the
-headset (`Mode::Layer`) the colour is divided by alpha, decoded to linear, and multiplied back, because the runtime
+headset the atlas is copied into its image (`Mode::Layer`): the colour is divided by alpha, decoded to linear, and
+multiplied back, because the runtime
 composites in linear light. Text the UI adds on top (colour with no coverage) stays added light.
 
 ## Working without wearing the headset
@@ -194,7 +223,7 @@ running for the real headset.
 
 ## What comes next
 
-- **Polish (phase 2).** The HUD redone for a headset (menus that open in front of you, the glanced-at windows
-  on a panel that follows the body lazily), controller bindings and a pointer that reaches into the world, comfort
-  settings (screen shake, flashes, forced camera moves), the upscaler's history per eye.
+- **Polish (phase 2).** The hidden windows back on a panel you call up (or the wrist), controller bindings and a
+  pointer that reaches into the world and the UI's parts, comfort settings (screen shake, flashes, forced camera
+  moves), the upscaler's history per eye.
 - A Settings row for VR, and Windows (the code builds there; the OpenXR loader DLL would ship with the client).

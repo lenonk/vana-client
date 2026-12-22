@@ -572,6 +572,7 @@ fn edge_window_up(
         *p.changed = true;
     }
     let id = egui::Id::unique(("modern edge", key));
+    m.vr_layers.borrow_mut().insert(egui::LayerId::new(egui::Order::Middle, id), key.to_string());
     let mut toggle = false;
     if folded {
         // The label runs down the tab by a side edge (across one on the top or the bottom); the double chevron points
