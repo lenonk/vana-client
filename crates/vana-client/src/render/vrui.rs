@@ -20,11 +20,13 @@ pub enum Piece {
 }
 
 /// A part shown in VR: its piece, its rect in the atlas, whether it takes the keys (it comes to the middle).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Part {
     pub piece: Piece,
     pub rect: [u32; 4],
     pub input: bool,
+    /// The pointer's part: where it points (window pixels).
+    pub tip: Option<[f32; 2]>,
 }
 
 /// The pieces drawn into the atlas, by cell.

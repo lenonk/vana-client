@@ -16,6 +16,8 @@ const INPUT_RADIUS: f32 = 1.2;
 /// How far below eye level the screen's middle sits, and the middle of the windows with the keys.
 const CENTRE_DOWN: f32 = 0.0;
 const INPUT_DOWN: f32 = 6.0 * DEG;
+/// The screen's lower half spread further down (its bottom edge about 5 degrees lower), out of the view's middle.
+const BOTTOM_STRETCH: f32 = 1.2;
 /// The gap kept between windows pushed apart (window pixels).
 const GAP: f32 = 8.0;
 /// The head's turn away that brings the frame round (past the layout's edges) and where the turn ends.
@@ -101,38 +103,64 @@ impl Layout {
     /// The parts' places: `rects` on a window `window` pixels big, pushed apart where they overlap; those with
     /// `input` set moved together to the middle.
     pub fn place(&self, rects: &[[f32; 4]], input: &[bool], window: [f32; 2]) -> Vec<Place> {
+        let (moved, shift) = self.moved(rects, input, window);
+        moved.iter().zip(input).map(|(r, keyed)| self.put(*r, shift.filter(|_| *keyed), window)).collect()
+    }
+
+    /// The pointer's place: its sprite's rect `ptr` moved with the part its `tip` is over (the topmost), else at
+    /// its place on the cylinder, so it shows between parts too.
+    pub fn place_pointer(
+        &self,
+        rects: &[[f32; 4]],
+        input: &[bool],
+        window: [f32; 2],
+        ptr: [f32; 4],
+        tip: [f32; 2],
+    ) -> Place {
+        let (moved, shift) = self.moved(rects, input, window);
+        let inside = |r: &[f32; 4]| (r[0]..r[0] + r[2]).contains(&tip[0]) && (r[1]..r[1] + r[3]).contains(&tip[1]);
+        // Drawn in order, the keyed ones last.
+        let over = (0..rects.len()).filter(|&i| inside(&rects[i])).max_by_key(|&i| (input[i], i));
+        match over {
+            Some(i) => {
+                let d = [moved[i][0] - rects[i][0], moved[i][1] - rects[i][1]];
+                self.put([ptr[0] + d[0], ptr[1] + d[1], ptr[2], ptr[3]], shift.filter(|_| input[i]), window)
+            }
+            None => self.put(ptr, None, window),
+        }
+    }
+
+    /// The rects pushed apart, and the keyed ones' shift to the middle (yaw, height per radius, radius).
+    fn moved(&self, rects: &[[f32; 4]], input: &[bool], window: [f32; 2]) -> (Vec<[f32; 4]>, Option<[f32; 3]>) {
         let mut rects = rects.to_vec();
         separate(&mut rects, GAP);
-        let a = SPAN / window[0].max(1.0);
-        // Yaw to the left, and height as an angle-like length per radius, of a point on the window.
-        let at = |x: f32, y: f32| (-(x - window[0] / 2.0) * a, -(y - window[1] / 2.0) * a - CENTRE_DOWN.tan());
         let mut group = None;
         for (r, _) in rects.iter().zip(input).filter(|(_, i)| **i) {
             crate::render::vrui::grow(&mut group, *r);
         }
         let shift = group.map(|g| {
-            let (yaw, up) = at(g[0] + g[2] / 2.0, g[1] + g[3] / 2.0);
+            let (yaw, up) = at(g[0] + g[2] / 2.0, g[1] + g[3] / 2.0, window);
             let t = self.front;
-            (-yaw * t, (-INPUT_DOWN.tan() - up) * t, RADIUS + (INPUT_RADIUS - RADIUS) * t)
+            [-yaw * t, (-INPUT_DOWN.tan() - up) * t, RADIUS + (INPUT_RADIUS - RADIUS) * t]
         });
-        rects
-            .iter()
-            .zip(input)
-            .map(|(r, keyed)| {
-                let (mut yaw, mut up) = at(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0);
-                let mut d = RADIUS;
-                if let (true, Some((dy, du, dd))) = (*keyed, shift) {
-                    (yaw, up, d) = (yaw + dy, up + du, dd);
-                }
-                Place {
-                    axis: self.body.anchor + Vec3::new(0.0, d * up, 0.0),
-                    yaw: self.body.yaw + yaw,
-                    radius: d,
-                    angle: r[2] * a,
-                    height: r[3] * a * d,
-                }
-            })
-            .collect()
+        (rects, shift)
+    }
+
+    /// A rect's section of the cylinder, moved by `shift` if given.
+    fn put(&self, r: [f32; 4], shift: Option<[f32; 3]>, window: [f32; 2]) -> Place {
+        let a = SPAN / window[0].max(1.0);
+        let (mut yaw, mut up) = at(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, window);
+        let mut d = RADIUS;
+        if let Some([dy, du, dd]) = shift {
+            (yaw, up, d) = (yaw + dy, up + du, dd);
+        }
+        Place {
+            axis: self.body.anchor + Vec3::new(0.0, d * up, 0.0),
+            yaw: self.body.yaw + yaw,
+            radius: d,
+            angle: r[2] * a,
+            height: r[3] * a * d,
+        }
     }
 
     /// Placed afresh at the next step (the runtime re-centred the room).
@@ -166,6 +194,13 @@ pub fn separate(rects: &mut [[f32; 4]], gap: f32) {
             break;
         }
     }
+}
+
+/// The yaw to the left, and the height as a length per radius, of a point on a window `window` pixels big.
+fn at(x: f32, y: f32, window: [f32; 2]) -> (f32, f32) {
+    let a = SPAN / window[0].max(1.0);
+    let down = (y - window[1] / 2.0) * a;
+    (-(x - window[0] / 2.0) * a, -down * if down > 0.0 { BOTTOM_STRETCH } else { 1.0 } - CENTRE_DOWN.tan())
 }
 
 /// An angle into -pi..pi.
@@ -216,6 +251,16 @@ mod tests {
     }
 
     #[test]
+    fn the_bottom_half_spreads_further_down() {
+        let mut l = Layout::default();
+        settle(&mut l, 0.0, false);
+        // The same distance above and below the middle: the one below goes BOTTOM_STRETCH times as far.
+        let (up, down) = (one(&l, [860.0, 90.0, 200.0, 100.0]), one(&l, [860.0, 890.0, 200.0, 100.0]));
+        let (a, b) = (up.axis.y - HEAD.y, HEAD.y - down.axis.y);
+        assert!((b / a - BOTTOM_STRETCH).abs() < 1e-3, "{a} {b}");
+    }
+
+    #[test]
     fn overlapping_windows_are_pushed_apart() {
         let mut r = [[0.0, 0.0, 100.0, 50.0], [90.0, 10.0, 100.0, 50.0], [400.0, 0.0, 10.0, 10.0]];
         separate(&mut r, 8.0);
@@ -253,6 +298,24 @@ mod tests {
         assert_eq!(p[2], one(&l, bar));
         settle(&mut l, 0.0, false);
         assert!(yaw_of(l.place(&[menu], &[true], WINDOW)[0].centre()) < -20.0 * DEG);
+    }
+
+    #[test]
+    fn the_pointer_shows_between_windows_and_moves_with_the_one_it_is_over() {
+        let mut l = Layout::default();
+        settle(&mut l, 0.0, true);
+        let (menu, bar) = ([1500.0, 300.0, 200.0, 300.0], [0.0, 1000.0, 400.0, 60.0]);
+        let (rects, input) = ([menu, bar], [true, false]);
+        let ptr = |x: f32, y: f32| ([x, y, 20.0, 30.0], [x, y]);
+        // Between windows: at its place on the cylinder, as a window there would be.
+        let (r, tip) = ptr(900.0, 500.0);
+        assert_eq!(l.place_pointer(&rects, &input, WINDOW, r, tip), one(&l, r));
+        // Over the keyed menu: where the menu has gone, at the same spot on it.
+        let (r, tip) = ptr(1550.0, 350.0);
+        let p = l.place_pointer(&rects, &input, WINDOW, r, tip);
+        let m = l.place(&rects, &input, WINDOW)[0];
+        assert!((p.radius - m.radius).abs() < 1e-4 && (p.axis - m.axis).length() < 0.2);
+        assert!(yaw_of(p.centre()) > yaw_of(m.centre()), "left of the menu's middle");
     }
 
     #[test]

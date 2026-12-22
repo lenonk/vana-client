@@ -9210,7 +9210,7 @@ pub struct App {
     /// egui's textures freed this frame, for the headset's renderer once it has drawn.
     vr_free: Vec<egui::TextureId>,
     vr_shown_logged: Vec<(crate::render::vrui::Piece, bool)>,
-    vr_cursor_logged: Option<usize>,
+    vr_cursor_logged: (Option<usize>, Option<crate::render::vrui::Piece>),
     vr_input_logged: vrui::Input,
     /// A world click confirmed or opened a window: this frame's click is not the windows' (FUN_10123ea0).
     swallow_click: bool,
@@ -9644,7 +9644,7 @@ impl App {
             vr_free: Vec::new(),
             vr_shown_logged: Vec::new(),
             vr_input_logged: vrui::Input::None,
-            vr_cursor_logged: None,
+            vr_cursor_logged: (None, None),
             grab_at: None,
             swallow_click: false,
             window_size: [1, 1],
@@ -15973,10 +15973,10 @@ impl App {
                 .forget_lifetime();
             r.render(&mut pass, &jobs, &screen);
         }
-        let input = self.vr_input(&retail);
+        let input = self.vr_input();
         if input != self.vr_input_logged {
-            log::info!("VR: the keys go to {input:?}");
-            self.vr_input_logged = input.clone();
+            log::info!("VR: to the middle: {input:?}");
+            self.vr_input_logged = input;
         }
         self.vr_pieces = vrui::parts(&retail, k, &modern, size, |p, n| input.takes(p, n));
         let shown: Vec<_> = self.vr_pieces.iter().map(|p| (p.piece, p.input)).collect();
@@ -15985,42 +15985,46 @@ impl App {
             self.vr_shown_logged = shown;
         }
         let under = cursor.and_then(|at| vrui::piece_at(&self.vr_pieces, size, (at.0 * k[0], at.1 * k[1])));
-        if under != self.vr_cursor_logged {
-            log::info!("VR: the pointer is over {:?}", under.map(crate::render::vrui::Piece::from_index));
-            self.vr_cursor_logged = under;
+        // The pointer on a layer of its own, over everything: it shows between the parts too.
+        let pointer = match (cursor, self.ui_drawn, self.game_ui.as_ref()) {
+            (Some(at), true, Some(lu)) => lu.vr_pointer_box().and_then(|b| {
+                let sprite = [b[0] * k[0], b[1] * k[1], b[2] * k[0], b[3] * k[1]];
+                vrui::pointer(&self.vr_pieces, size, sprite, [at.0 * k[0], at.1 * k[1]])
+            }),
+            _ => None,
+        };
+        let seen = (under, pointer.map(|p| p.piece));
+        if seen != self.vr_cursor_logged {
+            use crate::render::vrui::Piece;
+            log::info!("VR: the pointer is over {:?}, drawn in {:?}'s cell", under.map(Piece::from_index), seen.1);
+            self.vr_cursor_logged = seen;
         }
-        if let Some(i) = under
-            && self.ui_drawn
-            && let Some(lu) = self.game_ui.as_mut()
-        {
-            lu.render_atlas(&mut g.encoder, &view, layout, size, Some(i));
+        if let (Some(p), Some(lu)) = (pointer, self.game_ui.as_mut()) {
+            lu.render_atlas(&mut g.encoder, &view, layout, size, Some(p.piece.index()));
+            self.vr_pieces.push(p);
         }
         extra
     }
 
-    /// VR: the windows with the keys, which come to the middle: the chat while typed in, else the focused window
-    /// with the menus it belongs with (the modern main menu's column, the retail menu windows, which keep the keys
-    /// while one is still up after a menu had them: a window without a cursor opened from it, as Status).
-    fn vr_input(&self, retail: &[vrui::Box]) -> vrui::Input {
+    /// VR: the window that comes to the middle: only a prompt waiting on an answer (an event's choice or number, a GM
+    /// prompt, the raise offer, the Mog House door) or the chat line while typed in, never in an event. The view of the
+    /// world comes first.
+    fn vr_input(&self) -> vrui::Input {
         use crate::render::vrui::Piece;
         let Phase::World(w) = &self.phase else { return vrui::Input::None };
-        if w.typing {
+        if w.typing && !event::active(w) {
             return vrui::Input::Piece(Piece::Chat);
         }
-        if self.cfg.modern_ui {
-            return match modern::focus_panel(w) {
-                Some(f) if modern::COLUMN.contains(&f) => vrui::Input::Names(modern::COLUMN.map(String::from).to_vec()),
-                Some(f) => vrui::Input::Names(vec![f.to_string()]),
-                None => vrui::Input::None,
-            };
-        }
-        let menus = vrui::Input::RetailMenus;
-        match self.game_ui.as_ref().and_then(|g| g.vr_focus()) {
-            Some(f) if menus.takes(crate::render::vrui::of(f), f) => menus,
-            Some(f) => vrui::Input::Names(vec![f.to_string()]),
-            None if self.vr_input_logged == menus && retail.iter().any(|b| menus.takes(b.0, &b.1)) => menus,
-            None => vrui::Input::None,
-        }
+        let modern = self.cfg.modern_ui;
+        let name = match () {
+            _ if event::choice_ready(w) => ["choice", "menu    query"],
+            _ if event::input(w).is_some() => ["event input", "menu    passinpu"],
+            _ if w.gmtell.open.is_some() => ["gm prompt", gmtell::WINDOW],
+            _ if w.ko_offer == 2 && w.dead() => ["raise", "menu    resynus"],
+            _ if w.mogdoor.is_some() => ["mogdoor", myroom::WINDOW],
+            _ => return vrui::Input::None,
+        };
+        vrui::Input::Window(name[!modern as usize])
     }
 
     /// VR: the mouse kept in the window while the world is in the headset (the desktop is out of sight, and a pointer

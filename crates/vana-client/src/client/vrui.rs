@@ -106,15 +106,14 @@ pub fn into_cells(layers: Vec<Layer>, ppp: f32, size: [u32; 2]) -> (Vec<ClippedS
     (out, boxes)
 }
 
-/// The windows that take the keys (they come to the middle).
-#[derive(Clone, Debug, PartialEq)]
+/// The windows waiting on an answer (they come to the middle).
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Input {
     None,
     /// Every window of the piece (the chat while typed in).
     Piece(Piece),
-    Names(Vec<String>),
-    /// The retail menu windows ("menu    xxxx" in the menu piece).
-    RetailMenus,
+    /// One window: a modern panel's id or a retail window's name.
+    Window(&'static str),
 }
 
 impl Input {
@@ -122,8 +121,7 @@ impl Input {
         match self {
             Input::None => false,
             Input::Piece(p) => *p == piece,
-            Input::Names(n) => n.iter().any(|n| n == name),
-            Input::RetailMenus => piece == Piece::Menu && name.starts_with("menu"),
+            Input::Window(n) => *n == name,
         }
     }
 }
@@ -161,7 +159,7 @@ pub fn parts(
             let (x0, y0) = (r[0].floor() as u32, r[1].floor() as u32);
             let (x1, y1) = ((r[0] + r[2]).ceil() as u32, (r[1] + r[3]).ceil() as u32);
             if x1 > x0 && y1 > y0 {
-                out.push(Part { piece: *piece, rect: [at[0] + x0, at[1] + y0, x1 - x0, y1 - y0], input });
+                out.push(Part { piece: *piece, rect: [at[0] + x0, at[1] + y0, x1 - x0, y1 - y0], input, tip: None });
             }
         }
     }
@@ -170,10 +168,33 @@ pub fn parts(
 
 /// The piece whose part holds the point (window pixels).
 pub fn piece_at(parts: &[Part], size: [u32; 2], p: (f32, f32)) -> Option<usize> {
-    parts.iter().find_map(|Part { piece, rect: r, .. }| {
+    parts.iter().filter(|p| p.tip.is_none()).find_map(|Part { piece, rect: r, .. }| {
         let at = vrui::cell(piece.index(), size);
         let (x, y) = (r[0] as f32 - at[0] as f32, r[1] as f32 - at[1] as f32);
         (p.0 >= x && p.1 >= y && p.0 < x + r[2] as f32 && p.1 < y + r[3] as f32).then_some(piece.index())
+    })
+}
+
+/// The pointer's part: its sprite (`sprite`, window pixels) drawn into the cell where the parts are least in its way
+/// (none, mostly), pointing at `tip`. None when it is off the window.
+pub fn pointer(parts: &[Part], size: [u32; 2], sprite: [f32; 4], tip: [f32; 2]) -> Option<Part> {
+    let r = vrui::clip(sprite, [0.0, 0.0, size[0] as f32, size[1] as f32])?;
+    let in_way = |piece: Piece| {
+        let at = vrui::cell(piece.index(), size);
+        let on =
+            |p: &Part| [(p.rect[0] - at[0]) as f32, (p.rect[1] - at[1]) as f32, p.rect[2] as f32, p.rect[3] as f32];
+        let area = |c: Option<[f32; 4]>| c.map_or(0.0, |c| c[2] * c[3]);
+        parts.iter().filter(|p| p.piece == piece).map(|p| area(vrui::clip(r, on(p)))).sum::<f32>()
+    };
+    let piece = vrui::DRAWN.into_iter().min_by(|a, b| in_way(*a).total_cmp(&in_way(*b)))?;
+    let at = vrui::cell(piece.index(), size);
+    let (x0, y0) = (r[0].floor() as u32, r[1].floor() as u32);
+    let (x1, y1) = ((r[0] + r[2]).ceil() as u32, (r[1] + r[3]).ceil() as u32);
+    (x1 > x0 && y1 > y0).then_some(Part {
+        piece,
+        rect: [at[0] + x0, at[1] + y0, x1 - x0, y1 - y0],
+        input: false,
+        tip: Some(tip),
     })
 }
 
@@ -193,7 +214,7 @@ mod tests {
             b(Piece::Hud, "keyed", [110.0, 40.0, 10.0, 10.0]),
         ];
         let p = parts(&retail, [2.0, 2.0], &modern, size, |_, n| n == "keyed");
-        let part = |piece, rect, input| Part { piece, rect, input };
+        let part = |piece, rect, input| Part { piece, rect, input, tip: None };
         // The HUD's cell is the second across: its retail box doubled, joined with the modern one it meets, grown by 2;
         // the far one a part of its own; the one with the keys apart though it touches.
         assert_eq!(p[0], part(Piece::Hud, [1018, 18, 104, 44], false));
@@ -203,5 +224,18 @@ mod tests {
         assert_eq!(p[3], part(Piece::Party, [898, 898, 102, 102], true));
         assert_eq!(piece_at(&p, size, (50.0, 30.0)), Some(Piece::Hud.index()));
         assert_eq!(piece_at(&p, size, (500.0, 30.0)), None);
+    }
+
+    #[test]
+    fn the_pointer_goes_to_a_cell_with_nothing_in_its_way() {
+        let size = [1000, 500];
+        let part = |piece, rect| Part { piece, rect, input: false, tip: None };
+        // Something in the menu's cell and the HUD's at the spot: the party's cell takes it.
+        let parts = [part(Piece::Menu, [90, 90, 50, 50]), part(Piece::Hud, [1100, 100, 10, 10])];
+        let p = pointer(&parts, size, [100.0, 100.0, 20.5, 30.0], [100.0, 100.0]).unwrap();
+        assert_eq!((p.piece, p.rect, p.tip), (Piece::Party, [100, 600, 21, 30], Some([100.0, 100.0])));
+        // Off the window's edge: cut to it; wholly off: none.
+        assert_eq!(pointer(&[], size, [990.0, 0.0, 20.0, 30.0], [990.0, 0.0]).unwrap().rect, [990, 0, 10, 30]);
+        assert_eq!(pointer(&[], size, [1990.0, 0.0, 20.0, 30.0], [1990.0, 0.0]), None);
     }
 }

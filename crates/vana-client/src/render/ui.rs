@@ -586,6 +586,17 @@ impl UiBatch {
         self.top = Some(self.runs.len());
     }
 
+    /// VR: the box of the top runs (the mouse cursor), layout pixels.
+    pub fn top_box(&self) -> Option<[f32; 4]> {
+        let from = self.runs.get(self.top?)?.first as usize;
+        let mut b: Option<[f32; 4]> = None;
+        for v in self.vertices.get(from..)? {
+            let [x, y] = v.pos;
+            b = Some(b.map_or([x, y, x, y], |b| [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]));
+        }
+        b.map(|b| [b[0], b[1], b[2] - b[0], b[3] - b[1]])
+    }
+
     /// Vertices pushed so far: a mark for [`UiBatch::fade_from`].
     pub fn mark(&self) -> usize {
         self.vertices.len()

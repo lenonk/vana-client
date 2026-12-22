@@ -649,20 +649,27 @@ fn ui_places(
     chain: [u32; 2],
 ) -> Vec<([u32; 4], panel::Place)> {
     let cells = [atlas[0] / 2, atlas[1] / 2];
+    let window = cells.map(|v| v as f32);
     // A part's rect on the window, out of its piece's cell.
-    let rects: Vec<[f32; 4]> = parts
-        .iter()
-        .map(|p| {
-            let o = crate::render::vrui::cell(p.piece.index(), cells);
-            let r = p.rect;
-            [(r[0] - o[0]) as f32, (r[1] - o[1]) as f32, r[2] as f32, r[3] as f32]
-        })
-        .collect();
+    let on_window = |p: &Part| {
+        let o = crate::render::vrui::cell(p.piece.index(), cells);
+        let r = p.rect;
+        [(r[0] - o[0]) as f32, (r[1] - o[1]) as f32, r[2] as f32, r[3] as f32]
+    };
+    let (pointer, parts): (Vec<&Part>, Vec<&Part>) = parts.iter().partition(|p| p.tip.is_some());
+    let rects: Vec<[f32; 4]> = parts.iter().map(|p| on_window(p)).collect();
     let input: Vec<bool> = parts.iter().map(|p| p.input).collect();
-    let places = layout.place(&rects, &input, cells.map(|v| v as f32));
-    let mut out: Vec<_> = parts.iter().map(|p| chain_rect(p.rect, atlas, chain)).zip(places).zip(input).collect();
+    let places = layout.place(&rects, &input, window);
+    let mut out: Vec<_> =
+        parts.iter().map(|p| chain_rect(p.rect, atlas, chain)).zip(places).zip(input.clone()).collect();
     out.sort_by_key(|(_, input)| *input);
-    out.into_iter().map(|(p, _)| p).collect()
+    let mut out: Vec<_> = out.into_iter().map(|(p, _)| p).collect();
+    // The pointer last, over everything.
+    for p in pointer {
+        let place = layout.place_pointer(&rects, &input, window, on_window(p), p.tip.unwrap_or_default());
+        out.push((chain_rect(p.rect, atlas, chain), place));
+    }
+    out
 }
 
 /// A rect of the atlas (`atlas` pixels) in the UI chain's image (`size`, the atlas drawn smaller or as big), kept

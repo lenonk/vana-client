@@ -2799,9 +2799,9 @@ impl GameUi {
         &self.vr_names
     }
 
-    /// VR: the window with the focus (the keys), as drawn last frame.
-    pub fn vr_focus(&self) -> Option<&str> {
-        self.focus.as_ref().map(|f| f.0.as_str())
+    /// VR: the mouse cursor's box (layout pixels), drawn last.
+    pub fn vr_pointer_box(&self) -> Option<[f32; 4]> {
+        self.batch.top_box()
     }
 
     /// VR: the pieces into their atlas cells (after `render`); the top quads into piece `top`'s after the modern layer.
