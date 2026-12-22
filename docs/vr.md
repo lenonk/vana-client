@@ -145,6 +145,11 @@ on the level) and the head (how it moved and turned since VR began). The game ca
 headset the horizon must stay level with the room, or the world seems to tilt under you, which makes people ill.
 So the mouse or stick still turns the camera around your character, and your head looks around from there.
 
+The headset also fixes the field of view, so retail's zoom (the zoom keys and wheel change the focal length) would
+only change the name plates' size. In VR they move the camera in and out instead (`camera::vr_zoom`, the same scale
+a Lua mod's distance sets, half to three times retail's distance), locked on too; both keys together go back to
+retail's distance.
+
 An eye's field of view is not symmetric: each eye sees further outward than inward, and further down than up.
 OpenXR gives it as four angles. The usual projection matrix only takes one angle and an aspect ratio, so an eye's
 frustum is made from the symmetric one plus an offset (the same slot the upscaler's sub-pixel jitter uses, which

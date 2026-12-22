@@ -28,6 +28,9 @@ const FOCAL_DEFAULT: f32 = 350.0;
 const FIRST_FOCAL: f32 = 280.0;
 /// A wheel notch zooms as one retail frame of the keys (2 ticks) *(inf: FUN_10253af0)*.
 const WHEEL_FOCAL: f32 = FOCAL_RATE * 2.0;
+/// VR (ours): the zoom keys' distance change a tick, and a wheel notch's.
+const VR_RATE: f32 = 0.015;
+const VR_WHEEL: f32 = 0.1;
 
 /// The free camera's state beyond the eye and look in `World::cam`.
 #[derive(Default)]
@@ -460,12 +463,18 @@ pub fn step(w: &mut World, dt: f32, inp: &Inputs) {
         first_person(w, ticks, inp);
         return;
     }
+    if w.vr_eyes {
+        vr_zoom(w, ticks, inp);
+    }
     if w.locked {
         // The locked branch (target::step_camera) moves w.cam itself, per frame. A face-cam offset from before the
         // lock is not taken back after it.
         w.camst.prev = w.cam;
         w.camst.acc = 0.0;
         w.camst.face = None;
+        if w.vr_eyes {
+            drawn_out(w, ticks);
+        }
         return;
     }
     // The frame's start eye (slot +0xd4) is taken before any of its turns; the collision tail's gate measures from it.
@@ -488,7 +497,9 @@ pub fn step(w: &mut World, dt: f32, inp: &Inputs) {
         (true, f) => f,
         (false, _) => None,
     };
-    zoom(w, ticks, inp);
+    if !w.vr_eyes {
+        zoom(w, ticks, inp);
+    }
     if inp.home && w.camst.home < 1 {
         w.camst.home = HOME_TICKS;
     }
@@ -518,7 +529,7 @@ pub fn step(w: &mut World, dt: f32, inp: &Inputs) {
 /// at once, out again eased.
 fn drawn_out(w: &mut World, ticks: f32) {
     let k = scale(&w.camst);
-    let tgt = if w.camst.first || w.locked || (k - 1.0).abs() < 1e-4 {
+    let tgt = if w.camst.first || (w.locked && !w.vr_eyes) || (k - 1.0).abs() < 1e-4 {
         1.0
     } else {
         let (eye, look) = (w.cam.eye, w.cam.look);
@@ -794,6 +805,34 @@ fn zoom(w: &mut World, ticks: f32, inp: &Inputs) {
     }
 }
 
+/// VR (ours): the headset fixes the field of view, so the zoom keys and wheel move the eye in and out (the drawn
+/// eye's scale, as a mod's distance), locked on too; both keys ease it back to retail's.
+fn vr_zoom(w: &mut World, ticks: f32, inp: &Inputs) {
+    let st = &mut w.camst;
+    st.dist = vr_step(scale(st), &mut st.zoom_reset, inp, ticks).clamp(DIST.0, max_dist(st));
+}
+
+fn vr_step(mut k: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
+    if inp.zoom_in && inp.zoom_out {
+        *reset = true;
+    }
+    if *reset {
+        if (k - 1.0).abs() < 0.01 {
+            k = 1.0;
+            *reset = false;
+        } else {
+            k += (1.0 - k) * (1.0 - 0.75f32.powf(ticks / 2.0));
+        }
+    } else if inp.zoom_in {
+        k *= (1.0 - VR_RATE).powf(ticks);
+    } else if inp.zoom_out {
+        k *= (1.0 + VR_RATE).powf(ticks);
+    } else {
+        k *= (1.0 + VR_WHEEL).powf(-inp.wheel);
+    }
+    k
+}
+
 /// The focal after `ticks` of the zoom keys, the wheel or the both-keys reset (`reset`: 25 % a retail frame
 /// *(inf: per 2 ticks)*, snapping to 350 once a frame's step is under 1, a gap under 4, all.c 23149..23160).
 fn zoom_step(mut f: f32, reset: &mut bool, inp: &Inputs, ticks: f32) -> f32 {
@@ -886,7 +925,7 @@ pub fn view(w: &World) -> Camera {
     let t = s.acc.clamp(0.0, 1.0);
     // Not glam's lerp (a(1 - t) + bt): a camera at rest must not wobble in the last bit with t.
     let (eye, look) = (s.prev.eye + (c.eye - s.prev.eye) * t, s.prev.look + (c.look - s.prev.look) * t);
-    let f = if s.first || w.locked || s.out <= 0.0 { 1.0 } else { s.out };
+    let f = if s.first || (w.locked && !w.vr_eyes) || s.out <= 0.0 { 1.0 } else { s.out };
     Camera {
         jitter: glam::Vec2::ZERO,
         eye: look + (eye - look) * f,
@@ -899,6 +938,30 @@ pub fn view(w: &World) -> Camera {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// In VR the zoom keys and wheel move the eye: in is nearer, out farther, both keys back to 1, at any frame rate.
+    #[test]
+    fn vr_zoom_moves_the_eye() {
+        let mut reset = false;
+        let keys = |i, o| Inputs { zoom_in: i, zoom_out: o, ..Default::default() };
+        assert!(vr_step(1.0, &mut reset, &keys(true, false), 1.0) < 1.0);
+        assert!(vr_step(1.0, &mut reset, &keys(false, true), 1.0) > 1.0);
+        assert!(vr_step(1.0, &mut reset, &Inputs { wheel: 1.0, ..Default::default() }, 1.0) < 1.0);
+        let (mut a, mut b) = (1.0, 1.0);
+        for _ in 0..10 {
+            a = vr_step(a, &mut reset, &keys(false, true), 1.0);
+        }
+        for _ in 0..50 {
+            b = vr_step(b, &mut reset, &keys(false, true), 0.2);
+        }
+        assert!((a - b).abs() < 1e-4);
+        let mut k = 2.5;
+        vr_step(k, &mut reset, &keys(true, true), 1.0);
+        for _ in 0..200 {
+            k = vr_step(k, &mut reset, &Inputs::default(), 1.0);
+        }
+        assert_eq!((k, reset), (1.0, false));
+    }
 
     /// The both-keys reset reaches 350 and ends at any frame rate (the integer config once rounded it to a standstill,
     /// leaving the keys dead), and the keys zoom 6 a tick at 300 fps as at 30.
