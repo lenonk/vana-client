@@ -394,6 +394,16 @@ fn world_window_open(w: &World) -> bool {
     w.action_menu.is_some() || window_over_actions(w)
 }
 
+/// VR: a window is in use, so the UI's panel stands in front of the eyes: a menu or list, a text field, an event's
+/// text waiting for a key or its choice. The action menu only out of battle (it stays up while engaged).
+fn ui_in_use(w: &World) -> bool {
+    window_over_actions(w)
+        || (w.action_menu.is_some() && w.my_motion.status != 1)
+        || text_field_open(w)
+        || event::prompt(w)
+        || event::choice_ready(w)
+}
+
 /// FUN_101a33e0's tests, in its order.
 #[derive(Clone, Copy, Default)]
 struct GateState {
@@ -20198,6 +20208,7 @@ impl App {
     fn xr_draw(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture, stereo: bool) {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(xr) = self.xr.as_mut() {
+            xr.set_ui_in_use(matches!(&self.phase, Phase::World(w) if ui_in_use(w)));
             match self.stereo.as_ref().filter(|_| stereo).and_then(|t| Some((t.frames()?, t.ui()))) {
                 Some((frames, ui)) => xr.draw_eyes(gpu, encoder, frames, ui),
                 None => xr.draw_screen(gpu, encoder, frame),

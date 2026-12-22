@@ -84,6 +84,20 @@ from your head), so the screen is placed from the head itself: on the first fram
 space** (the head) is located in LOCAL, and the screen goes 2 m ahead of it at eye height, turned to face you. It is
 placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceSpaceChangePending`).
 
+### The UI's panel in the world
+
+In the world the UI is one panel (`xr/panel.rs`), placed again every frame from the head. VR games rarely pin a HUD
+to the face (it moves with every small head motion, which makes people ill) or to the edges of view (the lenses are
+sharp only in the middle, and reading at the edges strains the eyes). So:
+
+- It follows the body lazily: it holds still while the head looks around, and swings back in front once the head
+  has turned more than 35 degrees away (50 while a window is in use). It follows the head's position softly.
+- At rest it sits 1.4 m away, 18 degrees below the eye line and tilted up to face the eyes: the HUD is a glance
+  down, the world ahead is clear.
+- While a window is in use (`ui_in_use` in client/mod.rs: a menu or list, a text field, an event's text waiting for
+  a key or its choice; the action menu only out of battle) it rises to 4 degrees below the eye line, and comes round
+  to where the head looks when one opens.
+
 ### The world in stereo
 
 `render/stereo.rs` makes each eye's camera from two things: the game's camera (where it is, and which way it faces

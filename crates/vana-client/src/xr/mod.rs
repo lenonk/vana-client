@@ -14,6 +14,8 @@
 //! draws (`draw_eyes`, or `draw_screen` for the floating screen); `end_frame` hands the images back and ends the
 //! frame with its layers.
 
+mod panel;
+
 use crate::render::stereo;
 use crate::render::vrblit::{Blit, Mode};
 use anyhow::{Context, Result, anyhow, bail};
@@ -156,6 +158,9 @@ impl Start {
             screen_pose: None,
             origin: None,
             last_shown: None,
+            panel: panel::Panel::default(),
+            ui_in_use: false,
+            last_end: None,
             eye_size: None,
             running: false,
             format,
@@ -283,6 +288,10 @@ pub struct Xr {
     origin: Option<(glam::Vec3, f32)>,
     /// What the last frame showed (logged when it changes).
     last_shown: Option<Shown>,
+    /// The UI's panel over the world, whether a window is in use (it rises in front), and when the last frame ended.
+    panel: panel::Panel,
+    ui_in_use: bool,
+    last_end: Option<std::time::Instant>,
 }
 
 impl Xr {
@@ -309,7 +318,10 @@ impl Xr {
                     }
                 }
                 xr::Event::InstanceLossPending(_) => bail!("the runtime is going away"),
-                xr::Event::ReferenceSpaceChangePending(_) => (self.screen_pose, self.origin) = (None, None),
+                xr::Event::ReferenceSpaceChangePending(_) => {
+                    (self.screen_pose, self.origin) = (None, None);
+                    self.panel.reset();
+                }
                 _ => {}
             }
         }
@@ -413,6 +425,11 @@ impl Xr {
         }
     }
 
+    /// A window is in use this frame: the UI's panel stands in front of the eyes, not below them.
+    pub fn set_ui_in_use(&mut self, in_use: bool) {
+        self.ui_in_use = in_use;
+    }
+
     fn shown(&mut self, s: Shown) {
         if let Some(f) = self.frame.as_mut() {
             f.shown = s;
@@ -426,7 +443,7 @@ impl Xr {
         src: &wgpu::Texture,
     ) -> Result<()> {
         let src_size = [src.width(), src.height()];
-        let size = screen_size(src_size, self.density);
+        let size = screen_size(src_size, self.density, SCREEN_WIDTH / SCREEN_DISTANCE);
         let fresh = self.opaque.as_ref().is_none_or(|b| b.src_format != src.format());
         self.opaque(gpu, src.format());
         if fresh || self.screen.as_ref().is_none_or(|s| s.chain.size != size || s.src_size != src_size) {
@@ -501,7 +518,7 @@ impl Xr {
         if self.layer.as_ref().is_none_or(|b| b.src_format != ui.format()) {
             self.layer = Some(Blit::new(&gpu.device, ui.format(), self.format, Mode::Layer));
         }
-        let size = screen_size([ui.width(), ui.height()], self.density);
+        let size = screen_size([ui.width(), ui.height()], self.density, panel::WIDTH / panel::DISTANCE);
         if self.ui.as_ref().is_none_or(|c| c.size != size) {
             self.ui = None;
             self.ui = Some(make_chain(&self.session, gpu, self.format, size, "vr ui")?);
@@ -531,10 +548,28 @@ impl Xr {
             orientation: xr::Quaternionf::IDENTITY,
             position: xr::Vector3f { x: 0.0, y: 0.0, z: -SCREEN_DISTANCE },
         });
-        let quad = |c| quad(&self.space, c, pose);
+        let now = std::time::Instant::now();
+        let dt = self.last_end.map_or(0.0, |t| now.duration_since(t).as_secs_f32());
+        self.last_end = Some(now);
+        // The UI's panel, from the head as the eyes were drawn (between them, facing their way).
+        let ui_pose = match frame.views.as_slice() {
+            [a, b] => {
+                let v = |p: xr::Vector3f| glam::Vec3::new(p.x, p.y, p.z);
+                let q = a.pose.orientation;
+                let head = (v(a.pose.position) + v(b.pose.position)) / 2.0;
+                let yaw = stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
+                let (at, rot) = self.panel.step(head, yaw, self.ui_in_use, dt);
+                xr::Posef {
+                    orientation: xr::Quaternionf { x: rot.x, y: rot.y, z: rot.z, w: rot.w },
+                    position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
+                }
+            }
+            _ => pose,
+        };
+        let quad = |c, width| quad(&self.space, c, pose, width);
         let blend = xr::EnvironmentBlendMode::OPAQUE;
         match (frame.shown, self.screen.as_ref(), self.eyes.as_ref(), self.ui.as_ref()) {
-            (Shown::Screen, Some(s), _, _) => self.stream.end(time, blend, &[&quad(&s.chain)])?,
+            (Shown::Screen, Some(s), _, _) => self.stream.end(time, blend, &[&quad(&s.chain, SCREEN_WIDTH)])?,
             (Shown::Eyes { ui }, _, Some(eyes), u) => {
                 let views: Vec<_> = frame
                     .views
@@ -547,7 +582,8 @@ impl Xr {
                 let proj = xr::CompositionLayerProjection::new().space(&self.space).views(&views);
                 match u.filter(|_| ui) {
                     Some(u) => {
-                        let q = quad(u).layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA);
+                        let q = self::quad(&self.space, u, ui_pose, panel::WIDTH)
+                            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA);
                         self.stream.end(time, blend, &[&*proj, &*q])?
                     }
                     None => self.stream.end(time, blend, &[&*proj])?,
@@ -559,15 +595,20 @@ impl Xr {
     }
 }
 
-/// A floating layer of `c`'s image at `pose`, SCREEN_WIDTH wide.
-fn quad<'a>(space: &'a xr::Space, c: &'a Chain, pose: xr::Posef) -> xr::CompositionLayerQuad<'a, xr::Vulkan> {
+/// A floating layer of `c`'s image at `pose`, `width` metres wide.
+fn quad<'a>(
+    space: &'a xr::Space,
+    c: &'a Chain,
+    pose: xr::Posef,
+    width: f32,
+) -> xr::CompositionLayerQuad<'a, xr::Vulkan> {
     let [w, h] = c.size;
     xr::CompositionLayerQuad::new()
         .space(space)
         .eye_visibility(xr::EyeVisibility::BOTH)
         .sub_image(c.sub_image())
         .pose(pose)
-        .size(xr::Extent2Df { width: SCREEN_WIDTH, height: SCREEN_WIDTH * h as f32 / w as f32 })
+        .size(xr::Extent2Df { width, height: width * h as f32 / w as f32 })
 }
 
 /// SCREEN_DISTANCE ahead of a head at `head` facing `facing`, level, facing back at it. A quad faces +Z in its own
@@ -584,12 +625,11 @@ fn screen_pose(head: glam::Vec3, facing: glam::Quat) -> xr::Posef {
     }
 }
 
-/// A layer's image size: as many pixels across as the headset shows over the layer's width (SCREEN_WIDTH at
-/// SCREEN_DISTANCE), never more than the source has, keeping its shape. The source's size while the density is
-/// unknown.
-fn screen_size(src: [u32; 2], density: Option<f32>) -> [u32; 2] {
+/// A layer's image size: as many pixels across as the headset shows over the layer's width (`span`: its width over
+/// its distance), never more than the source has, keeping its shape. The source's size while the density is unknown.
+fn screen_size(src: [u32; 2], density: Option<f32>, span: f32) -> [u32; 2] {
     let Some(d) = density else { return src };
-    let w = ((d * SCREEN_WIDTH / SCREEN_DISTANCE).ceil() as u32).clamp(256.min(src[0]), src[0]);
+    let w = ((d * span).ceil() as u32).clamp(256.min(src[0]), src[0]);
     let h = ((w as u64 * src[1] as u64).div_ceil(src[0] as u64) as u32).clamp(1, src[1]);
     [w, h]
 }
@@ -752,11 +792,11 @@ mod tests {
     #[test]
     fn screen_image_matches_the_headset() {
         // 1000 px per tangent unit over a 1.2-tangent-wide screen: 1200 px, the 16:9 shape kept.
-        assert_eq!(screen_size([2560, 1440], Some(1000.0)), [1200, 675]);
+        assert_eq!(screen_size([2560, 1440], Some(1000.0), 1.2), [1200, 675]);
         // Never more than the game's frame, nor below 256 px.
-        assert_eq!(screen_size([1280, 720], Some(5000.0)), [1280, 720]);
-        assert_eq!(screen_size([1280, 720], Some(10.0)), [256, 144]);
-        assert_eq!(screen_size([1280, 720], None), [1280, 720]);
+        assert_eq!(screen_size([1280, 720], Some(5000.0), 1.2), [1280, 720]);
+        assert_eq!(screen_size([1280, 720], Some(10.0), 1.2), [256, 144]);
+        assert_eq!(screen_size([1280, 720], None, 1.2), [1280, 720]);
     }
 
     #[test]
