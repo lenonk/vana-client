@@ -249,6 +249,7 @@ fn settings(
     let up = at.center().y > ctx.content_rect().center().y;
     let (pivot, y) =
         if up { (egui::Align2::RIGHT_BOTTOM, at.min.y - 6.0) } else { (egui::Align2::RIGHT_TOP, at.max.y + 6.0) };
+    super::chat_popup(m, Id::unique("modern chat settings"), "chat settings");
     let shown = egui::Area::new(Id::unique("modern chat settings"))
         .order(Order::Foreground)
         .pivot(pivot)
@@ -608,6 +609,7 @@ fn commands(ui: &mut Ui, m: &Modern, h: &super::super::cmdhint::Hint, bottom_lef
     let (first, rows) = page(h);
     let notes: Vec<String> = rows.iter().map(|r| note(r, " \u{b7} ")).collect();
     let width = |ui: &Ui, s: &str| ui.painter().layout_no_wrap(s.to_string(), font.clone(), Color32::WHITE).size().x;
+    super::chat_popup(m, Id::unique("command hint"), "command hint");
     egui::Area::new(Id::unique("command hint"))
         .order(Order::Foreground)
         .pivot(egui::Align2::LEFT_BOTTOM)
@@ -664,6 +666,7 @@ fn commands(ui: &mut Ui, m: &Modern, h: &super::super::cmdhint::Hint, bottom_lef
 pub(super) fn candidates(ui: &mut Ui, m: &Modern, cands: &[String], sel: usize, bottom_left: egui::Pos2) {
     let font = FontId::proportional(m.theme.small);
     let first = sel / fep::ROWS * fep::ROWS;
+    super::chat_popup(m, Id::unique("fep list"), "fep list");
     egui::Area::new(egui::Id::unique("fep list"))
         .order(egui::Order::Foreground)
         .pivot(egui::Align2::LEFT_BOTTOM)

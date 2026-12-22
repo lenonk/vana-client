@@ -918,6 +918,11 @@ fn focus_panel(w: &World) -> Option<&'static str> {
     })
 }
 
+/// VR: a popup of the chat line's (a foreground area `id`) goes with the chat window (render/vrui.rs `of`).
+fn chat_popup(m: &Modern, id: egui::Id, name: &str) {
+    m.vr_layers.borrow_mut().insert(egui::LayerId::new(egui::Order::Foreground, id), name.to_string());
+}
+
 /// The panel margins inside the frame; the resizable one keeps a taller strip below for its glyph.
 const MARGIN: egui::Margin = egui::Margin { left: 22, right: 22, top: 16, bottom: 18 };
 const ROOM_MARGIN: egui::Margin = egui::Margin { bottom: 26, ..MARGIN };

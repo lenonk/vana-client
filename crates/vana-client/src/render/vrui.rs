@@ -51,6 +51,8 @@ pub fn of(name: &str) -> Piece {
         "party" | "alliance1" | "alliance2" | "raid1" | "raid2" | "ptcbgwin" => Piece::Party,
         n if n.starts_with("ptw") => Piece::Party,
         "chat" | "where" | "favourites" | "logwindo" | "msgline" | "inline" | "fep" => Piece::Chat,
+        // The modern chat line's popups: the command hint, the auto-translate list, the settings.
+        "command hint" | "fep list" | "chat settings" => Piece::Chat,
         // Damage numbers float over the world; the top bar has no place in a headset.
         "dmgnum" | "titlewin" | "helpwind" | "netstat" | "netbar" | "netmeter" => Piece::Hidden,
         // A Lua mod's HUD drawing, often over the world (its windows, "mod:", stay).
@@ -139,6 +141,7 @@ mod tests {
         assert_eq!(of("helpwind"), Piece::Hidden);
         assert_eq!(of("menu    shopbuy"), Piece::Menu);
         assert_eq!(of("command"), Piece::Menu);
+        assert_eq!(of("command hint"), Piece::Chat);
     }
 
     #[test]
