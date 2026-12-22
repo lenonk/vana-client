@@ -60,9 +60,9 @@ some things about our Vulkan setup, and the start-up order follows from that (`X
 3. A **swapchain** image is acquired. A swapchain is a small ring of images (three here) owned by the runtime: we
    draw into one while it shows another. The images are the runtime's; we wrap each one as a wgpu texture
    (`texture_from_raw`, `create_texture_from_hal`) without taking ownership.
-4. The game's frame is copied out of the window's texture (which can't be sampled), then drawn into the image by a
-   small render pass (`blit.wgsl`). A render pass, not a plain copy, because OpenXR wants the image back in the
-   "colour attachment" layout, which is how a render pass leaves it.
+4. The game's frame is copied out of the window's texture (which can't be sampled), then shrunk into the image by a
+   small render pass (`blit.wgsl`, below). A render pass, not a plain copy, because OpenXR wants the image back in
+   the "colour attachment" layout, which is how a render pass leaves it.
 5. The frame is submitted to the GPU, the image is released back to the runtime, and `xrEndFrame` hands the runtime
    a list of **composition layers** to show.
 
@@ -73,15 +73,42 @@ from your head), so the screen is placed from the head itself: on the first fram
 space** (the head) is located in LOCAL, and the screen goes 2 m ahead of it at eye height, turned to face you. It is
 placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceSpaceChangePending`).
 
-Colour: the game's pixels are already gamma-encoded (as a monitor wants them). The swapchain is an sRGB format, so
-the runtime knows to decode them; the blit decodes then the sRGB target re-encodes, and the stored bytes are the
-game's exactly.
+### The screen's sharpness
+
+A 2560x1440 frame on a 2.4 m screen 2 m away covers about 62 degrees, but a PS VR2 shows only about 19 pixels per
+degree there: several game pixels fall on each headset pixel. The runtime has to shrink the image as it draws the
+quad, and how well it does that decides whether thin lines stay lines. SteamVR filters properly. Monado reads one
+point of the image per headset pixel, so lines between those points vanish, others survive, and text turns jagged
+and shimmers as the head moves.
+
+So the client shrinks the frame itself, to about the size the runtime will draw it:
+
+- **Size.** OpenXR reports each eye's recommended resolution (`xrEnumerateViewConfigurationViews`) and field of view
+  (`xrLocateViews`, four angles per eye). Width over the tangents of the angles gives pixels per unit of tangent;
+  the screen is SCREEN_WIDTH / SCREEN_DISTANCE = 1.2 units wide, so that many times 1.2 is the headset's pixels
+  across it (`Xr::density`, `screen_size`). The swapchain is made that size, never larger than the game's frame.
+- **Filter.** Each output pixel covers a patch of the game's frame (its footprint, from the shader's `dpdx` /
+  `dpdy`). The blit takes up to 6 x 6 bilinear taps spread over it and averages them: every game pixel counts,
+  so a 1-pixel line becomes a fainter line, not a gap.
+
+The runtime then draws the screen near 1:1, where even a one-point read is fine.
+
+### Colour
+
+The game's pixels are gamma-encoded (as a monitor wants them), and light only adds up correctly in linear values:
+averaging a white and a black pixel's bytes gives 128, which shows at about 21% brightness, not 50%, and thin bright
+lines would come out too dark. So the blit reads the frame through an **sRGB view** of the copy: the GPU decodes
+each texel to linear before it filters and the shader averages linear light. The swapchain is an sRGB format too, so
+the GPU encodes the result back on store (a plain one gets it encoded in the shader), and a flat area's bytes come
+out exactly as the game drew them.
 
 ## Working without wearing the headset
 
 `scripts/vr/sim.sh` runs any command against a virtual headset: a Monado build's "remote" driver (no hardware is
 touched) with Monado's compositor drawing both eyes into a desktop window. `scripts/vr/shot.sh out.png` grabs that
-window. Only the command run through `sim.sh` sees Monado; the system's runtime is not changed.
+window. Only the command run through `sim.sh` sees Monado; the system's runtime is not changed. The service and the
+command get a runtime directory of their own (for Monado's IPC socket), so this works beside a Monado already
+running for the real headset.
 
     MONADO_BUILD=/path/to/monado/build scripts/vr/sim.sh target/release/vana-client vr-check
     MONADO_BUILD=/path/to/monado/build FFXI_VR=1 scripts/vr/sim.sh target/release/vana-client play

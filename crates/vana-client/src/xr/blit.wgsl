@@ -1,7 +1,7 @@
-// The game's frame onto a VR swapchain image. The frame's bytes are already gamma-encoded; an sRGB target encodes
-// what it is given, so DECODE turns them back to linear first and the stored bytes come out the same.
+// The game's frame onto a VR swapchain image, shrunk to the headset's pixels. `src` is an sRGB view of the frame, so
+// taps come back linear and are averaged in linear light. An sRGB target encodes on store; a plain one (ENCODE) here.
 
-override DECODE: bool = true;
+override ENCODE: bool = false;
 
 @group(0) @binding(0) var src: texture_2d<f32>;
 @group(0) @binding(1) var smp: sampler;
@@ -21,17 +21,30 @@ fn vs(@builtin(vertex_index) i: u32) -> Out {
     return o;
 }
 
-fn to_linear(c: vec3<f32>) -> vec3<f32> {
-    let lo = c / 12.92;
-    let hi = pow((c + 0.055) / 1.055, vec3<f32>(2.4));
-    return select(hi, lo, c <= vec3<f32>(0.04045));
+fn to_srgb(c: vec3<f32>) -> vec3<f32> {
+    let lo = c * 12.92;
+    let hi = 1.055 * pow(c, vec3<f32>(1.0 / 2.4)) - 0.055;
+    return select(hi, lo, c <= vec3<f32>(0.0031308));
 }
 
 @fragment
 fn fs(i: Out) -> @location(0) vec4<f32> {
-    let c = textureSample(src, smp, i.uv);
-    if DECODE {
-        return vec4<f32>(to_linear(c.rgb), 1.0);
+    // The output pixel's footprint in the frame, and a box of bilinear taps across it (up to 6 x 6).
+    let dx = dpdx(i.uv);
+    let dy = dpdy(i.uv);
+    let texels = vec2<f32>(textureDimensions(src));
+    let n = vec2<u32>(clamp(ceil(vec2<f32>(length(dx * texels), length(dy * texels))), vec2(1.0), vec2(6.0)));
+    var sum = vec3<f32>(0.0);
+    for (var y = 0u; y < n.y; y++) {
+        for (var x = 0u; x < n.x; x++) {
+            let f = (vec2<f32>(f32(x), f32(y)) + 0.5) / vec2<f32>(n) - 0.5;
+            let c = textureSampleLevel(src, smp, i.uv + dx * f.x + dy * f.y, 0.0);
+            sum += c.rgb;
+        }
     }
-    return vec4<f32>(c.rgb, 1.0);
+    let avg = sum / f32(n.x * n.y);
+    if ENCODE {
+        return vec4<f32>(to_srgb(avg), 1.0);
+    }
+    return vec4<f32>(avg, 1.0);
 }

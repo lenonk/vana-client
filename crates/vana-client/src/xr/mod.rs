@@ -142,6 +142,8 @@ impl Start {
         log::info!("VR: session made; swapchain format {format:?}");
         Ok(Xr {
             instance: self.instance,
+            system: self.system,
+            density: None,
             session,
             waiter,
             stream,
@@ -184,8 +186,10 @@ struct Screen {
     /// Before `chain`: the views go first, the runtime's images after.
     views: Vec<wgpu::TextureView>,
     chain: xr::Swapchain<xr::Vulkan>,
+    /// The swapchain's size: the game's frame shrunk to the headset's pixels (`screen_size`).
     size: [u32; 2],
-    /// The game's frame, copied: the window's texture cannot be sampled.
+    /// The game's frame size, and its copy: the window's texture cannot be sampled.
+    src_size: [u32; 2],
     copy: wgpu::Texture,
     bind: wgpu::BindGroup,
 }
@@ -217,6 +221,9 @@ pub struct Xr {
     waiter: xr::FrameWaiter,
     session: xr::Session<xr::Vulkan>,
     instance: xr::Instance,
+    system: xr::SystemId,
+    /// The headset's pixels per unit of view tangent (`density`), measured once.
+    density: Option<f32>,
     /// Between the runtime's READY and STOPPING: frames are waited for and submitted only then.
     running: bool,
     format: wgpu::TextureFormat,
@@ -278,7 +285,7 @@ impl Xr {
         if !state.should_render || !src.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return Ok(());
         }
-        match self.draw(gpu, enc, src) {
+        match self.draw(gpu, enc, src, state.predicted_display_time) {
             Ok(()) => {
                 if let Some(f) = self.frame.as_mut() {
                     f.drawn = true;
@@ -304,16 +311,42 @@ impl Xr {
         Some(pose)
     }
 
-    fn draw(&mut self, gpu: &crate::render::Gpu, enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture) -> Result<()> {
-        let size = [src.width(), src.height()];
+    /// The headset's pixels per unit of view tangent: each eye's recommended width over its field of view, the denser
+    /// eye. None while the runtime cannot say yet.
+    fn density(&self, time: xr::Time) -> Option<f32> {
+        let stereo = xr::ViewConfigurationType::PRIMARY_STEREO;
+        let sizes = self.instance.enumerate_view_configuration_views(self.system, stereo).ok()?;
+        let (_, views) = self.session.locate_views(stereo, time, &self.view).ok()?;
+        let d = sizes
+            .iter()
+            .zip(&views)
+            .map(|(s, v)| s.recommended_image_rect_width as f32 / (v.fov.angle_right.tan() - v.fov.angle_left.tan()))
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .fold(None, |m: Option<f32>, d| Some(m.map_or(d, |m| m.max(d))))?;
+        log::info!("VR: headset {d:.0} px per tangent unit ({sizes:?})");
+        Some(d)
+    }
+
+    fn draw(
+        &mut self,
+        gpu: &crate::render::Gpu,
+        enc: &mut wgpu::CommandEncoder,
+        src: &wgpu::Texture,
+        time: xr::Time,
+    ) -> Result<()> {
+        let src_size = [src.width(), src.height()];
+        if self.density.is_none() {
+            self.density = self.density(time);
+        }
+        let size = screen_size(src_size, self.density);
         if self.blit.as_ref().is_none_or(|b| b.src_format != src.format()) {
             self.blit = Some(make_blit(&gpu.device, src.format(), self.format));
             self.screen = None;
         }
-        if self.screen.as_ref().is_none_or(|s| s.size != size) {
+        if self.screen.as_ref().is_none_or(|s| s.size != size || s.src_size != src_size) {
             self.screen = None;
             let blit = self.blit.as_ref().unwrap();
-            self.screen = Some(make_screen(&self.session, gpu, blit, self.format, src.format(), size)?);
+            self.screen = Some(make_screen(&self.session, gpu, blit, self.format, src.format(), src_size, size)?);
         }
         let (screen, blit) = (self.screen.as_mut().unwrap(), self.blit.as_ref().unwrap());
         let i = screen.chain.acquire_image()? as usize;
@@ -321,7 +354,7 @@ impl Xr {
         enc.copy_texture_to_texture(
             src.as_image_copy(),
             screen.copy.as_image_copy(),
-            wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+            wgpu::Extent3d { width: src_size[0], height: src_size[1], depth_or_array_layers: 1 },
         );
         // A render pass, not a copy, so the image is left as a colour attachment, as OpenXR wants it back.
         let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
@@ -384,6 +417,16 @@ fn screen_pose(head: glam::Vec3, facing: glam::Quat) -> xr::Posef {
     }
 }
 
+/// The screen's image size: as many pixels across as the headset shows over the screen's width (SCREEN_WIDTH at
+/// SCREEN_DISTANCE), never more than the game's frame has, keeping its shape. The game's frame as it is while the
+/// density is unknown.
+fn screen_size(src: [u32; 2], density: Option<f32>) -> [u32; 2] {
+    let Some(d) = density else { return src };
+    let w = ((d * SCREEN_WIDTH / SCREEN_DISTANCE).ceil() as u32).clamp(256.min(src[0]), src[0]);
+    let h = ((w as u64 * src[1] as u64).div_ceil(src[0] as u64) as u32).clamp(1, src[1]);
+    [w, h]
+}
+
 fn make_blit(device: &wgpu::Device, src_format: wgpu::TextureFormat, dst_format: wgpu::TextureFormat) -> Blit {
     let shader = device.create_shader_module(wgpu::include_wgsl!("blit.wgsl"));
     let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -412,8 +455,8 @@ fn make_blit(device: &wgpu::Device, src_format: wgpu::TextureFormat, dst_format:
         bind_group_layouts: &[Some(&layout)],
         immediate_size: 0,
     });
-    let decode = if dst_format.is_srgb() { 1.0 } else { 0.0 };
-    let constants = [("DECODE", decode)];
+    let encode = if dst_format.is_srgb() { 0.0 } else { 1.0 };
+    let constants = [("ENCODE", encode)];
     let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
         label: Some("vr blit"),
         layout: Some(&pl),
@@ -444,12 +487,18 @@ fn make_blit(device: &wgpu::Device, src_format: wgpu::TextureFormat, dst_format:
     Blit { pipeline, layout, sampler, src_format }
 }
 
+/// The game's frame read through an sRGB view: texels decode to linear before the sampler blends them.
+fn linear_view(tex: &wgpu::Texture) -> wgpu::TextureView {
+    tex.create_view(&wgpu::TextureViewDescriptor { format: Some(tex.format().add_srgb_suffix()), ..Default::default() })
+}
+
 fn make_screen(
     session: &xr::Session<xr::Vulkan>,
     gpu: &crate::render::Gpu,
     blit: &Blit,
     format: wgpu::TextureFormat,
     src_format: wgpu::TextureFormat,
+    src_size: [u32; 2],
     size: [u32; 2],
 ) -> Result<Screen> {
     let chain = session
@@ -508,27 +557,24 @@ fn make_screen(
     }
     let copy = gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("vr screen copy"),
-        size: extent,
+        size: wgpu::Extent3d { width: src_size[0], height: src_size[1], depth_or_array_layers: 1 },
         mip_level_count: 1,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: src_format,
         usage: wgpu::TextureUsages::COPY_DST | wgpu::TextureUsages::TEXTURE_BINDING,
-        view_formats: &[],
+        view_formats: &[src_format.add_srgb_suffix()],
     });
     let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("vr blit"),
         layout: &blit.layout,
         entries: &[
-            wgpu::BindGroupEntry {
-                binding: 0,
-                resource: wgpu::BindingResource::TextureView(&copy.create_view(&Default::default())),
-            },
+            wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&linear_view(&copy)) },
             wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&blit.sampler) },
         ],
     });
-    log::info!("VR: screen {}x{} ({} images)", size[0], size[1], views.len());
-    Ok(Screen { chain, views, size, copy, bind })
+    log::info!("VR: screen {}x{} from {}x{} ({} images)", size[0], size[1], src_size[0], src_size[1], views.len());
+    Ok(Screen { chain, views, size, src_size, copy, bind })
 }
 
 /// `vr-check`: a session on the system's runtime with no window and no game, showing a test pattern (a checkerboard,
@@ -618,6 +664,115 @@ mod tests {
         let o = p.orientation;
         let front = glam::Quat::from_xyzw(o.x, o.y, o.z, o.w) * glam::Vec3::Z;
         assert!((front - glam::Vec3::X).length() < 1e-5, "{front}");
+    }
+
+    #[test]
+    fn screen_image_matches_the_headset() {
+        // 1000 px per tangent unit over a 1.2-tangent-wide screen: 1200 px, the 16:9 shape kept.
+        assert_eq!(screen_size([2560, 1440], Some(1000.0)), [1200, 675]);
+        // Never more than the game's frame, nor below 256 px.
+        assert_eq!(screen_size([1280, 720], Some(5000.0)), [1280, 720]);
+        assert_eq!(screen_size([1280, 720], Some(10.0)), [256, 144]);
+        assert_eq!(screen_size([1280, 720], None), [1280, 720]);
+    }
+
+    /// The blit of `src` into a `size` target of `format`, read back as bytes.
+    fn blit(gpu: &crate::render::Gpu, src: &wgpu::Texture, format: wgpu::TextureFormat, size: [u32; 2]) -> Vec<u8> {
+        let b = make_blit(&gpu.device, src.format(), format);
+        let bind = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: None,
+            layout: &b.layout,
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&linear_view(src)) },
+                wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::Sampler(&b.sampler) },
+            ],
+        });
+        let extent = wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 };
+        let out = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: extent,
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let row = (size[0] * 4).div_ceil(256) * 256;
+        let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+            label: None,
+            size: (row * size[1]) as u64,
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut enc = gpu.device.create_command_encoder(&Default::default());
+        {
+            let view = out.create_view(&Default::default());
+            let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: None,
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            });
+            pass.set_pipeline(&b.pipeline);
+            pass.set_bind_group(0, &bind, &[]);
+            pass.draw(0..3, 0..1);
+        }
+        enc.copy_texture_to_buffer(
+            out.as_image_copy(),
+            wgpu::TexelCopyBufferInfo {
+                buffer: &buf,
+                layout: wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(row), rows_per_image: None },
+            },
+            extent,
+        );
+        gpu.queue.submit([enc.finish()]);
+        buf.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+        let data = buf.slice(..).get_mapped_range().unwrap();
+        (0..size[1]).flat_map(|y| data[(y * row) as usize..(y * row + size[0] * 4) as usize].to_vec()).collect()
+    }
+
+    #[test]
+    fn thin_lines_shrink_to_an_even_grey() {
+        let Ok(gpu) = crate::render::Gpu::headless() else { return };
+        // 1 px white lines every third column, shrunk 2.9 times.
+        let (w, h) = (1280u32, 8u32);
+        let px: Vec<u8> = (0..w * h).flat_map(|i| if i % w % 3 == 0 { [255; 4] } else { [0, 0, 0, 255] }).collect();
+        let src = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: None,
+            size: wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[wgpu::TextureFormat::Rgba8UnormSrgb],
+        });
+        gpu.queue.write_texture(
+            src.as_image_copy(),
+            &px,
+            wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) },
+            src.size(),
+        );
+        let size = [441, 3];
+        let plain = blit(&gpu, &src, wgpu::TextureFormat::Rgba8Unorm, size);
+        let srgb = blit(&gpu, &src, wgpu::TextureFormat::Rgba8UnormSrgb, size);
+        // The same bytes either way: averaged in linear light, encoded once.
+        assert!(plain.iter().zip(&srgb).all(|(a, b)| a.abs_diff(*b) <= 1));
+        // A third of the light, sRGB-encoded, is 156; one tap a pixel would give columns of 0 and 255.
+        let reds: Vec<u8> = plain.chunks(4).skip(size[0] as usize).take(size[0] as usize).map(|p| p[0]).collect();
+        let (lo, hi) = (*reds.iter().min().unwrap(), *reds.iter().max().unwrap());
+        let mean = reds.iter().map(|&r| r as f32).sum::<f32>() / reds.len() as f32;
+        assert!(hi - lo < 80, "columns from {lo} to {hi}");
+        assert!((mean - 156.0).abs() < 12.0, "mean {mean}");
     }
 
     #[test]

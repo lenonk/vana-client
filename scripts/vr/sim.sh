@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Runs a command against a virtual headset, for VR work without wearing one: a Monado build's "remote" driver (no
 # hardware is opened) with its compositor drawing both eyes into a desktop window. Only this command sees Monado
-# (XR_RUNTIME_JSON); the system's own OpenXR runtime (SteamVR or another) is left alone.
+# (XR_RUNTIME_JSON); the system's OpenXR runtime (SteamVR, or a Monado already running for the real headset) is left
+# alone: the service and the command get a runtime directory of their own, so their IPC socket is a separate one.
 #
 #   MONADO_BUILD=/path/to/monado/build scripts/vr/sim.sh target/release/vana-client vr-check
 #
@@ -14,18 +15,21 @@ if [ -z "${MONADO_BUILD:-}" ]; then
 fi
 SERVICE="$MONADO_BUILD/src/xrt/targets/service/monado-service"
 MANIFEST="$MONADO_BUILD/openxr_monado-dev.json"
-SOCKET="${XDG_RUNTIME_DIR:-/tmp}/monado_comp_ipc"
 LOG="${VR_SIM_LOG:-monado-sim.log}"
 for f in "$SERVICE" "$MANIFEST"; do
 	[ -e "$f" ] || { echo "missing $f"; exit 2; }
 done
-if pgrep -x monado-service >/dev/null; then
-	echo "a monado-service is already running: not starting a second one"
-	exit 1
-fi
-rm -f "$SOCKET"
+# The desktop's Wayland socket, by full path: it stays in the real runtime directory.
+case "${WAYLAND_DISPLAY:-}" in
+	"" | /*) ;;
+	*) export WAYLAND_DISPLAY="${XDG_RUNTIME_DIR:-/run/user/$(id -u)}/$WAYLAND_DISPLAY" ;;
+esac
+RUN="$PWD/.monado-sim.run.$$"
+mkdir -m 700 "$RUN"
+export XDG_RUNTIME_DIR="$RUN"
+SOCKET="$RUN/monado_comp_ipc"
 # The service polls stdin for a quit key: give it a pipe, held open by a sleeper.
-FIFO="$PWD/.monado-sim.stdin.$$"
+FIFO="$RUN/stdin"
 mkfifo "$FIFO"
 sleep 100000 >"$FIFO" &
 HOLD=$!
@@ -33,7 +37,7 @@ cleanup() {
 	kill "$SVC" 2>/dev/null
 	wait "$SVC" 2>/dev/null
 	kill "$HOLD" 2>/dev/null
-	rm -f "$FIFO"
+	rm -rf "$RUN"
 }
 P_OVERRIDE_ACTIVE_CONFIG=remote XRT_COMPOSITOR_FORCE_XCB=1 XRT_COMPOSITOR_XCB_FULLSCREEN=0 \
 	"$SERVICE" <"$FIFO" >"$LOG" 2>&1 &
