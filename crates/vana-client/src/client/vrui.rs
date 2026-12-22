@@ -65,9 +65,13 @@ pub fn capture(ctx: &egui::Context, names: &HashMap<LayerId, String>) -> Vec<Lay
         .collect()
 }
 
-/// What a shape covers (points), inside its clip.
+/// What a shape covers (points), inside its clip. An empty one (a blank text's bounds are unbounded) covers nothing,
+/// not its whole clip.
 fn bounds(s: &ClippedShape) -> Option<[f32; 4]> {
     let r = s.transform_after_tessellation * s.shape.visual_bounding_rect();
+    if !r.is_finite() || !r.is_positive() {
+        return None;
+    }
     let r = r.intersect(s.clip_rect);
     (r.is_positive() && r.is_finite()).then(|| [r.min.x, r.min.y, r.width(), r.height()])
 }
@@ -201,6 +205,27 @@ pub fn pointer(parts: &[Part], size: [u32; 2], sprite: [f32; 4], tip: [f32; 2]) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_blank_text_covers_nothing() {
+        // A panel's blank line (the Location panel's zone name in the Mog House) is no box over the whole clip.
+        let ctx = egui::Context::default();
+        let _ = ctx.run_ui(Default::default(), |ui| {
+            let screen = egui::Rect::from_min_size(egui::Pos2::ZERO, egui::vec2(1000.0, 500.0));
+            let shape = |t: &str| {
+                let g =
+                    ui.fonts_mut(|f| f.layout_no_wrap(t.to_string(), egui::FontId::default(), egui::Color32::WHITE));
+                ClippedShape {
+                    clip_rect: screen,
+                    shape: egui::Shape::galley(egui::pos2(100.0, 100.0), g, egui::Color32::WHITE),
+                    transform_after_tessellation: Default::default(),
+                }
+            };
+            assert_eq!(bounds(&shape("")), None);
+            let b = bounds(&shape("Mog House")).unwrap();
+            assert!(b[0] >= 100.0 && b[2] < 200.0 && b[3] < 40.0, "{b:?}");
+        });
+    }
 
     #[test]
     fn parts_join_both_layers_in_their_cells() {
