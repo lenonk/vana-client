@@ -9250,6 +9250,8 @@ pub struct App {
     /// Frames per second, 0 = unlimited (config frame_limit), and the present mode must be picked again.
     frame_limit: u32,
     present_dirty: bool,
+    /// VR: the headset's frame wait paces the frames (no frame limit, no vsync on the window).
+    vr_paced: bool,
     /// The window's size or mode changed in the config.
     window_dirty: bool,
     /// A window size to ask for, and the frames to wait first (see apply_window).
@@ -9666,6 +9668,7 @@ impl App {
             portraits: Default::default(),
             frame_limit,
             present_dirty: false,
+            vr_paced: false,
             window_dirty: false,
             size_pin: Default::default(),
             refullscreen: Default::default(),
@@ -18704,8 +18707,8 @@ impl App {
             }
             shot = path;
         }
-        if self.frame_limit > 0 {
-            self.next_frame = Some(t0 + std::time::Duration::from_secs_f64(1.0 / self.frame_limit as f64));
+        if self.frame_cap() > 0 {
+            self.next_frame = Some(t0 + std::time::Duration::from_secs_f64(1.0 / self.frame_cap() as f64));
         } else {
             gfx.window.request_redraw();
         }
@@ -18882,12 +18885,16 @@ impl App {
         }
         if std::mem::take(&mut self.present_dirty) {
             gfx.config.present_mode =
-                present_mode(&gfx.surface.get_capabilities(&gfx.gpu.adapter), self.frame_limit, &gfx.window);
+                present_mode(&gfx.surface.get_capabilities(&gfx.gpu.adapter), self.frame_cap(), &gfx.window);
             gfx.surface.configure(&gfx.gpu.device, &gfx.config);
         }
         self.perf.limit = format!(
             "limit {}  present {:?}",
-            if self.frame_limit == 0 { "unlimited".to_string() } else { format!("{} fps", self.frame_limit) },
+            match self.frame_cap() {
+                0 if self.vr_paced => "the headset's".to_string(),
+                0 => "unlimited".to_string(),
+                n => format!("{n} fps"),
+            },
             gfx.config.present_mode
         );
     }
@@ -20339,8 +20346,8 @@ impl App {
         self.perf.counts = counts;
         self.perf.frame(t0, [m_update, m_ui, m_acquire, m_actors, m_encode, Instant::now()]);
         // The frame limit paces every screen from this frame's start; game time runs on dt either way.
-        if self.frame_limit > 0 {
-            self.next_frame = Some(t0 + std::time::Duration::from_secs_f64(1.0 / self.frame_limit as f64));
+        if self.frame_cap() > 0 {
+            self.next_frame = Some(t0 + std::time::Duration::from_secs_f64(1.0 / self.frame_cap() as f64));
         } else {
             gfx.window.request_redraw();
         }
@@ -20352,15 +20359,42 @@ impl App {
     fn xr_begin(&mut self) -> Option<crate::render::stereo::Views> {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(xr) = self.xr.as_mut() {
+            xr.set_world_percent(self.cfg.vr_resolution);
             match xr.begin_frame() {
-                Ok(v) => return v,
+                Ok(v) => {
+                    let paced = xr.running();
+                    if let Some((fps, hz, missed)) = xr.rate() {
+                        let gpu = self.gpu_time.as_ref().map_or("?".into(), |t| format!("{:.1}", t.total));
+                        let cpu = self.perf.cpu_ms;
+                        log::info!(
+                            "VR: {fps:.1} frames/s, the headset {hz:.0} Hz, {missed} missed; cpu {cpu:.1} ms, gpu {gpu} ms"
+                        );
+                    }
+                    self.set_vr_paced(paced);
+                    return v;
+                }
                 Err(e) => {
                     log::warn!("VR stopped: {e:#}");
                     self.xr = None;
                 }
             }
         }
+        self.set_vr_paced(false);
         None
+    }
+
+    /// VR: while the headset's frame wait paces the frames, the frame limit and the window's vsync stand aside (a
+    /// second clock beside the headset's skips its displays).
+    fn set_vr_paced(&mut self, paced: bool) {
+        if paced != self.vr_paced {
+            log::info!("VR: frames paced by the headset {paced}");
+            (self.vr_paced, self.present_dirty) = (paced, true);
+        }
+    }
+
+    /// The frame limit in force: none while the headset paces the frames.
+    fn frame_cap(&self) -> u32 {
+        if self.vr_paced { 0 } else { self.frame_limit }
     }
 
     /// VR: what the headset shows this frame: the eyes' frames and the UI's layer when the world drew in stereo, else

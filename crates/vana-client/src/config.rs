@@ -506,6 +506,8 @@ pub struct Config {
     pub gpu: String,
     /// VR through OpenXR (client/xr); read at start-up. Not retail.
     pub vr: bool,
+    /// VR: the 3D world's size in percent of the size the headset asks for (the UI's layers keep theirs). Not retail.
+    pub vr_resolution: u32,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
     /// longer read (low_spec_defaults runs on a first start only), kept so those configs load. Not retail.
     pub software_gpu_seen: bool,
@@ -936,6 +938,7 @@ impl Default for Config {
             monitor: String::new(),
             gpu: String::new(),
             vr: false,
+            vr_resolution: 100,
             software_gpu_seen: false,
             first_start: false,
             game: Default::default(),

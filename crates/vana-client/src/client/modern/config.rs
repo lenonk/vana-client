@@ -116,6 +116,7 @@ const PAGES: [(&str, &str, &[Item]); 14] = [
             Ours("Frame Limit"),
             Head("Scaling"),
             Ours("Background"),
+            Ours("VR Resolution"),
             Ours("Menu Size"),
             Ours("3D Aspect"),
             Retail("conf6win", 7),

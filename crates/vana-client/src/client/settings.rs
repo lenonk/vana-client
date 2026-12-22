@@ -23,6 +23,7 @@ pub struct Settings {
     pub upscale_sharpness: u32,
     pub neural: bool,
     pub draw_distance: u32,
+    pub vr_resolution: u32,
     pub send_interval: u32,
     pub move_rate: u32,
     pub party_tp: bool,
@@ -75,6 +76,7 @@ impl Settings {
             upscale_sharpness: c.upscale_sharpness,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            vr_resolution: c.vr_resolution,
             send_interval: c.send_interval,
             move_rate: c.move_rate,
             party_tp: c.party_tp,
@@ -122,6 +124,7 @@ impl Settings {
         c.upscale_sharpness = self.upscale_sharpness;
         c.neural = self.neural;
         c.draw_distance = self.draw_distance;
+        c.vr_resolution = self.vr_resolution;
         c.send_interval = self.send_interval;
         c.move_rate = self.move_rate;
         c.party_tp = self.party_tp;
@@ -179,6 +182,7 @@ enum Val {
     /// Config `neural`: Unavailable (and left as it is) while upscale::neural_status says it cannot run.
     Neural,
     DrawDistance,
+    VrResolution,
     SendRate,
     MoveRate,
     PartyTp,
@@ -812,6 +816,13 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             OFF_ON,
             Now,
         ),
+        row(
+            "VR Resolution",
+            "How sharp the 3D world is drawn in a VR headset, against the size the headset asks for. Menus and text are drawn apart and stay sharp. Lower is faster (not retail).",
+            VrResolution,
+            &[(100, "100%"), (85, "85%"), (70, "70%"), (50, "50%")],
+            Now,
+        ),
     ];
     // A page holds 7 rows; the controls' (the gamepad, mouse look) have theirs.
     const GAMEPAD: &[SRow] = &[
@@ -1187,6 +1198,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
+            Val::VrResolution => self.s.vr_resolution,
             Val::SendRate => self.s.send_interval,
             Val::MoveRate => self.s.move_rate,
             Val::PartyTp => self.s.party_tp as u32,
@@ -1263,6 +1275,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
+            Val::VrResolution => self.s.vr_resolution = x,
             Val::SendRate => self.s.send_interval = x,
             Val::MoveRate => self.s.move_rate = x,
             Val::PartyTp => self.s.party_tp = x != 0,

@@ -156,6 +156,8 @@ impl Start {
             instance: self.instance,
             system: self.system,
             density: None,
+            rate: (std::time::Instant::now(), 0, 0, None),
+            hz: 0.0,
             session,
             waiter,
             stream,
@@ -168,6 +170,7 @@ impl Start {
             cylinder: self.cylinder,
             last_end: None,
             eye_size: None,
+            world_percent: 100,
             running: false,
             format,
             screen: None,
@@ -291,8 +294,14 @@ pub struct Xr {
     /// The headset's pixels per unit of view tangent (`density`) and each eye's recommended size, read once.
     density: Option<f32>,
     eye_size: Option<[u32; 2]>,
+    /// The world's size in percent of `eye_size` (Settings' VR Resolution).
+    world_percent: u32,
     /// Between the runtime's READY and STOPPING: frames are waited for and submitted only then.
     running: bool,
+    /// The frames waited for since `rate.0`, the display periods skipped among them, the last display time.
+    rate: (std::time::Instant, u32, u32, Option<xr::Time>),
+    /// The headset's display rate (Hz).
+    hz: f32,
     format: wgpu::TextureFormat,
     events: xr::EventDataBuffer,
     /// Where the screen (and the UI layer) is, in `space`: placed in front of the head on the first frame it can be,
@@ -342,6 +351,39 @@ impl Xr {
         Ok(())
     }
 
+    /// Settings' VR Resolution: the world drawn at `percent` of the size the headset asks for.
+    pub fn set_world_percent(&mut self, percent: u32) {
+        self.world_percent = percent;
+    }
+
+    /// Whether the runtime paces the frames (its frame wait runs every frame): no other limit is wanted then.
+    pub fn running(&self) -> bool {
+        self.running
+    }
+
+    /// A frame waited for, to be displayed at `time`: the periods skipped since the last one (a missed display).
+    fn count_frame(&mut self, time: xr::Time, period: xr::Duration) {
+        let p = period.as_nanos().max(1);
+        if let Some(last) = self.rate.3 {
+            let gap = time.as_nanos() - last.as_nanos();
+            self.rate.2 += ((gap + p / 2) / p - 1).clamp(0, 1000) as u32;
+        }
+        self.rate.1 += 1;
+        self.rate.3 = Some(time);
+        self.hz = 1e9 / p as f32;
+    }
+
+    /// Every 5 s: the frames per second shown, the headset's rate and the displays missed in that time.
+    pub fn rate(&mut self) -> Option<(f32, f32, u32)> {
+        let el = self.rate.0.elapsed().as_secs_f32();
+        if el < 5.0 || self.rate.1 == 0 {
+            return None;
+        }
+        let out = (self.rate.1 as f32 / el, self.hz, self.rate.2);
+        self.rate = (std::time::Instant::now(), 0, 0, self.rate.3);
+        Some(out)
+    }
+
     /// Before the frame is drawn: waits for the runtime's frame, begins it and locates the eyes for its display time.
     /// None when nothing is to be drawn for the headset (not running, hidden, the head not tracked). Err drops VR.
     pub fn begin_frame(&mut self) -> Result<Option<stereo::Views>> {
@@ -352,6 +394,7 @@ impl Xr {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         let time = state.predicted_display_time;
+        self.count_frame(time, state.predicted_display_period);
         self.frame = Some(Frame { state, views: Vec::new(), shown: Shown::Nothing, pieces: Vec::new(), atlas: [1, 1] });
         if self.screen_pose.is_none() {
             self.screen_pose = self.place_screen(time);
@@ -365,6 +408,7 @@ impl Xr {
         let (flags, views) = self.session.locate_views(xr::ViewConfigurationType::PRIMARY_STEREO, time, &self.space)?;
         let tracked = xr::ViewStateFlags::POSITION_VALID | xr::ViewStateFlags::ORIENTATION_VALID;
         let (Some(size), true, 2) = (self.eye_size, flags.contains(tracked), views.len()) else { return Ok(None) };
+        let size = world_size(size, self.world_percent);
         let eye = |v: &xr::View| {
             let (p, q, f) = (v.pose.position, v.pose.orientation, v.fov);
             stereo::Eye {
@@ -672,6 +716,12 @@ fn ui_places(
     out
 }
 
+/// The eyes' size for the world at `percent` (10..100) of the headset's `size`.
+fn world_size(size: [u32; 2], percent: u32) -> [u32; 2] {
+    let k = percent.clamp(10, 100) as f32 / 100.0;
+    size.map(|v| ((v as f32 * k).round() as u32).max(1))
+}
+
 /// A rect of the atlas (`atlas` pixels) in the UI chain's image (`size`, the atlas drawn smaller or as big), kept
 /// inside it (rounding up must not reach past its edge: the runtime refuses such a rect).
 fn chain_rect(r: [u32; 4], atlas: [u32; 2], size: [u32; 2]) -> [u32; 4] {
@@ -859,6 +909,15 @@ mod tests {
     fn runtime_extension_list_splits_on_spaces() {
         let exts = ext_list(" VK_KHR_surface  VK_KHR_external_memory_capabilities ");
         assert_eq!(exts, [c"VK_KHR_surface", c"VK_KHR_external_memory_capabilities"]);
+    }
+
+    #[test]
+    fn the_world_size_follows_vr_resolution() {
+        assert_eq!(world_size([4000, 4080], 100), [4000, 4080]);
+        assert_eq!(world_size([4000, 4080], 50), [2000, 2040]);
+        // Out of range: kept within 10..100 %.
+        assert_eq!(world_size([4000, 4080], 300), [4000, 4080]);
+        assert_eq!(world_size([4000, 4080], 0), [400, 408]);
     }
 
     #[test]

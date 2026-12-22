@@ -56,7 +56,11 @@ some things about our Vulkan setup, and the start-up order follows from that (`X
 `draw_screen` (anywhere else) before the frame's last GPU submit, and `end_frame` after it:
 
 1. `xrWaitFrame` blocks until the runtime wants the next frame, and says when it will be on the lenses (the
-   predicted display time). This paces the loop to the headset's refresh rate (90 or 120 Hz).
+   predicted display time). This paces the loop to the headset's refresh rate (90 or 120 Hz). It must be the only
+   clock: while it runs, the frame limit stands aside and the desktop window presents without waiting for the
+   monitor's vsync (`set_vr_paced`). A second clock at another rate (a 144 Hz monitor beside a 120 Hz headset) makes
+   the loop miss some of the headset's displays, which shows as judder. Every 5 s the log has a line with the frames
+   per second, the headset's rate, the displays missed, and the CPU and GPU time a frame.
 2. `xrBeginFrame`, then `xrLocateViews`: where each eye will be at that display time, and its field of view. This
    has to come first: the world is drawn from those eye positions.
 3. A **swapchain** image is acquired per layer. A swapchain is a small ring of images (three here) owned by the
@@ -125,6 +129,12 @@ How it is drawn, without touching the window or the saved layout:
 The mouse still moves over the window's layout: its pointer is drawn on whichever part it is over.
 
 ### The world in stereo
+
+Each eye draws the world at the size the headset asks for, times Settings' **VR Resolution** (Upscaling page,
+100 % by default). The UI is not part of those images (it goes to its own layers, below), so text stays as sharp at
+50 % as at 100 %; only the world gets softer, for about a quarter of its GPU cost. The runtime scales the smaller image
+up to the lenses. A runtime that needs a big recommended size for its own layers to look sharp (Monado's scale
+percentage) can keep it, with the world drawn smaller.
 
 `render/stereo.rs` makes each eye's camera from two things: the game's camera (where it is, and which way it faces
 on the level) and the head (how it moved and turned since VR began). The game camera's pitch is left out: in a
