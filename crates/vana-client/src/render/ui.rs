@@ -1016,18 +1016,24 @@ struct VOut { @builtin(position) clip: vec4<f32>, @location(0) uv: vec2<f32>, @l
 }
 "#;
 
-pub struct UiRenderer {
+/// A batch's GPU side: uploads land at the next submit, so each batch drawn in one submit has its own.
+struct Slot {
     /// One vertex buffer kept across frames; written only when the batch changed.
     vertices: Option<(wgpu::Buffer, u64)>,
     uploaded: Vec<UiVertex>,
-    pipelines: HashMap<Blend, wgpu::RenderPipeline>,
-    texture_layout: wgpu::BindGroupLayout,
-    sampler: wgpu::Sampler,
     uniforms: wgpu::Buffer,
-    globals_layout: wgpu::BindGroupLayout,
     globals: wgpu::BindGroup,
     /// The depth `globals` binds.
     globals_depth: wgpu::TextureView,
+}
+
+pub struct UiRenderer {
+    /// The window's batch (0), and (VR) each eye's (1, 2); taken out while one draws.
+    slots: [Option<Slot>; 3],
+    pipelines: HashMap<Blend, wgpu::RenderPipeline>,
+    texture_layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    globals_layout: wgpu::BindGroupLayout,
     /// Bound when no scene depth is given (nothing is depth tested then).
     no_depth: wgpu::TextureView,
     textures: HashMap<String, wgpu::BindGroup>,
@@ -1128,14 +1134,8 @@ impl UiRenderer {
             });
             pipelines.insert(blend, p);
         }
-        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("ui uniforms"),
-            size: 32,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
         let no_depth = super::depth_view(device, 1, 1);
-        let globals = Self::globals_group(device, &globals_layout, &uniforms, &no_depth);
+        let main = Some(Self::slot(device, &globals_layout, &no_depth));
         // Sprite draws set ADDRESSU/V = WRAP (FUN_1011b290); frame pieces tile 1:1.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -1146,20 +1146,27 @@ impl UiRenderer {
         });
         let white = Self::bind(gpu, &texture_layout, &sampler, 1, 1, &[255; 4]);
         Self {
-            vertices: None,
-            uploaded: Vec::new(),
+            slots: [main, None, None],
             pipelines,
             texture_layout,
             sampler,
-            uniforms,
             globals_layout,
-            globals,
-            globals_depth: no_depth.clone(),
             no_depth,
             textures: HashMap::new(),
             white,
             fade: 1.0,
         }
+    }
+
+    fn slot(device: &wgpu::Device, layout: &wgpu::BindGroupLayout, no_depth: &wgpu::TextureView) -> Slot {
+        let uniforms = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("ui uniforms"),
+            size: 32,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let globals = Self::globals_group(device, layout, &uniforms, no_depth);
+        Slot { vertices: None, uploaded: Vec::new(), uniforms, globals, globals_depth: no_depth.clone() }
     }
 
     fn globals_group(
@@ -1181,9 +1188,15 @@ impl UiRenderer {
     /// The scene depth that depth-tested quads (name plates) are tested against this frame; None = none.
     pub fn set_scene_depth(&mut self, gpu: &Gpu, depth: Option<&wgpu::TextureView>) {
         let depth = depth.unwrap_or(&self.no_depth);
-        if *depth != self.globals_depth {
-            self.globals = Self::globals_group(&gpu.device, &self.globals_layout, &self.uniforms, depth);
-            self.globals_depth = depth.clone();
+        if let Some(slot) = self.slots[0].as_mut() {
+            Self::slot_depth(slot, gpu, &self.globals_layout, depth);
+        }
+    }
+
+    fn slot_depth(slot: &mut Slot, gpu: &Gpu, layout: &wgpu::BindGroupLayout, depth: &wgpu::TextureView) {
+        if *depth != slot.globals_depth {
+            slot.globals = Self::globals_group(&gpu.device, layout, &slot.uniforms, depth);
+            slot.globals_depth = depth.clone();
         }
     }
 
@@ -1273,10 +1286,48 @@ impl UiRenderer {
         clear: Option<wgpu::Color>,
         batch: &UiBatch,
     ) {
+        let end = batch.top.unwrap_or(batch.runs.len()).min(batch.runs.len());
+        let mut slot =
+            self.slots[0].take().unwrap_or_else(|| Self::slot(&gpu.device, &self.globals_layout, &self.no_depth));
+        self.render_slot(&mut slot, gpu, encoder, target, layout, size, clear, batch, ..end);
+        self.slots[0] = Some(slot);
+    }
+
+    /// VR: eye `eye`'s batch (the marks over its actors) over its finished frame, tested against its depth.
+    pub fn render_eye(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        eye: usize,
+        target: (&wgpu::TextureView, &wgpu::TextureView),
+        layout: [u32; 2],
+        size: [u32; 2],
+        batch: &UiBatch,
+    ) {
+        let k = 1 + eye.min(1);
+        let mut slot =
+            self.slots[k].take().unwrap_or_else(|| Self::slot(&gpu.device, &self.globals_layout, &self.no_depth));
+        Self::slot_depth(&mut slot, gpu, &self.globals_layout, target.1);
+        self.render_slot(&mut slot, gpu, encoder, target.0, layout, size, None, batch, ..batch.runs.len());
+        self.slots[k] = Some(slot);
+    }
+
+    fn render_slot(
+        &self,
+        slot: &mut Slot,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        layout: [u32; 2],
+        size: [u32; 2],
+        clear: Option<wgpu::Color>,
+        batch: &UiBatch,
+        runs: std::ops::RangeTo<usize>,
+    ) {
         let [width, height] = size;
         let (kx, ky) = (width as f32 / layout[0].max(1) as f32, height as f32 / layout[1].max(1) as f32);
         gpu.queue.put(
-            &self.uniforms,
+            &slot.uniforms,
             0,
             bytemuck::cast_slice(&[
                 layout[0] as f32,
@@ -1291,7 +1342,7 @@ impl UiRenderer {
         );
         let bytes: &[u8] = bytemuck::cast_slice(&batch.vertices);
         if !bytes.is_empty() {
-            if self.vertices.as_ref().is_none_or(|(_, cap)| *cap < bytes.len() as u64) {
+            if slot.vertices.as_ref().is_none_or(|(_, cap)| *cap < bytes.len() as u64) {
                 let cap = (bytes.len() as u64).next_power_of_two().max(1 << 16);
                 let buf = gpu.device.create_buffer(&wgpu::BufferDescriptor {
                     label: Some("ui vertices"),
@@ -1299,18 +1350,18 @@ impl UiRenderer {
                     usage: wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST,
                     mapped_at_creation: false,
                 });
-                self.vertices = Some((buf, cap));
-                self.uploaded.clear();
+                slot.vertices = Some((buf, cap));
+                slot.uploaded.clear();
             }
-            if bytemuck::cast_slice::<UiVertex, u8>(&self.uploaded) != bytes
-                && let Some((buf, _)) = &self.vertices
+            if bytemuck::cast_slice::<UiVertex, u8>(&slot.uploaded) != bytes
+                && let Some((buf, _)) = &slot.vertices
             {
                 gpu.queue.put(buf, 0, bytes);
-                self.uploaded.clear();
-                self.uploaded.extend_from_slice(&batch.vertices);
+                slot.uploaded.clear();
+                slot.uploaded.extend_from_slice(&batch.vertices);
             }
         }
-        let vb = (!bytes.is_empty()).then(|| self.vertices.as_ref().map(|(b, _)| b)).flatten();
+        let vb = (!bytes.is_empty()).then(|| slot.vertices.as_ref().map(|(b, _)| b)).flatten();
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
@@ -1328,15 +1379,9 @@ impl UiRenderer {
             multiview_mask: None,
         });
         let Some(vb) = vb else { return };
-        pass.set_bind_group(0, &self.globals, &[]);
+        pass.set_bind_group(0, &slot.globals, &[]);
         pass.set_vertex_buffer(0, vb.slice(..bytes.len() as u64));
-        self.draw_runs(
-            &mut pass,
-            &batch.runs[..batch.top.unwrap_or(batch.runs.len()).min(batch.runs.len())],
-            kx,
-            ky,
-            size,
-        );
+        self.draw_runs(&mut pass, &batch.runs[runs], kx, ky, size);
     }
 
     /// The batch's top runs (the mouse cursor) over what is drawn since [`UiRenderer::render`], from the vertices it
@@ -1350,7 +1395,8 @@ impl UiRenderer {
         batch: &UiBatch,
     ) {
         let Some(top) = batch.top.filter(|&t| t < batch.runs.len()) else { return };
-        let Some((vb, _)) = self.vertices.as_ref() else { return };
+        let Some(main) = self.slots[0].as_ref() else { return };
+        let Some((vb, _)) = main.vertices.as_ref() else { return };
         let (kx, ky) = (size[0] as f32 / layout[0].max(1) as f32, size[1] as f32 / layout[1].max(1) as f32);
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("ui top"),
@@ -1365,7 +1411,7 @@ impl UiRenderer {
             occlusion_query_set: None,
             multiview_mask: None,
         });
-        pass.set_bind_group(0, &self.globals, &[]);
+        pass.set_bind_group(0, &main.globals, &[]);
         pass.set_vertex_buffer(0, vb.slice(..(batch.vertices.len() * std::mem::size_of::<UiVertex>()) as u64));
         self.draw_runs(&mut pass, &batch.runs[top..], kx, ky, size);
     }

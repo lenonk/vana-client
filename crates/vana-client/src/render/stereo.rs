@@ -78,6 +78,17 @@ pub fn cameras(v: &Views, game: &Camera) -> Cameras {
     }
 }
 
+/// How much larger the marks over actors (name plates, target cursors) look in the headset than on the screen,
+/// beside the world: a headset shows fewer pixels to a degree, and small text needs more of them.
+pub const MARK_SCALE: f32 = 1.5;
+
+/// The UI pixels of an eye's canvas for the marks over actors: as many to a unit of view tangent as the flat UI
+/// (`layout`, seen through the game camera's `game_fov`) has, over the eye's tangent span, divided by MARK_SCALE.
+pub fn mark_canvas(layout: [u32; 2], game_fov: f32, eye_fov: f32, eye_aspect: f32) -> [u32; 2] {
+    let h = layout[1] as f32 * (eye_fov / 2.0).tan() / (game_fov / 2.0).tan().max(1e-3) / MARK_SCALE;
+    [(h * eye_aspect).round().max(1.0) as u32, h.round().max(1.0) as u32]
+}
+
 /// Each eye's scene targets and finished frame, the UI's layer, and the window's mirror of the left eye.
 pub struct Targets {
     format: wgpu::TextureFormat,
@@ -144,6 +155,12 @@ impl Targets {
         }
         let view = self.frames[eye].as_ref().unwrap().create_view(&Default::default());
         self.scale[eye].blit(gpu, encoder, &view, size, gamma, None, smaa, grading, None);
+    }
+
+    /// Eye `eye`'s finished frame to draw over, and its size.
+    pub fn frame_view(&self, eye: usize) -> Option<(wgpu::TextureView, [u32; 2])> {
+        let f = self.frames[eye].as_ref()?;
+        Some((f.create_view(&Default::default()), [f.width(), f.height()]))
     }
 
     pub fn frames(&self) -> Option<[&wgpu::Texture; 2]> {
@@ -233,6 +250,17 @@ mod tests {
         assert!((top_edge.y - 1.0).abs() < 1e-4, "{top_edge}");
         // The head holds both eyes' frustums.
         assert!((c.head.0.eye - Vec3::ZERO).length() < 1e-5);
+    }
+
+    #[test]
+    fn marks_keep_their_share_of_the_view_tangent() {
+        // A 1080-line UI through a 60 degree camera: an eye seeing twice the tangent gets twice the lines (less the
+        // mark scale), at the eye's shape.
+        let fov = 60f32.to_radians();
+        let eye = 2.0 * ((fov / 2.0).tan() * 2.0).atan();
+        let c = mark_canvas([1920, 1080], fov, eye, 0.9);
+        assert_eq!(c[1], (2160.0 / MARK_SCALE).round() as u32);
+        assert_eq!(c[0], (2160.0 / MARK_SCALE * 0.9).round() as u32);
     }
 
     #[test]

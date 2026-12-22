@@ -109,9 +109,27 @@ cutscene's crossfade (op 0x10) fades out a snapshot of the shot before the cut, 
 the frame before. Each eye keeps its own copies (`screen_fx_right`, swapped in while the right eye draws), or the
 right eye would show the left eye's picture, which reads as one eye not fading.
 
-Not yet in VR: the name plates (they are drawn by the 2D UI where the flat camera would see them, so they are
-left out until they go into the world as objects), the upscaler, 3D LCD Mode, and the occlusion test that hides
-actors behind walls (its test boxes are made from one camera).
+### Marks over actors
+
+The name plates, the target cursors and layout mode's cursor are 2D pictures placed where a world point lands on
+the screen. On a flat screen that is one projection; in a headset each eye needs its own, or the mark floats at
+the depth of the UI panel instead of the actor's. So while the world draws in stereo the HUD only records them
+(`EyeMarks` in client/mod.rs: plates on or off, each cursor's world point), and after the eyes are drawn each eye
+gets a small UI batch of its own, projected through its camera and drawn over its finished frame, tested against
+its depth (so a wall in front still hides a plate). The batch is built once the frame's head pose is known: built
+earlier, with the last frame's pose, the marks would swim against the world as the head turns.
+
+An eye's batch uses a canvas of UI pixels sized so a mark covers the same share of the view as on the screen, made
+`MARK_SCALE` (1.5) times larger, since a headset has fewer pixels to a degree (`stereo::mark_canvas`). Damage
+numbers need none of this: they are effects, drawn in the world already.
+
+The mouse pointer is the game's sprite on the UI layer, drawn in VR even when the hardware mouse is on (the
+headset cannot show the system's arrow). Clicks still land where the flat camera would put them, not where the eye
+sees the world; pointing into the world in VR is for the controllers.
+
+Not yet in VR: the modern UI's own target arrows (both UIs show the retail arrow), what the Lua mods draw at world
+points, the upscaler, 3D LCD Mode, and the occlusion test that hides actors behind walls (its test boxes are made
+from one camera).
 
 ### The screen's sharpness
 
@@ -162,6 +180,7 @@ running for the real headset.
 
 ## What comes next
 
-- **Polish (phase 2).** Name plates and damage numbers as objects in the world, controller bindings, comfort
+- **Polish (phase 2).** The HUD redone for a headset (menus that open in front of you, the glanced-at windows
+  on a panel that follows the body lazily), controller bindings and a pointer that reaches into the world, comfort
   settings (screen shake, flashes, forced camera moves), the upscaler's history per eye.
 - A Settings row for VR, and Windows (the code builds there; the OpenXR loader DLL would ship with the client).

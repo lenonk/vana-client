@@ -2445,7 +2445,8 @@ fn self_plate(world: &World) -> plate::Plate {
     }
 }
 
-fn name_plates(gu: &mut GameUi, world: &World, sw: f32, sh: f32, view_proj: glam::Mat4) {
+/// `size_wh`: the width and height plate sizes are a share of (the screen's; VR: the flat UI's, not the eye's).
+fn name_plates(gu: &mut GameUi, world: &World, sw: f32, sh: f32, size_wh: [f32; 2], view_proj: glam::Mat4) {
     let project = |p: Vec3| -> Option<(f32, f32, [f32; 2], f32)> {
         let clip = view_proj * p.extend(1.0);
         let s = plate_scale(clip.w)?;
@@ -2455,7 +2456,7 @@ fn name_plates(gu: &mut GameUi, world: &World, sw: f32, sh: f32, view_proj: glam
         (x.abs() <= sw + 100.0 && y.abs() <= sh + 100.0).then_some((
             x,
             y,
-            [sw * 0.00234375 * s, sh * 0.00234375 * s],
+            [size_wh[0] * 0.00234375 * s, size_wh[1] * 0.00234375 * s],
             ndc.z,
         ))
     };
@@ -2577,8 +2578,41 @@ fn name_plates(gu: &mut GameUi, world: &World, sw: f32, sh: f32, view_proj: glam
 
 /// Where the target cursor points (FUN_10153470 -> vtable +0x27c, FUN_100ce6d0): attach point 2 like the name
 /// plate (+0x8a6 = +0x8a7 = 2), projected and truncated; the plate hangs below the same point.
-fn target_point(world: &World, id: u32, sw: f32, sh: f32, view_proj: glam::Mat4) -> Option<(f32, f32)> {
-    project(anchor_point(world, id, 0)?, sw, sh, view_proj)
+fn target_point(world: &World, id: u32) -> Option<Vec3> {
+    anchor_point(world, id, 0)
+}
+
+/// The target cursor's frame: 6 frames of 4 ticks from the target's pick.
+fn pointer_frame(gu: &GameUi, world: &World) -> usize {
+    (world.target_since.elapsed().as_secs_f32() * 60.0 / 4.0) as usize % gu.lib_len("anc     anc_l").max(1)
+}
+
+/// VR: what each eye draws over its actors, recorded by the HUD (which draws none of it then): the name plates,
+/// the target cursors (world point, pixels up or down, kind, tint) and layout mode's cursor.
+#[derive(Default)]
+struct EyeMarks {
+    plates: bool,
+    pointers: Vec<(Vec3, f32, u8, u32)>,
+    layout_cursor: bool,
+}
+
+/// VR: one eye's marks, projected through its camera onto a canvas of `canvas` UI pixels; plates take their size
+/// from the flat UI's `layout`.
+fn draw_eye_marks(gu: &mut GameUi, world: &World, canvas: [f32; 2], layout: [f32; 2], view_proj: glam::Mat4) {
+    let [sw, sh] = canvas;
+    let marks = &world.eye_marks;
+    if marks.plates {
+        name_plates(gu, world, sw, sh, layout, view_proj);
+    }
+    if marks.layout_cursor {
+        layout::draw_cursor(gu, world, sw, sh, view_proj);
+    }
+    let frame = pointer_frame(gu, world);
+    for &(p, dy, _, tint) in &marks.pointers {
+        if let Some((x, y)) = project(p, sw, sh, view_proj) {
+            gu.sprite("anc     anc_l", frame, x.round(), (y + dy).round(), tint);
+        }
+    }
 }
 
 /// A world point on screen, truncated to whole pixels; None behind the eye.
@@ -2757,6 +2791,7 @@ fn world_hud(
     world.fe_menu = gu.layout(celestite::MAIN).is_some();
     let taken = scrollbar::frame(gu, world, input);
     let input = taken.as_ref().unwrap_or(input);
+    world.eye_marks = EyeMarks::default();
     // A middle click is this frame's only: one made while the HUD is down (downloading, hidden) is dropped.
     let middle = std::mem::take(&mut world.middle_click);
     // FUN_1022eca0: keytops3 165 + (n >> 2) % 5 at (W - 234, H - 48 + 8 - min(2n, 8)), y scale min(n / 4, 1), n
@@ -4371,8 +4406,13 @@ fn world_hud(
     }
     gu.clear();
     gu.modern_skin(world.modern);
+    // VR: the plates and cursors go into each eye (draw_eye_marks), at their actors' depth.
+    let eyes = world.vr_eyes;
     if !world.lua.hides("plates") {
-        name_plates(gu, world, sw, sh, view_proj);
+        world.eye_marks.plates = true;
+        if !eyes {
+            name_plates(gu, world, sw, sh, [sw, sh], view_proj);
+        }
     }
     // FUN_101630e0, first in the UI pass: over the plates (the scene's), under every window.
     credits::draw(gu, world, sw, sh);
@@ -4450,31 +4490,43 @@ fn world_hud(
     // In a prompt (FUN_101501a0 with +0xc4 set) the saved target keeps it and the pick gets a second one 10 px up,
     // tinted by range (FUN_10150610), and flashes (+0x88 |= 0x600) unless red.
     // The modern layer draws the pack's pointers where these go.
-    let frame = (world.target_since.elapsed().as_secs_f32() * 60.0 / 4.0) as usize % gu.lib_len("anc     anc_l").max(1);
-    let mut pointers = Vec::new();
+    let frame = pointer_frame(gu, world);
+    let mut marks = Vec::new();
     if let Some(p) = world.prompt.as_ref() {
-        if let Some((x, y)) = p.saved.and_then(|t| target_point(world, t, sw, sh, view_proj)) {
-            pointers.push((x, y, 1u8, 0xe080_8080u32));
+        if let Some(at) = p.saved.and_then(|t| target_point(world, t)) {
+            marks.push((at, 0.0, 1u8, 0xe080_8080u32));
         }
         if let Some(t) = world.target {
             let tint = target::range_tint(world, t);
             // FUN_10159d40: with the ground-position cursor moved, the pick's arrow stands over it, 0.5 up.
             let at = match target::ground_cursor(world) {
-                Some(c) => project(c - Vec3::new(0.0, 0.5, 0.0), sw, sh, view_proj),
-                None => target_point(world, t, sw, sh, view_proj),
+                Some(c) => Some(c - Vec3::new(0.0, 0.5, 0.0)),
+                None => target_point(world, t),
             };
-            if let Some((x, y)) = at {
-                pointers.push((x, y - 10.0, 2, tint));
+            if let Some(at) = at {
+                marks.push((at, -10.0, 2, tint));
             }
         }
     }
-    layout::draw_cursor(gu, world, sw, sh, view_proj);
+    world.eye_marks.layout_cursor = true;
+    if !eyes {
+        layout::draw_cursor(gu, world, sw, sh, view_proj);
+    }
     if let (Some(t), true, None) = (world.target, target_up, world.prompt.as_ref())
-        && let Some((x, y)) = target_point(world, t, sw, sh, view_proj)
+        && let Some(at) = target_point(world, t)
     {
-        pointers.push((x, y, 0, 0xe080_8080));
+        marks.push((at, 0.0, 0, 0xe080_8080));
     }
     world.modern_pointers.clear();
+    let pointers: Vec<(f32, f32, u8, u32)> = if eyes {
+        world.eye_marks.pointers = marks;
+        Vec::new()
+    } else {
+        marks
+            .into_iter()
+            .filter_map(|(p, dy, kind, tint)| project(p, sw, sh, view_proj).map(|(x, y)| (x, y + dy, kind, tint)))
+            .collect()
+    };
     for (x, y, kind, tint) in pointers {
         if world.modern {
             world.modern_pointers.push((x / sw.max(1.0), y / sh.max(1.0), kind, tint));
@@ -5511,8 +5563,9 @@ fn world_hud(
     // retail freezes).
     if event::cinema(world) {
         gu.clear();
-        if !world.lua.hides("plates") {
-            name_plates(gu, world, sw, sh, view_proj);
+        world.eye_marks = EyeMarks { plates: !world.lua.hides("plates"), ..EyeMarks::default() };
+        if world.eye_marks.plates && !world.vr_eyes {
+            name_plates(gu, world, sw, sh, [sw, sh], view_proj);
         }
         // The credits roll is drawn before the windows (FUN_1015f6a0), so cinema mode keeps it.
         credits::draw(gu, world, sw, sh);
@@ -8449,6 +8502,9 @@ struct World {
     /// Where retail's target cursors (anc_l) go this frame, for the modern layer's: screen fractions, the kind (0
     /// the target, 1 a prompt's saved target, 2 its pick) and the pick's range tint.
     modern_pointers: Vec<(f32, f32, u8, u32)>,
+    /// VR: the world drew in stereo last frame, and what the eyes draw over their actors this frame.
+    vr_eyes: bool,
+    eye_marks: EyeMarks,
     /// An actor a right click on the world asked the modern layer's menu for (modern/ctxmenu.rs).
     actor_menu: Option<u32>,
     /// The game UI's layout size this frame (the modern layer turns its rects into screen fractions).
@@ -11178,6 +11234,8 @@ impl App {
                             party_hp_max: HashMap::new(),
                             own_hp_max: None,
                             modern_pointers: Vec::new(),
+                            vr_eyes: false,
+                            eye_marks: EyeMarks::default(),
                             actor_menu: None,
                             ui_wh: (1.0, 1.0),
                             confirm: None,
@@ -19479,6 +19537,7 @@ impl App {
             motion,
             views,
             stereo_drawn: false,
+            eye_cams: None,
         }
     }
 
@@ -19676,11 +19735,8 @@ impl App {
             Phase::World(w) => ((1.0 - w.fade) * w.screen.ui_level(), 0.0),
             _ => (self.lobby_fade.ui, self.lobby_fade.scene),
         };
-        // VR: the window shows the left eye (the headset has both).
+        // VR: the window shows the left eye once its marks are on it (redraw).
         if g.stereo_drawn {
-            if let Some(t) = &self.stereo {
-                t.mirror(&gfx.gpu, encoder, &view, size);
-            }
             return (ui_level, scene_level);
         }
         if !matches!(self.phase, Phase::World(_)) && g.drew_world && scene_level < 0.995 {
@@ -19788,7 +19844,8 @@ impl App {
             if let Some(pw) = &mut self.ptr_warp {
                 pw.step(dt);
             }
-            if self.cfg.tool("0021") == 0
+            // VR: the headset cannot show the system's arrow, so the sprite stands in for a hardware mouse too.
+            if (self.cfg.tool("0021") == 0 || g.stereo_drawn)
                 && self.cursor_in
                 && let Some((x, y)) = self.last_cursor
             {
@@ -19808,6 +19865,22 @@ impl App {
             g.counts.ui_vertices = lu.vertex_count();
             // In VR the UI's layer floats apart from the eyes' scenes: nothing to test against.
             lu.scene_depth = (g.drew_world && !g.stereo_drawn).then(|| scene_depth.clone());
+            // VR: each eye's plates and cursors, through its camera (their images load with the render below).
+            lu.clear_eyes();
+            let mut canvases = None;
+            if g.stereo_drawn
+                && let (Phase::World(w), Some(eyes)) = (&self.phase, g.eye_cams)
+            {
+                let layout = self.cfg.ui_size(size);
+                let fov = w.last_camera.map_or(eyes[0].0.fov_y, |c| c.fov_y);
+                let c = eyes.map(|(cam, aspect)| crate::render::stereo::mark_canvas(layout, fov, cam.fov_y, aspect));
+                for (k, (cam, aspect)) in eyes.iter().enumerate() {
+                    let canvas = c[k].map(|v| v as f32);
+                    let vp = cam.view_proj(*aspect);
+                    lu.eye_marks(k, |gu| draw_eye_marks(gu, w, canvas, layout.map(|v| v as f32), vp));
+                }
+                canvases = Some(c);
+            }
             mark!("blit");
             perf::timed(
                 || "ui render".into(),
@@ -19825,6 +19898,13 @@ impl App {
                     )
                 },
             );
+            if let (Some(c), Some(t)) = (canvases, self.stereo.as_mut()) {
+                for (eye, canvas) in c.into_iter().enumerate() {
+                    let Some((frame, frame_size)) = t.frame_view(eye) else { continue };
+                    let (_, depth, _, _) = t.target(&gfx.gpu, eye, g.bg);
+                    lu.render_eye(&gfx.gpu, encoder, eye, (&frame, &depth), canvas, frame_size);
+                }
+            }
             mark!("game ui");
             g.drew_world = true;
         }
@@ -20148,6 +20228,7 @@ impl App {
         if let Some(v) = window_view {
             g.view = v;
             if let Some(t) = &self.stereo {
+                t.mirror(&gfx.gpu, &mut g.encoder, &g.view, size);
                 t.ui_over(&gfx.gpu, &mut g.encoder, &g.view);
             }
         }
@@ -20190,6 +20271,8 @@ struct FrameGpu {
     /// VR: the eyes this frame draws the world for, and whether it did (both eyes' frames are this frame's).
     views: Option<crate::render::stereo::Views>,
     stereo_drawn: bool,
+    /// VR: the eyes' cameras the world drew with (the plates and cursors are projected through them).
+    eye_cams: Option<[crate::render::stereo::View; 2]>,
 }
 
 /// What the world's frame uses of the app besides the world, borrowed beside it: its steps take the world and its
@@ -20224,6 +20307,8 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
     if let Some(c) = &stereo {
         (wf.camera, g.aspect) = c.head;
     }
+    w.vr_eyes = stereo.is_some();
+    g.eye_cams = stereo.as_ref().map(|c| c.eyes);
     if g.upscaling {
         wf.camera.jitter = g.jitter;
         g.frame_camera = Some(crate::render::upscale::FrameCamera { camera: wf.camera, aspect: g.aspect });

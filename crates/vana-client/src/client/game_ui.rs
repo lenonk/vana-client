@@ -342,6 +342,8 @@ pub struct GameUi {
     views: Vec<(String, wgpu::TextureView)>,
     /// What this frame draws, rebuilt by the UI code each frame.
     batch: UiBatch,
+    /// VR: what each eye draws over its finished frame (the marks over actors), rebuilt each frame.
+    eye_batches: [UiBatch; 2],
     /// The modern frame for the retail windows (made on first use; None inside when the pack has none).
     modern_frame: Option<Option<crate::render::ui::ModernFrame>>,
     /// The theme the modern skin is made from (config `modern_theme`), and the modern layer's read of it that it was
@@ -502,6 +504,7 @@ impl GameUi {
             scene_depth: None,
             views: Vec::new(),
             batch: UiBatch::default(),
+            eye_batches: Default::default(),
             modern_frame: None,
             skin_theme: crate::config::DEFAULT_THEME.into(),
             skin_read: 0,
@@ -2728,6 +2731,37 @@ impl GameUi {
         }
     }
 
+    /// VR: no eye draws anything over its frame until [`GameUi::eye_marks`] fills it.
+    pub fn clear_eyes(&mut self) {
+        self.eye_batches = Default::default();
+    }
+
+    /// VR: what `f` draws goes into eye `eye`'s batch, drawn over its frame by [`GameUi::render_eye`].
+    pub fn eye_marks(&mut self, eye: usize, f: impl FnOnce(&mut Self)) {
+        let mut b = UiBatch::default();
+        (b.modern, b.ttf) = (self.skin(), self.ttf_text);
+        std::mem::swap(&mut self.batch, &mut b);
+        f(self);
+        std::mem::swap(&mut self.batch, &mut b);
+        self.eye_batches[eye.min(1)] = b;
+    }
+
+    /// VR: eye `eye`'s batch over its finished frame (`target`: colour, and the scene depth plates test against);
+    /// after [`GameUi::render`], which loads the images.
+    pub fn render_eye(
+        &mut self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        eye: usize,
+        target: (&wgpu::TextureView, &wgpu::TextureView),
+        canvas: [u32; 2],
+        size: [u32; 2],
+    ) {
+        if let Some(r) = self.renderer.as_mut() {
+            r.render_eye(gpu, encoder, eye, target, canvas, size, &self.eye_batches[eye.min(1)]);
+        }
+    }
+
     /// Quads pushed from now on (the mouse cursor) are drawn by [`GameUi::render_top`], over the modern layer.
     pub fn start_top(&mut self) {
         self.batch.start_top();
@@ -2789,9 +2823,10 @@ impl GameUi {
                 }
             }
         }
-        let batch = &self.batch;
-        let (gone, kept): (Vec<String>, Vec<String>) =
-            std::mem::take(&mut self.stale).into_iter().partition(|n| !batch.uses(n));
+        let (batch, eyes) = (&self.batch, &self.eye_batches);
+        let (gone, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut self.stale)
+            .into_iter()
+            .partition(|n| !batch.uses(n) && !eyes.iter().any(|b| b.uses(n)));
         self.stale = kept;
         for name in gone {
             self.images.remove(&name);
