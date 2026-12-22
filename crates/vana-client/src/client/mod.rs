@@ -9186,6 +9186,10 @@ pub struct App {
     /// the camera), Some(false) only confined (X11: warped back after each move).
     look_grab: Option<bool>,
     grab_at: Option<(f64, f64)>,
+    /// VR: the mouse is kept in the window (or keeping it failed and was reported), and the pointer's state last
+    /// logged (in the window, shown, placed).
+    vr_confined: bool,
+    vr_ptr_logged: Option<(bool, bool, bool)>,
     /// A world click confirmed or opened a window: this frame's click is not the windows' (FUN_10123ea0).
     swallow_click: bool,
     /// The window size the last frame drew at (the mouse pick's projection).
@@ -9609,6 +9613,8 @@ impl App {
             look_travel: 0.0,
             last_pick: None,
             look_grab: None,
+            vr_confined: false,
+            vr_ptr_logged: None,
             grab_at: None,
             swallow_click: false,
             window_size: [1, 1],
@@ -15865,11 +15871,33 @@ impl App {
         self.mouse.visible = false;
     }
 
+    /// VR: the mouse kept in the window while the world is in the headset (the desktop is out of sight, and a pointer
+    /// gone to another monitor would click there); a look drag's grab takes over meanwhile.
+    fn vr_pointer(&mut self, gfx: &Gfx, stereo: bool) {
+        if self.look_grab.is_some() {
+            return;
+        }
+        // Not in a driven test run: its window takes the real mouse.
+        let want = stereo && gfx.window.has_focus() && !self.drive.driven();
+        if want == self.vr_confined {
+            return;
+        }
+        self.vr_confined = want;
+        if !want {
+            let _ = gfx.window.set_cursor_grab(winit::window::CursorGrabMode::None);
+        } else if let Err(e) = gfx.window.set_cursor_grab(winit::window::CursorGrabMode::Confined) {
+            log::warn!("VR: the mouse cannot be kept in the window: {e}");
+        } else {
+            log::info!("VR: the mouse is kept in the window");
+        }
+    }
+
     /// The last button up: the pointer free again where the drag began.
     fn release_pointer(&mut self) {
         if self.look_grab.take().is_none() {
             return;
         }
+        self.vr_confined = false;
         if let Some(g) = self.gfx.as_ref() {
             let _ = g.window.set_cursor_grab(winit::window::CursorGrabMode::None);
             if let Some(at) = self.grab_at {
@@ -19844,9 +19872,17 @@ impl App {
             if let Some(pw) = &mut self.ptr_warp {
                 pw.step(dt);
             }
-            // VR: the headset cannot show the system's arrow, so the sprite stands in for a hardware mouse too.
+            // VR: the headset cannot show the system's arrow, so the sprite stands in for a hardware mouse too, and
+            // stays where the mouse was last seen.
+            if g.stereo_drawn {
+                let state = (self.cursor_in, self.mouse.visible, self.last_cursor.is_some());
+                if self.vr_ptr_logged != Some(state) {
+                    log::info!("VR: pointer in the window {}, shown {}, placed {}", state.0, state.1, state.2);
+                    self.vr_ptr_logged = Some(state);
+                }
+            }
             if (self.cfg.tool("0021") == 0 || g.stereo_drawn)
-                && self.cursor_in
+                && (self.cursor_in || g.stereo_drawn)
                 && let Some((x, y)) = self.last_cursor
             {
                 // The sprite is in UI pixels: undo the UI stretch so sizes are in screen pixels. Auto grows only the
@@ -20216,6 +20252,7 @@ impl App {
         let views = self.xr_begin();
         let mut g = self.frame_targets(&gfx, frame, size, views);
         self.draw_world(&mut gfx, &mut g, dt);
+        self.vr_pointer(&gfx, g.stereo_drawn);
         self.draw_lobby_scenes(&gfx, &mut g, dt);
         let levels = self.finish_scene(&gfx, &mut g, size);
         // VR: the UI draws into its own layer (the headset shows it floating), then over the window as before.
