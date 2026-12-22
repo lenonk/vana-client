@@ -67,8 +67,11 @@ some things about our Vulkan setup, and the start-up order follows from that (`X
    a list of **composition layers** to show.
 
 The layer used now is a **quad layer**: a flat rectangle placed in space, which the runtime draws for both eyes.
-It sits in the **LOCAL reference space**, whose origin is where your head was when the session started, so the
-screen stays put when you move your head.
+It sits in the **LOCAL reference space**, a space fixed to the room, so the screen stays put when you move your
+head. Where LOCAL's origin is depends on the runtime (SteamVR puts it at its saved seated position, which can be far
+from your head), so the screen is placed from the head itself: on the first frame the head is tracked, the **VIEW
+space** (the head) is located in LOCAL, and the screen goes 2 m ahead of it at eye height, turned to face you. It is
+placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceSpaceChangePending`).
 
 Colour: the game's pixels are already gamma-encoded (as a monitor wants them). The swapchain is an sRGB format, so
 the runtime knows to decode them; the blit decodes then the sRGB target re-encodes, and the stored bytes are the

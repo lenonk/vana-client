@@ -17,7 +17,7 @@ use ash::vk::{self, Handle};
 use openxr as xr;
 use std::ffi::{CStr, CString, c_void};
 
-/// The screen's distance in front of where the head was when the session started, and its width, in metres.
+/// The screen's distance in front of the head (where it was when the screen was placed), and its width, in metres.
 const SCREEN_DISTANCE: f32 = 2.0;
 const SCREEN_WIDTH: f32 = 2.4;
 
@@ -134,6 +134,9 @@ impl Start {
         let space = session
             .create_reference_space(xr::ReferenceSpaceType::LOCAL, xr::Posef::IDENTITY)
             .context("creating the LOCAL space")?;
+        let view = session
+            .create_reference_space(xr::ReferenceSpaceType::VIEW, xr::Posef::IDENTITY)
+            .context("creating the VIEW space")?;
         let formats = session.enumerate_swapchain_formats().context("listing swapchain formats")?;
         let format = pick_format(&formats).with_context(|| format!("no usable swapchain format in {formats:?}"))?;
         log::info!("VR: session made; swapchain format {format:?}");
@@ -143,6 +146,8 @@ impl Start {
             waiter,
             stream,
             space,
+            view,
+            screen_pose: None,
             running: false,
             format,
             screen: None,
@@ -206,6 +211,8 @@ pub struct Xr {
     blit: Option<Blit>,
     frame: Option<Frame>,
     space: xr::Space,
+    /// The head (VIEW space), located in `space` to place the screen.
+    view: xr::Space,
     stream: xr::FrameStream<xr::Vulkan>,
     waiter: xr::FrameWaiter,
     session: xr::Session<xr::Vulkan>,
@@ -214,6 +221,9 @@ pub struct Xr {
     running: bool,
     format: wgpu::TextureFormat,
     events: xr::EventDataBuffer,
+    /// Where the screen is, in `space`: placed in front of the head on the first frame it can be, and again when the
+    /// runtime re-centres (SteamVR's Reset View).
+    screen_pose: Option<xr::Posef>,
 }
 
 impl Xr {
@@ -240,6 +250,7 @@ impl Xr {
                     }
                 }
                 xr::Event::InstanceLossPending(_) => bail!("the runtime is going away"),
+                xr::Event::ReferenceSpaceChangePending(_) => self.screen_pose = None,
                 _ => {}
             }
         }
@@ -261,6 +272,9 @@ impl Xr {
         let state = self.waiter.wait()?;
         self.stream.begin()?;
         self.frame = Some(Frame { state, drawn: false });
+        if self.screen_pose.is_none() {
+            self.screen_pose = self.place_screen(state.predicted_display_time);
+        }
         if !state.should_render || !src.usage().contains(wgpu::TextureUsages::COPY_SRC) {
             return Ok(());
         }
@@ -274,6 +288,20 @@ impl Xr {
             Err(e) => log::warn!("VR: no image this frame: {e:#}"),
         }
         Ok(())
+    }
+
+    /// The screen's pose: SCREEN_DISTANCE ahead of the head at `time`, at eye height, upright and turned to face it
+    /// (the head's yaw only, so a tilted head still gets a level screen). None while the head is not tracked.
+    fn place_screen(&self, time: xr::Time) -> Option<xr::Posef> {
+        let loc = self.view.locate(&self.space, time).ok()?;
+        let tracked = xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID;
+        if !loc.location_flags.contains(tracked) {
+            return None;
+        }
+        let (p, q) = (loc.pose.position, loc.pose.orientation);
+        let pose = screen_pose(glam::Vec3::new(p.x, p.y, p.z), glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
+        log::info!("VR: screen placed at {:?}", pose.position);
+        Some(pose)
     }
 
     fn draw(&mut self, gpu: &crate::render::Gpu, enc: &mut wgpu::CommandEncoder, src: &wgpu::Texture) -> Result<()> {
@@ -332,13 +360,27 @@ impl Xr {
                     extent: xr::Extent2Di { width: w as i32, height: h as i32 },
                 },
             ))
-            .pose(xr::Posef {
+            .pose(self.screen_pose.unwrap_or(xr::Posef {
                 orientation: xr::Quaternionf::IDENTITY,
                 position: xr::Vector3f { x: 0.0, y: 0.0, z: -SCREEN_DISTANCE },
-            })
+            }))
             .size(xr::Extent2Df { width: SCREEN_WIDTH, height: SCREEN_WIDTH * h as f32 / w as f32 });
         self.stream.end(frame.state.predicted_display_time, xr::EnvironmentBlendMode::OPAQUE, &[&quad])?;
         Ok(())
+    }
+}
+
+/// SCREEN_DISTANCE ahead of a head at `head` facing `facing`, level, facing back at it. A quad faces +Z in its own
+/// frame, so the head's yaw alone turns it towards the head.
+fn screen_pose(head: glam::Vec3, facing: glam::Quat) -> xr::Posef {
+    let ahead = facing * glam::Vec3::NEG_Z;
+    // Looking straight up or down: no yaw to take, so straight ahead along -Z.
+    let flat = glam::Vec3::new(ahead.x, 0.0, ahead.z).try_normalize().unwrap_or(glam::Vec3::NEG_Z);
+    let yaw = glam::Quat::from_rotation_y((-flat.x).atan2(-flat.z));
+    let at = head + flat * SCREEN_DISTANCE;
+    xr::Posef {
+        orientation: xr::Quaternionf { x: yaw.x, y: yaw.y, z: yaw.z, w: yaw.w },
+        position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
     }
 }
 
@@ -560,6 +602,22 @@ mod tests {
     fn runtime_extension_list_splits_on_spaces() {
         let exts = ext_list(" VK_KHR_surface  VK_KHR_external_memory_capabilities ");
         assert_eq!(exts, [c"VK_KHR_surface", c"VK_KHR_external_memory_capabilities"]);
+    }
+
+    #[test]
+    fn screen_goes_ahead_of_the_head_at_eye_height() {
+        let head = glam::Vec3::new(0.3, 1.2, -0.5);
+        // Facing -Z, tilted down 30 degrees: straight ahead, level, at eye height.
+        let p = screen_pose(head, glam::Quat::from_rotation_x(-0.5));
+        let at = glam::Vec3::new(p.position.x, p.position.y, p.position.z);
+        assert!((at - (head + glam::Vec3::new(0.0, 0.0, -SCREEN_DISTANCE))).length() < 1e-5, "{at}");
+        // Turned 90 degrees left (facing -X): the screen is to the left, its front (+Z) towards the head.
+        let p = screen_pose(head, glam::Quat::from_rotation_y(std::f32::consts::FRAC_PI_2));
+        let at = glam::Vec3::new(p.position.x, p.position.y, p.position.z);
+        assert!((at - (head + glam::Vec3::new(-SCREEN_DISTANCE, 0.0, 0.0))).length() < 1e-5, "{at}");
+        let o = p.orientation;
+        let front = glam::Quat::from_xyzw(o.x, o.y, o.z, o.w) * glam::Vec3::Z;
+        assert!((front - glam::Vec3::X).length() < 1e-5, "{front}");
     }
 
     #[test]
