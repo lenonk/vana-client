@@ -54,6 +54,8 @@ mod sounddump;
 mod texpack;
 mod uishot;
 mod voice;
+#[cfg(any(target_os = "linux", windows))]
+mod xr;
 
 use anyhow::{Context, Result};
 use clap::{Parser, Subcommand};
@@ -94,6 +96,13 @@ enum CatalogueCmd {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Check VR without the game: opens an OpenXR session on the system's runtime and shows a test pattern on a
+    /// screen in front of the headset for a while.
+    #[cfg(any(target_os = "linux", windows))]
+    VrCheck {
+        #[arg(long, default_value_t = 20)]
+        seconds: u32,
+    },
     /// Install the game data from FFXIFullSetup_US.part1.exe (or an extracted copy).
     Install {
         source: PathBuf,
@@ -1698,6 +1707,8 @@ fn main() -> Result<()> {
         Cmd::CsShot { zone, file, scheduler, out_dir, steps, width, height } => {
             eventdump::cs_shot(zone, file, &scheduler, steps, &out_dir, width, height)
         }
+        #[cfg(any(target_os = "linux", windows))]
+        Cmd::VrCheck { seconds } => xr::check(seconds),
         Cmd::NpcShot { model, look, anim, frame, yaw, motions, out } => {
             npc_shot(model, look, &anim, frame, yaw, &motions, &out)
         }

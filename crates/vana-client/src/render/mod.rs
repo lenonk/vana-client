@@ -38,6 +38,13 @@ use wgpu::util::DeviceExt;
 
 pub const DEPTH_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
 
+/// What a VR runtime asks of the GPU (client/xr): its Vulkan physical device (a raw `VkPhysicalDevice`) and the device
+/// extensions it needs.
+pub struct XrDevice {
+    pub physical_device: u64,
+    pub device_exts: Vec<&'static std::ffi::CStr>,
+}
+
 pub struct Gpu {
     /// The instance the surface came from (held, never read).
     #[allow(dead_code)]
@@ -201,6 +208,20 @@ impl Gpu {
 
     /// The adapter named `preferred` when it can drive the surface; otherwise (or empty) the high-performance one.
     pub fn with_adapter(instance: wgpu::Instance, surface: Option<&wgpu::Surface>, preferred: &str) -> Result<Self> {
+        Self::open(instance, surface, preferred, None)
+    }
+
+    /// The GPU a VR runtime drives, with the device extensions it asks for (client/xr).
+    pub fn for_xr(instance: wgpu::Instance, surface: Option<&wgpu::Surface>, xr: &XrDevice) -> Result<Self> {
+        Self::open(instance, surface, "", Some(xr))
+    }
+
+    fn open(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface>,
+        preferred: &str,
+        xr: Option<&XrDevice>,
+    ) -> Result<Self> {
         // By name, WGPU_BACKEND's copy of the card first.
         let first = wgpu::Backends::from_env().unwrap_or(wgpu::Backends::all());
         let named = (!preferred.is_empty())
@@ -214,7 +235,12 @@ impl Gpu {
         if !preferred.is_empty() && named.is_none() {
             log::warn!("GPU {preferred:?} not found or can't drive the window; using the default");
         }
-        let first_pick = match named.or_else(|| preferred_backend(&instance, surface)) {
+        // VR: the runtime's own device, no other.
+        let for_xr = match xr {
+            Some(x) => Some(xr_adapter(&instance, x).context("the VR runtime's GPU is not among wgpu's adapters")?),
+            None => None,
+        };
+        let first_pick = match for_xr.or(named).or_else(|| preferred_backend(&instance, surface)) {
             Some(a) => a,
             None => pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::HighPerformance,
@@ -228,7 +254,11 @@ impl Gpu {
         // the window has enough (another backend of the card, a second GPU), that one runs. FFXI_LOW_LIMITS and
         // headless tools keep the first pick.
         let enough = |a: &wgpu::Adapter| short_limits(&wanted_limits(&adapter_limits(a))).is_empty();
-        let adapter = if surface.is_some() && std::env::var_os("FFXI_LOW_LIMITS").is_none() && !enough(&first_pick) {
+        let adapter = if xr.is_none()
+            && surface.is_some()
+            && std::env::var_os("FFXI_LOW_LIMITS").is_none()
+            && !enough(&first_pick)
+        {
             let other = pollster::block_on(instance.enumerate_adapters(wgpu::Backends::all()))
                 .into_iter()
                 .filter(|a| surface.is_none_or(|s| a.is_surface_supported(s)) && enough(a))
@@ -300,9 +330,12 @@ impl Gpu {
             anyhow::bail!("{} ({:?}) can't run the client: {}", info.name, info.backend, short.join("; "));
         }
         let desc = wgpu::DeviceDescriptor { required_features, required_limits, ..Default::default() };
-        let (device, queue) = match neural_device(&adapter, &desc) {
-            Some(made) => made,
-            None => pollster::block_on(adapter.request_device(&desc))?,
+        let (device, queue) = match xr {
+            Some(x) => xr_device(&adapter, &desc, x)?,
+            None => match neural_device(&adapter, &desc) {
+                Some(made) => made,
+                None => pollster::block_on(adapter.request_device(&desc))?,
+            },
         };
         let pipes = std::sync::Arc::new(PipeCache {
             device: device.clone(),
@@ -5398,6 +5431,59 @@ impl ZoneRenderer {
                 None => pass.draw_indexed(d.first_index..d.first_index + d.index_count, d.base_vertex, range),
             }
         }
+    }
+}
+
+/// The Vulkan adapter whose physical device is the VR runtime's.
+fn xr_adapter(instance: &wgpu::Instance, xr: &XrDevice) -> Option<wgpu::Adapter> {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        use ash::vk::Handle;
+        pollster::block_on(instance.enumerate_adapters(wgpu::Backends::VULKAN)).into_iter().find(|a| {
+            // Safety: only the physical device's handle is read.
+            unsafe { a.as_hal::<wgpu::hal::api::Vulkan>() }
+                .is_some_and(|h| h.raw_physical_device().as_raw() == xr.physical_device)
+        })
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (instance, xr);
+        None
+    }
+}
+
+/// The device for VR: the usual one, with the runtime's device extensions.
+fn xr_device(
+    adapter: &wgpu::Adapter,
+    desc: &wgpu::DeviceDescriptor,
+    xr: &XrDevice,
+) -> Result<(wgpu::Device, wgpu::Queue)> {
+    #[cfg(any(target_os = "linux", windows))]
+    {
+        use wgpu::hal::api::Vulkan;
+        // Safety: the hal adapter is only opened; wgpu takes the device back below.
+        let hal = unsafe { adapter.as_hal::<Vulkan>() }.context("not a Vulkan adapter")?;
+        let exts = xr.device_exts.clone();
+        let callback: Box<wgpu::hal::vulkan::CreateDeviceCallback<'_>> = Box::new(move |args| {
+            for e in exts {
+                if !args.extensions.contains(&e) {
+                    args.extensions.push(e);
+                }
+            }
+        });
+        // Safety: the callback only adds the extensions the runtime named for this device.
+        let open = unsafe {
+            hal.open_with_callback(desc.required_features, &desc.required_limits, &desc.memory_hints, Some(callback))
+        }
+        .map_err(|e| anyhow::anyhow!("vkCreateDevice for VR: {e}"))?;
+        drop(hal);
+        // Safety: `open` came from this adapter's hal adapter with these features.
+        Ok(unsafe { adapter.create_device_from_hal(open, desc) }?)
+    }
+    #[cfg(not(any(target_os = "linux", windows)))]
+    {
+        let _ = (adapter, desc, xr);
+        anyhow::bail!("VR needs Vulkan")
     }
 }
 

@@ -9040,13 +9040,15 @@ impl Phase {
 }
 
 struct Gfx {
+    /// First: its clipboard holds the Wayland connection by a raw pointer, so it goes while the window still keeps
+    /// the connection open.
+    egui_state: egui_winit::State,
     window: Arc<Window>,
     gpu: Gpu,
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     depth: wgpu::TextureView,
     egui_ctx: egui::Context,
-    egui_state: egui_winit::State,
     egui_renderer: egui_wgpu::Renderer,
 }
 
@@ -9092,6 +9094,9 @@ pub struct App {
     drive: Drive,
     /// The chat line's history between logins (FSTEXTINPUT lives for the whole run).
     line_hist: linehist::LineHistory,
+    /// The VR session (client/xr; config `vr`). Before `gfx`: it goes before the device it was made on.
+    #[cfg(any(target_os = "linux", windows))]
+    xr: Option<crate::xr::Xr>,
     gfx: Option<Gfx>,
     phase: Phase,
     status: String,
@@ -9519,6 +9524,8 @@ impl App {
             applied_volumes: None,
             drive,
             line_hist: linehist::LineHistory::default(),
+            #[cfg(any(target_os = "linux", windows))]
+            xr: None,
             gfx: None,
             phase,
             status: String::new(),
@@ -18488,7 +18495,9 @@ impl App {
                 );
                 (buf, path)
             });
+            self.xr_before_submit(&gfx.gpu, &mut encoder, &frame.texture);
             gfx.gpu.queue.submit([encoder.finish()]);
+            self.xr_after_submit();
             if let Some((buf, path)) = capture {
                 match save_capture(&gfx.gpu, &buf, size, row, gfx.config.format, &path, None, None) {
                     Err(e) => log::error!("screenshot failed: {e:#}"),
@@ -19932,7 +19941,9 @@ impl App {
         if let Some(t) = gpu_time.as_mut() {
             t.finish(&mut encoder);
         }
+        self.xr_before_submit(&gfx.gpu, &mut encoder, &frame.texture);
         perf::timed(|| "submit".into(), || gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()])));
+        self.xr_after_submit();
         if let Some(t) = gpu_time.as_mut() {
             t.after_submit();
         }
@@ -20008,6 +20019,31 @@ impl App {
             gfx.window.request_redraw();
         }
         self.gfx = Some(gfx);
+    }
+
+    /// VR (client/xr): waits for the runtime's frame and records the window's frame onto the headset's screen. A
+    /// failure ends VR; the window goes on.
+    fn xr_before_submit(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, frame: &wgpu::Texture) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(xr) = self.xr.as_mut()
+            && let Err(e) = xr.before_submit(gpu, encoder, frame)
+        {
+            log::warn!("VR stopped: {e:#}");
+            self.xr = None;
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let _ = (gpu, encoder, frame);
+    }
+
+    /// VR, after the submit: the headset's frame ends.
+    fn xr_after_submit(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        if let Some(xr) = self.xr.as_mut()
+            && let Err(e) = xr.after_submit()
+        {
+            log::warn!("VR stopped: {e:#}");
+            self.xr = None;
+        }
     }
 
     fn redraw(&mut self) {
@@ -21845,6 +21881,8 @@ impl ApplicationHandler for App {
     #[cfg(target_os = "macos")]
     fn exiting(&mut self, _: &ActiveEventLoop) {
         gamepad_gc::shutdown();
+        #[cfg(any(target_os = "linux", windows))]
+        drop(self.xr.take());
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
@@ -21923,12 +21961,36 @@ impl ApplicationHandler for App {
         if let Some(m) = window.current_monitor() {
             crate::gamecfg::set_desktop(m.size().width, m.size().height);
         }
-        let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
-            event_loop.owned_display_handle(),
-        )));
-        let surface = instance.create_surface(window.clone()).expect("creating the surface");
-        self.gpus = crate::render::adapter_names(&instance, Some(&surface));
-        let gpu = Gpu::with_adapter(instance, Some(&surface), &self.cfg.gpu).expect("opening the GPU");
+        // VR: the instance and device are made the way the runtime asks; with no runtime or headset, the usual ones.
+        #[cfg(any(target_os = "linux", windows))]
+        let vr = crate::xr::wanted(self.cfg.vr)
+            .then(|| match xr_gpu(&window) {
+                Ok(v) => Some(v),
+                Err(e) => {
+                    log::warn!("VR unavailable: {e:#}");
+                    None
+                }
+            })
+            .flatten();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        let vr: Option<(wgpu::Surface<'static>, Gpu)> = None;
+        let (surface, gpu) = match vr {
+            #[cfg(any(target_os = "linux", windows))]
+            Some((surface, gpu, xr)) => {
+                self.gpus = crate::render::adapter_names(&gpu.instance, Some(&surface));
+                self.xr = Some(xr);
+                (surface, gpu)
+            }
+            _ => {
+                let instance = wgpu::Instance::new(wgpu::InstanceDescriptor::new_with_display_handle(Box::new(
+                    event_loop.owned_display_handle(),
+                )));
+                let surface = instance.create_surface(window.clone()).expect("creating the surface");
+                self.gpus = crate::render::adapter_names(&instance, Some(&surface));
+                let gpu = Gpu::with_adapter(instance, Some(&surface), &self.cfg.gpu).expect("opening the GPU");
+                (surface, gpu)
+            }
+        };
         let size = window.inner_size();
         // A low-spec GPU (GL / GLES, no BC textures, a software rasterizer) on a first start (no config file yet):
         // cheaper values than the defaults (Config::low_spec_defaults). An existing config is never rewritten, so an
@@ -22359,6 +22421,18 @@ fn fullscreen(
 
 /// Vsync when the limit is at or under the monitor's refresh rate; above it or unlimited, Mailbox, then
 /// Immediate, so FIFO does not hold the rate to the monitor.
+
+/// The surface and GPU made the way the VR runtime asks, and the session on them (client/xr).
+#[cfg(any(target_os = "linux", windows))]
+fn xr_gpu(window: &Arc<winit::window::Window>) -> anyhow::Result<(wgpu::Surface<'static>, Gpu, crate::xr::Xr)> {
+    let start = crate::xr::Start::new()?;
+    let instance = start.wgpu_instance()?;
+    let surface = instance.create_surface(window.clone())?;
+    let device = start.device(&instance)?;
+    let gpu = Gpu::for_xr(instance, Some(&surface), &device)?;
+    let xr = start.session(&gpu)?;
+    Ok((surface, gpu, xr))
+}
 fn present_mode(caps: &wgpu::SurfaceCapabilities, limit: u32, window: &Window) -> wgpu::PresentMode {
     let refresh =
         window.current_monitor().and_then(|m| m.refresh_rate_millihertz()).map_or(60.0, |mhz| mhz as f32 / 1000.0);

@@ -1,0 +1,94 @@
+# VR
+
+vana-client can show the game in a VR headset through [OpenXR](https://www.khronos.org/openxr/). It is not retail
+(FFXI never had VR) and it is off unless asked for. The code is in `crates/vana-client/src/xr/`.
+
+What works now (phase 0): the game's normal frame on a large screen floating 2 m in front of you. The world in stereo
+comes next (see "What comes next").
+
+## Trying it
+
+- Set `"vr": true` in the config, or run with `FFXI_VR=1` for one run. Either one is read at start-up.
+- Start your VR runtime's service first if it needs starting by hand (Monado's `monado-service`); SteamVR starts on
+  its own when the client asks for it.
+- The game window stays on the desktop as usual and takes the keyboard, mouse and gamepad. The headset shows the
+  same picture.
+- No runtime, no headset, or any failure: the log says `VR unavailable: ...` and the game runs on the desktop only.
+- `vana-client vr-check [--seconds N]` checks VR without the game: it opens a session and shows a test pattern
+  (red, green, blue and white checkered corners) for 20 s.
+
+## The pieces
+
+- **The headset** (here a PS VR2) is driven by a **runtime**: the program that tracks the headset, and composites
+  and distorts what apps hand it for the lenses. SteamVR and Monado are runtimes; so are WiVRn and Meta's.
+- **OpenXR** is the standard API between apps and runtimes. The client speaks only OpenXR, so it never knows or
+  cares which runtime is running: the same build works on SteamVR and on Monado.
+- **The OpenXR loader** (`libopenxr_loader.so.1`, the distribution's `openxr` package) is what the client loads. It
+  finds the system's active runtime from `~/.config/openxr/1/active_runtime.json` (a link to a runtime's manifest)
+  and forwards every call to it. `XR_RUNTIME_JSON=/path/to/manifest.json` overrides that for one process: that is
+  how a test run uses Monado while SteamVR stays the system's runtime. The client opens the loader at run time, so
+  a machine without it runs the game as before.
+
+## How the client starts VR
+
+The runtime has to share the GPU with us: it reads the images we draw straight out of our GPU memory. So it decides
+some things about our Vulkan setup, and the start-up order follows from that (`XR_KHR_vulkan_enable`):
+
+1. **OpenXR instance and system** (`Start::new`). The instance is our connection to the runtime; the "system" is the
+   headset. Here we also ask the runtime for the Vulkan **instance extensions** and **device extensions** it needs
+   (for example `VK_KHR_external_memory_fd`, which lets two processes share GPU memory).
+2. **Our Vulkan instance** (`Start::wgpu_instance`). Normally wgpu creates it on its own; for VR we have wgpu-hal
+   create it with the runtime's instance extensions added, then hand it to wgpu (`Instance::from_hal`).
+3. **The GPU** (`Start::device`, then `Gpu::for_xr` in render/mod.rs). The runtime says which physical GPU drives
+   the headset; we must use that one, so the adapter is picked by its `VkPhysicalDevice` rather than by name. The
+   device is opened with the runtime's device extensions added.
+4. **The session** (`Start::session`): our Vulkan instance, GPU, device and queue are handed to the runtime. From
+   then on the runtime moves the session through states, which it reports as events (`Xr::poll`):
+   - `IDLE` -> `READY`: we call `xrBeginSession` and start submitting frames.
+   - `SYNCHRONIZED` -> `VISIBLE` -> `FOCUSED`: our frames are being shown (`FOCUSED` also means we get input).
+   - `STOPPING`: we call `xrEndSession` and stop submitting (the headset went to sleep, for example).
+   - `EXITING` / `LOSS_PENDING`: the runtime is going away; the client drops VR and goes on on the desktop.
+
+## Each frame
+
+`App::finish_frame` (client/mod.rs) calls `Xr::before_submit` just before the frame's GPU submit and
+`Xr::after_submit` just after it:
+
+1. `xrWaitFrame` blocks until the runtime wants the next frame, and says when it will be on the lenses (the
+   predicted display time). This paces the loop to the headset's refresh rate (90 or 120 Hz).
+2. `xrBeginFrame`.
+3. A **swapchain** image is acquired. A swapchain is a small ring of images (three here) owned by the runtime: we
+   draw into one while it shows another. The images are the runtime's; we wrap each one as a wgpu texture
+   (`texture_from_raw`, `create_texture_from_hal`) without taking ownership.
+4. The game's frame is copied out of the window's texture (which can't be sampled), then drawn into the image by a
+   small render pass (`blit.wgsl`). A render pass, not a plain copy, because OpenXR wants the image back in the
+   "colour attachment" layout, which is how a render pass leaves it.
+5. The frame is submitted to the GPU, the image is released back to the runtime, and `xrEndFrame` hands the runtime
+   a list of **composition layers** to show.
+
+The layer used now is a **quad layer**: a flat rectangle placed in space, which the runtime draws for both eyes.
+It sits in the **LOCAL reference space**, whose origin is where your head was when the session started, so the
+screen stays put when you move your head.
+
+Colour: the game's pixels are already gamma-encoded (as a monitor wants them). The swapchain is an sRGB format, so
+the runtime knows to decode them; the blit decodes then the sRGB target re-encodes, and the stored bytes are the
+game's exactly.
+
+## Working without wearing the headset
+
+`scripts/vr/sim.sh` runs any command against a virtual headset: a Monado build's "remote" driver (no hardware is
+touched) with Monado's compositor drawing both eyes into a desktop window. `scripts/vr/shot.sh out.png` grabs that
+window. Only the command run through `sim.sh` sees Monado; the system's runtime is not changed.
+
+    MONADO_BUILD=/path/to/monado/build scripts/vr/sim.sh target/release/vana-client vr-check
+    MONADO_BUILD=/path/to/monado/build FFXI_VR=1 scripts/vr/sim.sh target/release/vana-client play
+
+## What comes next
+
+- **Stereo world (phase 1).** A projection layer instead of the quad: the scene drawn twice per frame, once per
+  eye, each from the eye's pose and field of view that `xrLocateViews` gives for the predicted display time. The
+  projection becomes off-axis (OpenXR gives four separate angles per eye), the head's movement drives the camera,
+  and the 2D UI moves onto a quad layer in front of you.
+- **Polish (phase 2).** Name plates and damage numbers as objects in the world, controller bindings, comfort
+  settings (screen shake, flashes, forced camera moves), the upscaler's history per eye.
+- A Settings row for VR, and Windows (the code builds there; the OpenXR loader DLL would ship with the client).

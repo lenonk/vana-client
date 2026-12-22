@@ -504,6 +504,8 @@ pub struct Config {
     pub monitor: String,
     /// The graphics adapter by name (empty = the high-performance one); read at start-up. Not retail.
     pub gpu: String,
+    /// VR through OpenXR (client/xr); read at start-up. Not retail.
+    pub vr: bool,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
     /// longer read (low_spec_defaults runs on a first start only), kept so those configs load. Not retail.
     pub software_gpu_seen: bool,
@@ -933,6 +935,7 @@ impl Default for Config {
             retail_aspect: false,
             monitor: String::new(),
             gpu: String::new(),
+            vr: false,
             software_gpu_seen: false,
             first_start: false,
             game: Default::default(),

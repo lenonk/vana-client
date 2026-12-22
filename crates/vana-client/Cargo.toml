@@ -91,6 +91,8 @@ sdl2 = { version = "0.38.0", default-features = false, features = ["bundled", "s
 [target.'cfg(any(target_os = "linux", windows))'.dependencies]
 ash = "0.38"
 libloading = "0.8"
+# VR (client/xr): the OpenXR loader is opened at run time, so nothing is needed unless VR is on.
+openxr = { version = "0.23", default-features = false, features = ["loaded"] }
 
 [target."cfg(target_os = \"macos\")".dependencies]
 # Keeps the system and display awake while a controller plays (client/keepawake.rs); already in the tree through gilrs/winit.
