@@ -509,6 +509,11 @@ pub struct Config {
     /// VR: the 3D world's size in percent of the size the headset asks for, FSR 1 taking it up when smaller (the UI's
     /// layers keep theirs). Not retail.
     pub vr_resolution: u32,
+    /// VR: the UI's distance from the head (cm), the view angle its width spans (degrees), and how much further down
+    /// its lower half spreads (percent). Not retail.
+    pub vr_ui_distance: u32,
+    pub vr_ui_width: u32,
+    pub vr_ui_lower: u32,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
     /// longer read (low_spec_defaults runs on a first start only), kept so those configs load. Not retail.
     pub software_gpu_seen: bool,
@@ -940,6 +945,9 @@ impl Default for Config {
             gpu: String::new(),
             vr: false,
             vr_resolution: 100,
+            vr_ui_distance: 140,
+            vr_ui_width: 90,
+            vr_ui_lower: 120,
             software_gpu_seen: false,
             first_start: false,
             game: Default::default(),

@@ -23,7 +23,11 @@ pub struct Settings {
     pub upscale_sharpness: u32,
     pub neural: bool,
     pub draw_distance: u32,
+    pub vr: bool,
     pub vr_resolution: u32,
+    pub vr_ui_distance: u32,
+    pub vr_ui_width: u32,
+    pub vr_ui_lower: u32,
     pub send_interval: u32,
     pub move_rate: u32,
     pub party_tp: bool,
@@ -76,7 +80,11 @@ impl Settings {
             upscale_sharpness: c.upscale_sharpness,
             neural: c.neural,
             draw_distance: c.draw_distance,
+            vr: c.vr,
             vr_resolution: c.vr_resolution,
+            vr_ui_distance: c.vr_ui_distance,
+            vr_ui_width: c.vr_ui_width,
+            vr_ui_lower: c.vr_ui_lower,
             send_interval: c.send_interval,
             move_rate: c.move_rate,
             party_tp: c.party_tp,
@@ -124,7 +132,11 @@ impl Settings {
         c.upscale_sharpness = self.upscale_sharpness;
         c.neural = self.neural;
         c.draw_distance = self.draw_distance;
+        c.vr = self.vr;
         c.vr_resolution = self.vr_resolution;
+        c.vr_ui_distance = self.vr_ui_distance;
+        c.vr_ui_width = self.vr_ui_width;
+        c.vr_ui_lower = self.vr_ui_lower;
         c.send_interval = self.send_interval;
         c.move_rate = self.move_rate;
         c.party_tp = self.party_tp;
@@ -182,7 +194,11 @@ enum Val {
     /// Config `neural`: Unavailable (and left as it is) while upscale::neural_status says it cannot run.
     Neural,
     DrawDistance,
+    Vr,
     VrResolution,
+    VrUiDistance,
+    VrUiWidth,
+    VrUiLower,
     SendRate,
     MoveRate,
     PartyTp,
@@ -439,7 +455,7 @@ const fn row(
     SRow { label, help, val, choices, when }
 }
 
-const TABS: [&str; 12] = [
+const TABS: [&str; 13] = [
     "General",
     "Screen",
     "Textures",
@@ -450,12 +466,13 @@ const TABS: [&str; 12] = [
     "Controls",
     "Graphics",
     "Upscaling",
+    "VR",
     "DAT Packs",
     "Mods",
 ];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 10;
-const MODS: usize = 11;
+const PACKS: usize = 11;
+const MODS: usize = 12;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
@@ -816,11 +833,50 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             OFF_ON,
             Now,
         ),
+    ];
+    // Ours: VR (client/xr).
+    const VR: &[SRow] = &[
+        row(
+            "VR",
+            "Shows the game in a VR headset through OpenXR. Start the headset's runtime (SteamVR, Monado) first. Off plays on the monitor (not retail).",
+            Vr,
+            OFF_ON,
+            Restart,
+        ),
         row(
             "VR Resolution",
             "How sharp the 3D world is drawn in a VR headset. Native draws it at the size the headset asks for; the others draw it smaller and AMD FidelityFX Super Resolution 1 scales it up, sharpened as Upscaling Sharpness says: Ultra Quality draws at 77% of the size, Quality 67%, Balanced 59%, Performance 50%. Menus and text are drawn apart and stay sharp. Lower is faster (not retail).",
             VrResolution,
             &[(100, "Native"), (77, "Ultra Quality"), (67, "Quality"), (59, "Balanced"), (50, "Performance")],
+            Now,
+        ),
+        row(
+            "VR Menu Distance",
+            "How far away menus and windows float in a VR headset. They take up the same part of your view at any distance; pick the one your eyes focus on most easily (not retail).",
+            VrUiDistance,
+            &[
+                (100, "1.0 m"),
+                (120, "1.2 m"),
+                (140, "1.4 m"),
+                (170, "1.7 m"),
+                (200, "2.0 m"),
+                (250, "2.5 m"),
+                (300, "3.0 m"),
+            ],
+            Now,
+        ),
+        row(
+            "VR Menu Width",
+            "How much of your view the menus and windows spread across in a VR headset, from one side to the other, in degrees. Wider makes them bigger and pushes the side ones further out (not retail).",
+            VrUiWidth,
+            &[(60, "60"), (70, "70"), (80, "80"), (90, "90"), (100, "100"), (110, "110"), (120, "120")],
+            Now,
+        ),
+        row(
+            "VR Lower Spread",
+            "How much further down the windows in the lower half of the screen go in a VR headset, out of the middle of your view. 100% keeps them where the screen has them (not retail).",
+            VrUiLower,
+            &[(100, "100%"), (110, "110%"), (120, "120%"), (130, "130%"), (140, "140%"), (150, "150%")],
             Now,
         ),
     ];
@@ -888,7 +944,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         // UI Setup (the last Linux row) is a character's: in game only.
         Kind::Settings if !in_game && tab == 6 => &CLIENT[..CLIENT.len() - 1],
         Kind::Settings => {
-            [GENERAL, SCREEN, TEXTURES, EFFECTS, SOUND, MISC, CLIENT, GAMEPAD, GRAPHICS, UPSCALING][tab.min(9)]
+            [GENERAL, SCREEN, TEXTURES, EFFECTS, SOUND, MISC, CLIENT, GAMEPAD, GRAPHICS, UPSCALING, VR][tab.min(10)]
         }
     }
 }
@@ -1198,7 +1254,11 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
+            Val::Vr => self.s.vr as u32,
             Val::VrResolution => self.s.vr_resolution,
+            Val::VrUiDistance => self.s.vr_ui_distance,
+            Val::VrUiWidth => self.s.vr_ui_width,
+            Val::VrUiLower => self.s.vr_ui_lower,
             Val::SendRate => self.s.send_interval,
             Val::MoveRate => self.s.move_rate,
             Val::PartyTp => self.s.party_tp as u32,
@@ -1275,7 +1335,11 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
+            Val::Vr => self.s.vr = x != 0,
             Val::VrResolution => self.s.vr_resolution = x,
+            Val::VrUiDistance => self.s.vr_ui_distance = x,
+            Val::VrUiWidth => self.s.vr_ui_width = x,
+            Val::VrUiLower => self.s.vr_ui_lower = x,
             Val::SendRate => self.s.send_interval = x,
             Val::MoveRate => self.s.move_rate = x,
             Val::PartyTp => self.s.party_tp = x != 0,

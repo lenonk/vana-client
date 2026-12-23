@@ -9,7 +9,8 @@ front of you. The title screen and the lobby are shown on a large flat screen fl
 
 ## Trying it
 
-- Set `"vr": true` in the config, or run with `FFXI_VR=1` for one run. Either one is read at start-up.
+- Turn on Settings' **VR** (the VR page in the classic UI, VR > Headset in the modern one; config `vr`), or run with
+  `FFXI_VR=1` for one run. Either one is read at start-up.
 - Start your VR runtime's service first if it needs starting by hand (Monado's `monado-service`); SteamVR starts on
   its own when the client asks for it.
 - The game window stays on the desktop as usual and takes the keyboard, mouse and gamepad. In the world it shows the
@@ -94,9 +95,9 @@ placed again when the runtime re-centres (SteamVR's Reset View sends `ReferenceS
 A flat game's UI is laid out for a monitor. Moved into a headset as one flat panel it either covers the world or sits
 where the eyes can't read it. Sorting windows into groups by name and placing the groups (the first try) put
 whatever the list didn't know, such as a mod's hotbar, in front of the eyes. So the UI keeps your layout
-(`xr/panel.rs`): the window is wrapped round your head on one upright cylinder, 1.4 m away.
+(`xr/panel.rs`): the window is wrapped round your head on one upright cylinder, 1.4 m away by default.
 
-- Across, the window's whole width spans 90 degrees (`SPAN`): a window at the left edge is 45 degrees to your left.
+- Across, the window's whole width spans 90 degrees by default: a window at the left edge is 45 degrees to your left.
 - Down, the same length per pixel: the screen's middle is at eye level, its bottom about 25 degrees below.
 - So what you put at the bottom of the screen (hotbars, gauges, the chat) is a glance down, what you put at its
   edges is to the side, and the middle stays clear for the world, as on the monitor.
@@ -105,9 +106,14 @@ whatever the list didn't know, such as a mod's hotbar, in front of the eyes. So 
   inside of a cylinder round a point, given its radius, the angle it spans and its aspect. A runtime without it
   gets flat quads standing upright round the same circle.
 - Windows that would overlap (they may touch on the monitor) are pushed apart, 8 pixels between them.
-- The windows that take the keys come to the middle, a little below eye level and nearer (1.2 m), drawn over the
-  rest: the chat while you type in it, the focused window with its menus (the modern main menu's column, the classic
-  menu windows, which stay there while a window without a cursor opened from them, such as Status, is up).
+- The windows that take the keys come to the middle, a little below eye level and nearer (6 / 7 of the distance: 1.2 m
+  by default), drawn over the rest: the chat while you type in it, the focused window with its menus (the modern main
+  menu's column, the classic menu windows, which stay there while a window without a cursor opened from them, such as
+  Status, is up).
+- Settings' VR page (VR > Menus in the modern UI) sets the cylinder's shape (`panel::Shape`): **VR Menu Distance**
+  (its radius; the windows keep their angles, so only the distance your eyes focus at changes), **VR Menu Width**
+  (the degrees the window's width spans; the UI's image is drawn at the pixels that angle takes in the headset) and
+  **VR Lower Spread** (how much further down the lower half goes, 120 % by default).
 - The top bar, and what is drawn over the world rather than in a window (damage numbers, a Lua mod's HUD drawing),
   are not shown in VR.
 
@@ -130,7 +136,7 @@ The mouse still moves over the window's layout: its pointer is drawn on whicheve
 
 ### The world in stereo
 
-Each eye draws the world at the size the headset asks for, or smaller by Settings' **VR Resolution** (Upscaling
+Each eye draws the world at the size the headset asks for, or smaller by Settings' **VR Resolution** (VR
 page): Native, or FSR's modes Ultra Quality 77 %, Quality 67 %, Balanced 59 %, Performance 50 %. Drawn smaller, the
 eye's finished world goes up to the headset's size through AMD FidelityFX Super Resolution 1 (`render/upscale/fsr1.rs`):
 EASU, an edge-aware upscale that keeps edges sharp where a plain stretch would blur them, then RCAS sharpening
@@ -240,7 +246,7 @@ running for the real headset.
 
 ## What comes next
 
-- **Polish (phase 2).** Settings for the UI's span and distance, controller bindings and a
+- **Polish (phase 2).** Controller bindings and a
   pointer that reaches into the world and the UI's parts, comfort settings (screen shake, flashes, forced camera
   moves), the upscaler's history per eye.
-- A Settings row for VR, and Windows (the code builds there; the OpenXR loader DLL would ship with the client).
+- Windows (the code builds there; the OpenXR loader DLL would ship with the client).

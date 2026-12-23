@@ -356,6 +356,11 @@ impl Xr {
         self.world_percent = percent;
     }
 
+    /// Settings' VR page: the UI's distance (cm), width (degrees) and lower half's spread (percent).
+    pub fn set_ui_shape(&mut self, distance: u32, width: u32, lower: u32) {
+        self.layout.shape = panel::Shape::of(distance, width, lower);
+    }
+
     /// Whether the runtime paces the frames (its frame wait runs every frame): no other limit is wanted then.
     pub fn running(&self) -> bool {
         self.running
@@ -581,7 +586,7 @@ impl Xr {
             self.layer = Some(Blit::new(&gpu.device, ui.format(), self.format, Mode::Layer));
         }
         // The atlas is two windows wide.
-        let size = screen_size([ui.width(), ui.height()], self.density, 2.0 * panel::SPAN);
+        let size = screen_size([ui.width(), ui.height()], self.density, 2.0 * self.layout.shape.span);
         if self.ui.as_ref().is_none_or(|c| c.size != size) {
             self.ui = None;
             self.ui = Some(make_chain(&self.session, gpu, self.format, size, "vr ui")?);

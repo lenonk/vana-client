@@ -8,16 +8,39 @@
 use glam::{Quat, Vec3};
 
 const DEG: f32 = std::f32::consts::PI / 180.0;
-/// The view angle the window's whole width spans (radians); its height takes the same length per pixel.
-pub const SPAN: f32 = 90.0 * DEG;
-/// The cylinder's radius, and the nearer one the windows with the keys come to.
-const RADIUS: f32 = 1.4;
-const INPUT_RADIUS: f32 = 1.2;
+/// The windows with the keys come this much nearer than the cylinder.
+const INPUT_NEAR: f32 = 6.0 / 7.0;
 /// How far below eye level the screen's middle sits, and the middle of the windows with the keys.
 const CENTRE_DOWN: f32 = 0.0;
 const INPUT_DOWN: f32 = 6.0 * DEG;
-/// The screen's lower half spread further down (its bottom edge about 5 degrees lower), out of the view's middle.
-const BOTTOM_STRETCH: f32 = 1.2;
+
+/// The cylinder's shape (Settings' VR page).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Shape {
+    /// The radius (metres).
+    pub radius: f32,
+    /// The view angle the window's whole width spans (radians); its height takes the same length per pixel.
+    pub span: f32,
+    /// The screen's lower half spread further down by this, out of the view's middle.
+    pub stretch: f32,
+}
+
+impl Default for Shape {
+    fn default() -> Self {
+        Self { radius: 1.4, span: 90.0 * DEG, stretch: 1.2 }
+    }
+}
+
+impl Shape {
+    /// From the config: centimetres, degrees and percent.
+    pub fn of(distance: u32, width: u32, lower: u32) -> Self {
+        Self {
+            radius: distance.clamp(50, 500) as f32 / 100.0,
+            span: width.clamp(30, 180) as f32 * DEG,
+            stretch: lower.clamp(100, 200) as f32 / 100.0,
+        }
+    }
+}
 /// The gap kept between windows pushed apart (window pixels).
 const GAP: f32 = 8.0;
 /// The head's turn away that brings the frame round (past the layout's edges) and where the turn ends.
@@ -87,6 +110,7 @@ impl Place {
 #[derive(Default)]
 pub struct Layout {
     body: Follow,
+    pub shape: Shape,
     /// How far the windows with the keys have come to the middle (0 at their places, 1 there).
     front: f32,
 }
@@ -125,7 +149,7 @@ impl Layout {
         match over {
             Some(i) => {
                 let p = self.put(moved[i], shift.filter(|_| input[i]), window);
-                let (a, r) = (SPAN / window[0].max(1.0), rects[i]);
+                let (a, r) = (self.shape.span / window[0].max(1.0), rects[i]);
                 let off = [ptr[0] + ptr[2] / 2.0 - r[0] - r[2] / 2.0, ptr[1] + ptr[3] / 2.0 - r[1] - r[3] / 2.0];
                 Place {
                     axis: p.axis - Vec3::Y * (off[1] * a * p.radius),
@@ -148,18 +172,18 @@ impl Layout {
             crate::render::vrui::grow(&mut group, *r);
         }
         let shift = group.map(|g| {
-            let (yaw, up) = at(g[0] + g[2] / 2.0, g[1] + g[3] / 2.0, window);
-            let t = self.front;
-            [-yaw * t, (-INPUT_DOWN.tan() - up) * t, RADIUS + (INPUT_RADIUS - RADIUS) * t]
+            let (yaw, up) = at(&self.shape, g[0] + g[2] / 2.0, g[1] + g[3] / 2.0, window);
+            let (t, r) = (self.front, self.shape.radius);
+            [-yaw * t, (-INPUT_DOWN.tan() - up) * t, r + (r * INPUT_NEAR - r) * t]
         });
         (rects, shift)
     }
 
     /// A rect's section of the cylinder, moved by `shift` if given.
     fn put(&self, r: [f32; 4], shift: Option<[f32; 3]>, window: [f32; 2]) -> Place {
-        let a = SPAN / window[0].max(1.0);
-        let (mut yaw, mut up) = at(r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, window);
-        let mut d = RADIUS;
+        let a = self.shape.span / window[0].max(1.0);
+        let (mut yaw, mut up) = at(&self.shape, r[0] + r[2] / 2.0, r[1] + r[3] / 2.0, window);
+        let mut d = self.shape.radius;
         if let Some([dy, du, dd]) = shift {
             (yaw, up, d) = (yaw + dy, up + du, dd);
         }
@@ -206,10 +230,10 @@ pub fn separate(rects: &mut [[f32; 4]], gap: f32) {
 }
 
 /// The yaw to the left, and the height as a length per radius, of a point on a window `window` pixels big.
-fn at(x: f32, y: f32, window: [f32; 2]) -> (f32, f32) {
-    let a = SPAN / window[0].max(1.0);
+fn at(shape: &Shape, x: f32, y: f32, window: [f32; 2]) -> (f32, f32) {
+    let a = shape.span / window[0].max(1.0);
     let down = (y - window[1] / 2.0) * a;
-    (-(x - window[0] / 2.0) * a, -down * if down > 0.0 { BOTTOM_STRETCH } else { 1.0 } - CENTRE_DOWN.tan())
+    (-(x - window[0] / 2.0) * a, -down * if down > 0.0 { shape.stretch } else { 1.0 } - CENTRE_DOWN.tan())
 }
 
 /// An angle into -pi..pi.
@@ -249,7 +273,7 @@ mod tests {
         // A window in the middle: straight ahead at eye level.
         let p = one(&l, MID);
         assert!(yaw_of(p.centre()).abs() < 1e-3 && (p.centre().y - HEAD.y).abs() < 1e-3, "{p:?}");
-        assert!(((p.centre() - HEAD).length() - RADIUS).abs() < 1e-3);
+        assert!(((p.centre() - HEAD).length() - Shape::default().radius).abs() < 1e-3);
         // Pixels stay square: the section's arc over its height is the rect's.
         assert!((p.radius * p.angle / p.height - 2.0).abs() < 1e-3);
         // A bar across the bottom right corner: right and low, on the same cylinder, upright like the rest.
@@ -263,10 +287,10 @@ mod tests {
     fn the_bottom_half_spreads_further_down() {
         let mut l = Layout::default();
         settle(&mut l, 0.0, false);
-        // The same distance above and below the middle: the one below goes BOTTOM_STRETCH times as far.
+        // The same distance above and below the middle: the one below goes the stretch times as far.
         let (up, down) = (one(&l, [860.0, 90.0, 200.0, 100.0]), one(&l, [860.0, 890.0, 200.0, 100.0]));
         let (a, b) = (up.axis.y - HEAD.y, HEAD.y - down.axis.y);
-        assert!((b / a - BOTTOM_STRETCH).abs() < 1e-3, "{a} {b}");
+        assert!((b / a - Shape::default().stretch).abs() < 1e-3, "{a} {b}");
     }
 
     #[test]
@@ -301,8 +325,12 @@ mod tests {
         let p = l.place(&[menu, sub, bar], &[true, true, false], WINDOW);
         // The menu and its submenu, side by side as on the screen, about the middle, nearer.
         let (a, b) = (yaw_of(p[0].centre()), yaw_of(p[1].centre()));
-        assert!(a > 0.0 && b < 0.0 && ((a + b) / 2.0 - (sub[2] - menu[2]) / 2.0 * SPAN / WINDOW[0] / 2.0).abs() < 0.05);
-        assert!((p[0].radius - INPUT_RADIUS).abs() < 1e-3);
+        assert!(
+            a > 0.0
+                && b < 0.0
+                && ((a + b) / 2.0 - (sub[2] - menu[2]) / 2.0 * Shape::default().span / WINDOW[0] / 2.0).abs() < 0.05
+        );
+        assert!((p[0].radius - 1.2).abs() < 1e-3);
         // The bar stays where it was.
         assert_eq!(p[2], one(&l, bar));
         settle(&mut l, 0.0, false);
@@ -327,6 +355,25 @@ mod tests {
         assert!(yaw_of(p.centre()) > yaw_of(m.centre()), "left of the menu's middle");
     }
 
+    /// Settings' VR page: the distance moves the windows out at the same angles; the width spreads them wider.
+    #[test]
+    fn the_shape_follows_the_settings() {
+        let mut l = Layout::default();
+        settle(&mut l, 0.0, false);
+        let r = [1500.0, 800.0, 200.0, 100.0];
+        let base = one(&l, r);
+        l.shape = Shape::of(250, 90, 120);
+        let far = one(&l, r);
+        let across = |p: Place| (p.centre() - HEAD).with_y(0.0).length();
+        assert!((across(far) - 2.5).abs() < 1e-3);
+        assert!((yaw_of(far.centre()) - yaw_of(base.centre())).abs() < 1e-4 && (far.angle - base.angle).abs() < 1e-5);
+        let down = |p: Place| ((p.centre().y - HEAD.y) / p.radius).atan();
+        assert!((down(far) - down(base)).abs() < 1e-4);
+        l.shape = Shape::of(140, 120, 120);
+        let wide = one(&l, r);
+        assert!(wide.angle > base.angle * 1.3 && yaw_of(wide.centre()) < yaw_of(base.centre()));
+    }
+
     /// In the stretched lower half the tip is drawn on the pixel of the window that a click there hits.
     #[test]
     fn the_tip_is_on_the_pixel_it_clicks() {
@@ -334,7 +381,7 @@ mod tests {
         settle(&mut l, 0.0, false);
         let bar = [200.0, 800.0, 600.0, 200.0];
         let p = l.place(&[bar], &[false], WINDOW)[0];
-        let a = SPAN / WINDOW[0];
+        let a = Shape::default().span / WINDOW[0];
         for tip in [[260.0, 820.0], [700.0, 990.0]] {
             let q = l.place_pointer(&[bar], &[false], WINDOW, [tip[0], tip[1], 20.0, 30.0], tip);
             // The pointer's top left corner, and the bar's pixel at the tip.
