@@ -263,13 +263,20 @@ triggers the triggers (macros), the sticks move and turn the camera and press as
 Create is Back. They have no d-pad, so in a menu the left stick stands in for it. They play whether or not the
 desktop window has the focus, and with the Gamepad setting off.
 
-The **laser** (`xr/laser.rs`) points at the UI: a beam from the right controller, and the pointer goes to the window
-pixel it meets (`panel::Layout::hit`, the same mapping the drawn pointer uses), on the floating screen too. The
+The **laser** (`xr/laser.rs`) points at the UI: a beam from the controller (its aim pose, which the runtime puts at
+the controller's front), and the pointer goes to the window pixel it meets (`panel::Layout::hit`, the same mapping
+the drawn pointer uses), on the lobby's floating screen too. It shows only while it meets the UI or holds a click,
+in the theme's accent colour, with a dot where it meets (the dot keeps its apparent size at any distance). The
 trigger clicks there; pulling the other trigger while that hand points at the UI hands the laser over. A trigger
 pointing at the UI is the laser's, not the pad's; pointing anywhere else it is the pad's trigger as before. A held
 click keeps the pointer still until the aim turns 1.5 degrees (a pull jerks the hand), and never turns the camera.
-The beam is a thin quad layer turned about its length to face the head; the log says when the laser comes onto or
-leaves the UI and where each click lands.
+
+A controller whose position the runtime does not track (orientation only: its position is a stand-in) points from an
+arm's reach below the head, turned with it. The log says which (`the right controller's position is tracked`), and
+every 3 s where the runtime puts both aims and its location flags (`VR: aims: ...`; 0xf is fully tracked).
+
+The mouse works on the lobby's screen as in the world: the game's sprite cursor stands in for a hardware one (the
+headset cannot show the system's arrow) and the mouse is kept in the window.
 
 ## Working without wearing the headset
 
@@ -284,7 +291,8 @@ running for the real headset.
 
 The remote driver's controllers (Index-type) are driven by `scripts/vr/controllers.py` while such a run is up, over
 the driver's socket: `scripts/vr/controllers.py left.a=1 wait:0.3 left.a=0 left.stick=0,-1 wait:1 left.stick=0,0`;
-`right.aim=-43,41 right.trigger=1 wait:0.2 right.trigger=0` aims (yaw left positive, pitch up, degrees) and clicks.
+`right.aim=-43,41 right.trigger=1 wait:0.2 right.trigger=0` aims (yaw left positive, pitch up, degrees) and clicks;
+`right.pos=0.3,-0.45,-0.3` moves the hand (metres from the head).
 
 ## What comes next
 

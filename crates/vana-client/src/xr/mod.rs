@@ -29,9 +29,9 @@ use std::ffi::{CStr, CString, c_void};
 /// The screen's distance in front of the head (where it was when the screen was placed), and its width, in metres.
 const SCREEN_DISTANCE: f32 = 2.0;
 const SCREEN_WIDTH: f32 = 2.4;
-/// The laser's beam: its width (metres) and colour (premultiplied, linear).
-const BEAM_WIDTH: f32 = 0.004;
-const BEAM_COLOUR: wgpu::Color = wgpu::Color { r: 0.42, g: 0.51, b: 0.6, a: 0.6 };
+/// The laser's beam width and its dot's size per metre away from the head (metres).
+const BEAM_WIDTH: f32 = 0.005;
+const DOT_SIZE: f32 = 0.012;
 
 /// Whether VR was asked for: config `vr`, or FFXI_VR=1 for a run.
 pub fn wanted(cfg_vr: bool) -> bool {
@@ -202,7 +202,11 @@ impl Start {
             controllers,
             hands: Default::default(),
             laser: Default::default(),
+            laser_colour: [255; 3],
+            laser_art: None,
             beam: None,
+            dot: None,
+            tracked_logged: [None; 2],
         })
     }
 }
@@ -341,9 +345,22 @@ pub struct Xr {
     /// The controllers' actions, and both hands as last read.
     controllers: Option<input::Controllers>,
     hands: input::State,
-    /// The controllers' laser at the UI, and its beam's image.
+    /// The controllers' laser at the UI, its colour, the images it is drawn from and its beam's and dot's layers.
     laser: laser::Laser,
+    laser_colour: [u8; 3],
+    laser_art: Option<LaserArt>,
     beam: Option<Chain>,
+    dot: Option<Chain>,
+    /// Each hand's position tracked, as last logged.
+    tracked_logged: [Option<bool>; 2],
+}
+
+/// The laser's beam and dot images in one colour, and the blit that copies them into their layers.
+struct LaserArt {
+    colour: [u8; 3],
+    blit: Blit,
+    beam: wgpu::BindGroup,
+    dot: wgpu::BindGroup,
 }
 
 impl Xr {
@@ -391,20 +408,34 @@ impl Xr {
     }
 
     /// The laser: where each hand's aim meets what this frame shows (the UI's parts, or the floating screen).
-    fn point(&mut self, frame: &Frame, screen: xr::Posef) {
+    fn point(&mut self, frame: &Frame, screen: xr::Posef, head: Option<(glam::Vec3, f32)>) {
+        for (i, h) in self.hands.iter().enumerate() {
+            let t = h.aim.map(|_| h.tracked);
+            if t.is_some() && t != self.tracked_logged[i] {
+                let side = ["left", "right"][i];
+                match t {
+                    Some(true) => log::info!("VR: the {side} controller's position is tracked"),
+                    _ => log::info!(
+                        "VR: the {side} controller's position is not tracked: its laser starts at arm's reach"
+                    ),
+                }
+                self.tracked_logged[i] = t;
+            }
+        }
+        let rays = [0, 1].map(|i| laser::ray(&self.hands[i], i, head));
         let hits = match (frame.shown, self.screen.as_ref()) {
             (Shown::Eyes { pieces }, _) if pieces != 0 => {
                 let parts: Vec<&Part> = frame.pieces.iter().filter(|p| p.tip.is_none()).collect();
                 let rects: Vec<_> = parts.iter().map(|p| on_window(p, frame.atlas)).collect();
                 let input: Vec<_> = parts.iter().map(|p| p.input).collect();
                 let window = [frame.atlas[0] / 2, frame.atlas[1] / 2].map(|v| v as f32);
-                self.hands.each_ref().map(|h| {
-                    let (from, dir) = laser::ray(h)?;
+                rays.map(|r| {
+                    let (from, dir) = r?;
                     self.layout.hit(&rects, &input, window, from, dir, !self.cylinder)
                 })
             }
-            (Shown::Screen, Some(s)) => self.hands.each_ref().map(|h| {
-                let (from, dir) = laser::ray(h)?;
+            (Shown::Screen, Some(s)) => rays.map(|r| {
+                let (from, dir) = r?;
                 screen_hit(screen, s.src_size, from, dir)
             }),
             _ => {
@@ -412,51 +443,73 @@ impl Xr {
                 return;
             }
         };
-        let was = self.laser.beam().map(|b| b.at.is_some());
-        self.laser.step(&self.hands, hits);
-        if let Some(b) = self.laser.beam()
-            && Some(b.at.is_some()) != was
+        let on = |l: &laser::Laser| l.beam().and_then(|b| b.at.map(|at| (b, at)));
+        let was = on(&self.laser).is_some();
+        self.laser.step(&self.hands, rays, hits);
+        match (on(&self.laser), was) {
+            (Some((b, at)), false) => {
+                let (yaw, pitch) = ((-b.dir.x).atan2(-b.dir.z).to_degrees(), b.dir.y.asin().to_degrees());
+                log::info!("VR: the laser (yaw {yaw:.0}, pitch {pitch:.0}) is on the UI at {at:?}");
+            }
+            (None, true) => log::info!("VR: the laser left the UI"),
+            _ => {}
+        }
+    }
+
+    /// The beam's and the dot's images into their layers, while a hand can point.
+    fn laser_frame(&mut self, gpu: &crate::render::Gpu, enc: &mut wgpu::CommandEncoder) {
+        if !self.hands.iter().any(|h| h.active && h.aim.is_some()) {
+            return;
+        }
+        if self.laser_art.as_ref().is_none_or(|a| a.colour != self.laser_colour) {
+            let blit = Blit::new(&gpu.device, wgpu::TextureFormat::Rgba8Unorm, self.format, Mode::Layer);
+            let image = |size: [u32; 2], px: Vec<u8>| {
+                let tex = gpu.device.create_texture(&wgpu::TextureDescriptor {
+                    label: Some("vr laser"),
+                    size: wgpu::Extent3d { width: size[0], height: size[1], depth_or_array_layers: 1 },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::Rgba8Unorm,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                });
+                gpu.queue.write_texture(
+                    tex.as_image_copy(),
+                    &px,
+                    wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(size[0] * 4), rows_per_image: None },
+                    tex.size(),
+                );
+                blit.bind(&gpu.device, &tex)
+            };
+            let c = self.laser_colour;
+            let beam = image(laser::BEAM_PX, laser::beam_pixels(c));
+            let dot = image([laser::DOT_PX; 2], laser::dot_pixels(c));
+            self.laser_art = Some(LaserArt { colour: c, blit, beam, dot });
+        }
+        for (chain, size, label) in
+            [(&mut self.beam, laser::BEAM_PX, "vr beam"), (&mut self.dot, [laser::DOT_PX; 2], "vr laser dot")]
         {
-            let (yaw, pitch) = ((-b.dir.x).atan2(-b.dir.z).to_degrees(), b.dir.y.asin().to_degrees());
-            match b.at {
-                Some(at) => log::info!("VR: the laser (yaw {yaw:.0}, pitch {pitch:.0}) is on the UI at {at:?}"),
-                None => log::info!("VR: the laser (yaw {yaw:.0}, pitch {pitch:.0}) is off the UI"),
+            if chain.is_none() {
+                match make_chain(&self.session, gpu, self.format, size, label) {
+                    Ok(c) => *chain = Some(c),
+                    Err(e) => return log::warn!("VR: no laser: {e:#}"),
+                }
+            }
+        }
+        let art = self.laser_art.as_ref().unwrap();
+        for (chain, bind) in [(self.beam.as_mut(), &art.beam), (self.dot.as_mut(), &art.dot)] {
+            let Some(chain) = chain.filter(|c| !c.held) else { continue };
+            match chain.acquire() {
+                Ok(i) => art.blit.draw(enc, &chain.views[i], bind, Some(wgpu::Color::TRANSPARENT), None),
+                Err(e) => log::warn!("VR: no laser this frame: {e:#}"),
             }
         }
     }
 
-    /// The beam's image, cleared to its colour, while a hand can point.
-    fn beam_frame(&mut self, gpu: &crate::render::Gpu, enc: &mut wgpu::CommandEncoder) {
-        if !self.hands.iter().any(|h| laser::ray(h).is_some()) {
-            return;
-        }
-        if self.beam.is_none() {
-            match make_chain(&self.session, gpu, self.format, [4, 4], "vr beam") {
-                Ok(c) => self.beam = Some(c),
-                Err(e) => {
-                    log::warn!("VR: no laser beam: {e:#}");
-                    return;
-                }
-            }
-        }
-        let Some(chain) = self.beam.as_mut().filter(|c| !c.held) else { return };
-        let i = match chain.acquire() {
-            Ok(i) => i,
-            Err(e) => return log::warn!("VR: no laser beam this frame: {e:#}"),
-        };
-        enc.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("vr beam"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view: &chain.views[i],
-                depth_slice: None,
-                resolve_target: None,
-                ops: wgpu::Operations { load: wgpu::LoadOp::Clear(BEAM_COLOUR), store: wgpu::StoreOp::Store },
-            })],
-            depth_stencil_attachment: None,
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
+    /// The laser's colour (the theme's accent).
+    pub fn set_laser_colour(&mut self, colour: [u8; 3]) {
+        self.laser_colour = colour;
     }
 
     /// The controllers as read at this frame's start (left, right).
@@ -600,7 +653,7 @@ impl Xr {
         match self.screen_frame(gpu, enc, src) {
             Ok(()) => {
                 self.shown(Shown::Screen);
-                self.beam_frame(gpu, enc);
+                self.laser_frame(gpu, enc);
             }
             // The frame still ends (end_frame), with nothing shown.
             Err(e) => log::warn!("VR: no image this frame: {e:#}"),
@@ -673,7 +726,7 @@ impl Xr {
                     (f.pieces, f.atlas) = (pieces, [t.width(), t.height()]);
                 }
                 self.shown(Shown::Eyes { pieces: bits });
-                self.beam_frame(gpu, enc);
+                self.laser_frame(gpu, enc);
             }
             Err(e) => log::warn!("VR: no image this frame: {e:#}"),
         }
@@ -726,10 +779,11 @@ impl Xr {
             log::info!("VR: showing {:?}", frame.shown);
             self.last_shown = Some(frame.shown);
         }
-        let beam_drawn = self.beam.as_ref().is_some_and(|c| c.held);
+        let laser_drawn = [&self.beam, &self.dot].map(|c| c.as_ref().is_some_and(|c| c.held));
         let chains = self.screen.as_mut().map(|s| &mut s.chain).into_iter();
         let eyes = self.eyes.iter_mut().flatten();
-        for c in chains.chain(eyes).chain(self.ui.as_mut()).chain(self.beam.as_mut()) {
+        let laser = self.beam.as_mut().into_iter().chain(self.dot.as_mut());
+        for c in chains.chain(eyes).chain(self.ui.as_mut()).chain(laser) {
             c.release()?;
         }
         let time = frame.state.predicted_display_time;
@@ -745,15 +799,20 @@ impl Xr {
             [a, b] => Some((v3(a.pose.position) + v3(b.pose.position)) / 2.0),
             _ => None,
         };
-        if let (Some(head), Some(a)) = (head, frame.views.first()) {
+        let head = head.zip(frame.views.first()).map(|(head, a)| {
             let q = a.pose.orientation;
-            let yaw = stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w));
-            self.layout.step(head, yaw, frame.pieces.iter().any(|p| p.input), dt);
+            (head, stereo::yaw(glam::Quat::from_xyzw(q.x, q.y, q.z, q.w)))
+        });
+        if let Some((at, yaw)) = head {
+            self.layout.step(at, yaw, frame.pieces.iter().any(|p| p.input), dt);
         }
-        self.point(&frame, pose);
-        let beam = match (self.laser.beam(), self.beam.as_ref().filter(|_| beam_drawn), head) {
-            (Some(b), Some(c), Some(head)) => beam_layer(&self.space, c, b, head),
-            _ => None,
+        self.point(&frame, pose, head);
+        let (beam, dot) = match (self.laser.beam(), head) {
+            (Some(b), Some((head, _))) => (
+                self.beam.as_ref().filter(|_| laser_drawn[0]).and_then(|c| beam_layer(&self.space, c, b, head)),
+                self.dot.as_ref().filter(|_| laser_drawn[1]).and_then(|c| dot_layer(&self.space, c, b, head)),
+            ),
+            _ => (None, None),
         };
         let blend = xr::EnvironmentBlendMode::OPAQUE;
         match (frame.shown, self.screen.as_ref(), self.eyes.as_ref(), self.ui.as_ref()) {
@@ -761,6 +820,7 @@ impl Xr {
                 let screen = quad(&self.space, &s.chain, pose, SCREEN_WIDTH);
                 let mut layers: Vec<&xr::CompositionLayerBase<'_, xr::Vulkan>> = vec![&*screen];
                 layers.extend(beam.as_ref().map(|b| &**b));
+                layers.extend(dot.as_ref().map(|b| &**b));
                 self.stream.end(time, blend, &layers)?
             }
             (Shown::Eyes { pieces }, _, Some(eyes), u) => {
@@ -814,6 +874,7 @@ impl Xr {
                 layers.extend(quads.iter().map(|q| &**q));
                 layers.extend(cylinders.iter().map(|q| &**q));
                 layers.extend(beam.as_ref().map(|b| &**b));
+                layers.extend(dot.as_ref().map(|b| &**b));
                 self.stream.end(time, blend, &layers)?
             }
             _ => self.stream.end(time, blend, &[])?,
@@ -900,6 +961,33 @@ fn beam_layer<'a>(
                 position: xr::Vector3f { x: mid.x, y: mid.y, z: mid.z },
             })
             .size(xr::Extent2Df { width: BEAM_WIDTH, height: b.length }),
+    )
+}
+
+/// The laser's dot where the beam meets the UI, facing the head, as big as it is far.
+fn dot_layer<'a>(
+    space: &'a xr::Space,
+    c: &'a Chain,
+    b: laser::Beam,
+    head: glam::Vec3,
+) -> Option<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
+    b.at?;
+    let at = b.from + b.dir * b.length;
+    let z = (head - at).try_normalize()?;
+    let x = glam::Vec3::Y.cross(z).try_normalize()?;
+    let q = glam::Quat::from_mat3(&glam::Mat3::from_cols(x, z.cross(x), z));
+    let size = DOT_SIZE * head.distance(at);
+    Some(
+        xr::CompositionLayerQuad::new()
+            .space(space)
+            .eye_visibility(xr::EyeVisibility::BOTH)
+            .layer_flags(xr::CompositionLayerFlags::BLEND_TEXTURE_SOURCE_ALPHA)
+            .sub_image(c.sub_image())
+            .pose(xr::Posef {
+                orientation: xr::Quaternionf { x: q.x, y: q.y, z: q.z, w: q.w },
+                position: xr::Vector3f { x: at.x, y: at.y, z: at.z },
+            })
+            .size(xr::Extent2Df { width: size, height: size }),
     )
 }
 

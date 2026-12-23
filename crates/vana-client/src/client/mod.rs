@@ -16047,8 +16047,8 @@ impl App {
         if self.look_grab.is_some() {
             return;
         }
-        // Not in a driven test run: its window takes the real mouse.
-        let want = stereo && gfx.window.has_focus() && !self.drive.driven();
+        // Not in a driven test run: its window takes the real mouse. The lobby's floating screen too.
+        let want = (stereo || self.vr_running()) && gfx.window.has_focus() && !self.drive.driven();
         if want == self.vr_confined {
             return;
         }
@@ -20045,6 +20045,7 @@ impl App {
             _ => self.cfg.game.global.get(0xa4),
         } != 0;
         let dy = self.ptr_shift();
+        let vr_on = self.vr_running();
         if self.ui_drawn
             && let Some(lu) = &mut self.game_ui
         {
@@ -20074,8 +20075,8 @@ impl App {
             if let Some(pw) = &mut self.ptr_warp {
                 pw.step(dt);
             }
-            // VR: the headset cannot show the system's arrow, so the sprite stands in for a hardware mouse too, and
-            // stays where the mouse was last seen.
+            // VR: the headset cannot show the system's arrow, so the sprite stands in for a hardware mouse too (the
+            // lobby's floating screen as well), and stays where the mouse was last seen.
             if g.stereo_drawn {
                 let state = (self.cursor_in, self.mouse.visible, self.last_cursor.is_some());
                 if self.vr_ptr_logged != Some(state) {
@@ -20083,8 +20084,9 @@ impl App {
                     self.vr_ptr_logged = Some(state);
                 }
             }
-            if (self.cfg.tool("0021") == 0 || g.stereo_drawn)
-                && (self.cursor_in || g.stereo_drawn)
+            let vr = g.stereo_drawn || vr_on;
+            if (self.cfg.tool("0021") == 0 || vr)
+                && (self.cursor_in || vr)
                 && let Some((x, y)) = self.last_cursor
             {
                 // The sprite is in UI pixels: undo the UI stretch so sizes are in screen pixels. Auto grows only the
@@ -20392,6 +20394,13 @@ impl App {
         if let Some(xr) = self.xr.as_mut() {
             xr.set_world_percent(self.cfg.vr_resolution);
             xr.set_ui_shape(self.cfg.vr_ui_distance, self.cfg.vr_ui_size, self.cfg.vr_ui_lower);
+            // The laser in the theme's accent (the root theme's before the modern UI has loaded one).
+            static ROOT: std::sync::OnceLock<egui::Color32> = std::sync::OnceLock::new();
+            let accent = match &self.modern {
+                Some(m) => m.theme.color("accent"),
+                None => *ROOT.get_or_init(|| modern::Theme::load().color("accent")),
+            };
+            xr.set_laser_colour([accent.r(), accent.g(), accent.b()]);
             match xr.begin_frame() {
                 Ok(v) => {
                     let paced = xr.running();

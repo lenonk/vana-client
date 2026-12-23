@@ -6,8 +6,8 @@ it, and sends both controllers 50 times a second while the steps run:
     scripts/vr/controllers.py right.a=1 wait:0.2 right.a=0 left.stick=0,-1 wait:1 left.stick=0,0
 
 Steps: HAND.FIELD=VALUE (hand left / right; fields a, b, trigger, squeeze, click, system: 0 / 1 or a value; stick:
-X,Y; aim: yaw,pitch in degrees, where the controller points), wait:SECONDS. Both controllers are on, held at chest
-height in front, pointing ahead.
+X,Y; aim: yaw,pitch in degrees, where the controller points; pos: X,Y,Z metres from the head's centre), wait:SECONDS.
+Both controllers are on, held at chest height in front, pointing ahead.
 """
 
 import math
@@ -35,6 +35,7 @@ def quat(yaw, pitch):
 
 class Hand:
     def __init__(self, head, x):
+        self.head = head
         self.pos = (head[0] + x, head[1] - 0.35, head[2] - 0.35)
         self.aim = (0.0, 0.0)
         self.v = dict(a=0, b=0, trigger=0.0, squeeze=0.0, click=0, system=0)
@@ -102,6 +103,8 @@ def main(steps):
                     h.stick = tuple(float(v) for v in value.split(","))
                 elif field == "aim":
                     h.aim = tuple(float(v) for v in value.split(","))
+                elif field == "pos":
+                    h.pos = tuple(c + float(v) for c, v in zip(h.head, value.split(",")))
                 else:
                     h.v[field] = float(value)
             print(f"{time.strftime('%H:%M:%S')} {step}", flush=True)

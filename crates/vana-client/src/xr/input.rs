@@ -19,6 +19,8 @@ pub struct Hand {
     pub menu: bool,
     /// The aim (where the controller points: -Z of the pose) in the session's LOCAL space.
     pub aim: Option<xr::Posef>,
+    /// Whether the aim's position is tracked, not the runtime's stand-in (orientation-only tracking).
+    pub tracked: bool,
 }
 
 /// Both hands: left, right.
@@ -38,6 +40,8 @@ pub struct Controllers {
     hands: [xr::Path; 2],
     /// The controller type each hand is bound to, logged when it changes.
     profiles: [Option<String>; 2],
+    /// When the aims were last logged (every few seconds, to check tracking from a player's log).
+    logged: Option<std::time::Instant>,
 }
 
 /// The PS VR2 Sense controllers' profile needs this extension (Monado's driver).
@@ -141,15 +145,31 @@ impl Controllers {
             aim.create_space(session, hands[0], xr::Posef::IDENTITY)?,
             aim.create_space(session, hands[1], xr::Posef::IDENTITY)?,
         ];
-        Ok(Self { set, stick, trigger, squeeze, click, lower, upper, menu, aim, aims, hands, profiles: [None, None] })
+        Ok(Self {
+            set,
+            stick,
+            trigger,
+            squeeze,
+            click,
+            lower,
+            upper,
+            menu,
+            aim,
+            aims,
+            hands,
+            profiles: [None, None],
+            logged: None,
+        })
     }
 
     /// Both hands now; the aims located in `space` at `time`. Nothing while the session has no focus.
     pub fn sync<G: xr::Graphics>(&mut self, session: &xr::Session<G>, space: &xr::Space, time: xr::Time) -> State {
         let mut out = State::default();
-        if session.sync_actions(&[xr::ActiveActionSet::new(&self.set)]).is_err() {
+        if let Err(e) = session.sync_actions(&[xr::ActiveActionSet::new(&self.set)]) {
+            log::warn!("VR: reading the controllers: {e}");
             return out;
         }
+        let mut located_log = [None; 2];
         for (i, hand) in self.hands.into_iter().enumerate() {
             let b = |a: &xr::Action<bool>| a.state(session, hand).is_ok_and(|s| s.is_active && s.current_state);
             let f = |a: &xr::Action<f32>| {
@@ -157,14 +177,15 @@ impl Controllers {
             };
             let stick = self.stick.state(session, hand).ok().filter(|s| s.is_active).map(|s| s.current_state);
             let posed = self.aim.is_active(session, hand).unwrap_or(false);
-            let aim = posed
-                .then(|| self.aims[i].locate(space, time).ok())
-                .flatten()
+            let located = posed.then(|| self.aims[i].locate(space, time).ok()).flatten();
+            located_log[i] = located.map(|l| (l.pose.position, l.location_flags));
+            let aim = located
                 .filter(|l| {
                     l.location_flags
                         .contains(xr::SpaceLocationFlags::POSITION_VALID | xr::SpaceLocationFlags::ORIENTATION_VALID)
                 })
                 .map(|l| l.pose);
+            let tracked = located.is_some_and(|l| l.location_flags.contains(xr::SpaceLocationFlags::POSITION_TRACKED));
             out[i] = Hand {
                 active: posed || stick.is_some(),
                 stick: stick.map_or([0.0; 2], |v| [v.x, v.y]),
@@ -175,6 +196,7 @@ impl Controllers {
                 upper: b(&self.upper),
                 menu: b(&self.menu),
                 aim,
+                tracked,
             };
             let profile = session
                 .current_interaction_profile(hand)
@@ -185,6 +207,14 @@ impl Controllers {
                 log::info!("VR: {} hand: {}", ["left", "right"][i], profile.as_deref().unwrap_or("no controller"));
                 self.profiles[i] = profile;
             }
+        }
+        if self.logged.is_none_or(|t| t.elapsed().as_secs() >= 3) {
+            self.logged = Some(std::time::Instant::now());
+            let p = |l: Option<(xr::Vector3f, xr::SpaceLocationFlags)>| match l {
+                Some((v, f)) => format!("at ({:.2}, {:.2}, {:.2}) flags {:#x}", v.x, v.y, v.z, f.into_raw()),
+                None => "not located".into(),
+            };
+            log::info!("VR: aims: left {}, right {}", p(located_log[0]), p(located_log[1]));
         }
         out
     }
