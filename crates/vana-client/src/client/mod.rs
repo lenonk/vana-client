@@ -2927,6 +2927,14 @@ fn world_hud(
     (world.key_shift, world.key_repeat) = (false, false);
     let mut swallow_text = None;
     for ev in input.events.iter().filter(|_| !input_open) {
+        // The game's keys by position, as the original reads them (DirectInput), whatever the layout types.
+        let by_position;
+        let ev = if world.typing {
+            ev
+        } else {
+            by_position = key_by_position(ev);
+            &by_position
+        };
         // This key press came from the numpad (egui maps the numpad's digits to the main row's keys).
         let numpad = match ev {
             egui::Event::Key { key, physical_key, pressed: true, .. } => {
@@ -22459,6 +22467,26 @@ fn typed_key(key: egui::Key) -> bool {
     (s.len() == 1 && s != "/") || matches!(key, egui::Key::Minus | egui::Key::Quote | egui::Key::IntlBackslash)
 }
 
+/// A key event as the key in its place on a US keyboard: the Italian layout's '-' key types an apostrophe, its '/'
+/// key types '-', but the original client reads its keys by position (DirectInput scancodes), as movement and the
+/// camera already are here (`App::input`). '/' stays as typed too, as the chat line opens on it on every layout.
+fn key_by_position(ev: &egui::Event) -> egui::Event {
+    match ev {
+        egui::Event::Key { key, physical_key: Some(place), pressed, repeat, modifiers }
+            if *key != *place && *key != egui::Key::Slash =>
+        {
+            egui::Event::Key {
+                key: *place,
+                physical_key: Some(*place),
+                pressed: *pressed,
+                repeat: *repeat,
+                modifiers: *modifiers,
+            }
+        }
+        _ => ev.clone(),
+    }
+}
+
 /// FUN_101b0060, the chat line's gate for Space, '/' and the Full keyboard's keys: no window is tested. The zone loaded
 /// (FUN_10085930; ours: in its scene), not in cinema mode; ours leaves Key Assignment its keys (the classic window on the config stack, the modern page's key list).
 fn chat_opens(w: &World) -> bool {
@@ -22656,6 +22684,28 @@ mod tests {
         let (_, sends) = super::walk_sends(0b10010, &conf, &mut conquest, &mut bf);
         assert_eq!(sends.iter().map(|s| s.0).collect::<Vec<_>>(), [0x0DB, 0x112, 0x05A]);
         assert_eq!(&sends[0].1[0x20..], &[0b10010, 0, 0, 0]);
+    }
+
+    /// The Italian layout's keys reach the game as the keys in their place: its '-' key (an apostrophe) opens the menu,
+    /// its '/' key (a '-') is '/'; Shift+7, which types '/', stays '/'.
+    #[test]
+    fn keys_by_position() {
+        use egui::Key as K;
+        let ev = |key, place| egui::Event::Key {
+            key,
+            physical_key: Some(place),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::default(),
+        };
+        let key = |e: egui::Event| match e {
+            egui::Event::Key { key, .. } => key,
+            _ => unreachable!(),
+        };
+        assert_eq!(key(super::key_by_position(&ev(K::Quote, K::Minus))), K::Minus);
+        assert_eq!(key(super::key_by_position(&ev(K::Minus, K::Slash))), K::Slash);
+        assert_eq!(key(super::key_by_position(&ev(K::Slash, K::Num7))), K::Slash);
+        assert_eq!(key(super::key_by_position(&ev(K::A, K::A))), K::A);
     }
 
     /// Speed 0 (Bind) is 0, not a default; riding doubles, capped at 30.
