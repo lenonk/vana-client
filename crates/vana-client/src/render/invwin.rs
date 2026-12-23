@@ -346,7 +346,7 @@ pub fn push_action_list(
     [fx + fw - LIST_BAR, fy, fh]
 }
 
-/// A category window (mgcmenu, abiselec ...): its children's label sprites and the hand.
+/// A category window (mgcmenu, abiselec ...): its children's label sprites, the cursor's lit, and the hand.
 pub fn push_category(
     b: &mut UiBatch,
     ui: &UiFile,
@@ -358,7 +358,17 @@ pub fn push_category(
     frame: usize,
 ) {
     let (wx, wy) = push_window(b, ui, style, m, w, h);
-    push_children(b, ui, m, wx, wy);
+    // Each child's label sprite as FUN_101144b0 draws a menu's children: the cursor's tinted 0x80805020 and a pixel
+    // up-left, the others 0x80808080 (as screens::push_menu_sel and the action menu's rows).
+    for (k, e) in m.elements.iter().enumerate().skip(1) {
+        let on = k == cursor_child;
+        let (tint, d) = if on { (0x8080_5020, -1.0) } else { (0x8080_8080, 0.0) };
+        for r in e.refs.iter().filter(|r| r.kind == 0) {
+            if let Some(lib) = ui.lib(&r.lib) {
+                b.push_sprite(ui, lib, r.index as usize, wx + e.x as f32 + d, wy + e.y as f32 + d, 1.0, 1.0, tint, 0);
+            }
+        }
+    }
     push_cursor(b, ui, m, wx, wy, cursor_child, frame);
 }
 
