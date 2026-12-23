@@ -206,7 +206,8 @@ impl Start {
             laser_art: None,
             beam: None,
             dot: None,
-            tracked_logged: [None; 2],
+            grip: None,
+            grips: [None; 2],
         })
     }
 }
@@ -351,8 +352,9 @@ pub struct Xr {
     laser_art: Option<LaserArt>,
     beam: Option<Chain>,
     dot: Option<Chain>,
-    /// Each hand's position tracked, as last logged.
-    tracked_logged: [Option<bool>; 2],
+    /// The part a held click pressed on (the drag follows the ray on it), and the parts each ray met this frame.
+    grip: Option<panel::Grip>,
+    grips: [Option<panel::Grip>; 2],
 }
 
 /// The laser's beam and dot images in one colour, and the blit that copies them into their layers.
@@ -408,36 +410,34 @@ impl Xr {
     }
 
     /// The laser: where each hand's aim meets what this frame shows (the UI's parts, or the floating screen).
-    fn point(&mut self, frame: &Frame, screen: xr::Posef, head: Option<(glam::Vec3, f32)>) {
-        for (i, h) in self.hands.iter().enumerate() {
-            let t = h.aim.map(|_| h.tracked);
-            if t.is_some() && t != self.tracked_logged[i] {
-                let side = ["left", "right"][i];
-                match t {
-                    Some(true) => log::info!("VR: the {side} controller's position is tracked"),
-                    _ => log::info!(
-                        "VR: the {side} controller's position is not tracked: its laser starts at arm's reach"
-                    ),
-                }
-                self.tracked_logged[i] = t;
-            }
-        }
-        let rays = [0, 1].map(|i| laser::ray(&self.hands[i], i, head));
+    fn point(&mut self, frame: &Frame, screen: xr::Posef, head: Option<(glam::Vec3, f32)>, dt: f32) {
+        let rays = self.laser.rays(&self.hands, head, dt);
+        let holding = self.laser.holding();
         let hits = match (frame.shown, self.screen.as_ref()) {
             (Shown::Eyes { pieces }, _) if pieces != 0 => {
                 let parts: Vec<&Part> = frame.pieces.iter().filter(|p| p.tip.is_none()).collect();
                 let rects: Vec<_> = parts.iter().map(|p| on_window(p, frame.atlas)).collect();
                 let input: Vec<_> = parts.iter().map(|p| p.input).collect();
                 let window = [frame.atlas[0] / 2, frame.atlas[1] / 2].map(|v| v as f32);
-                rays.map(|r| {
+                let hits = rays.map(|r| {
                     let (from, dir) = r?;
                     self.layout.hit(&rects, &input, window, from, dir, !self.cylinder)
+                });
+                self.grips = hits.map(|h| h.map(|h| h.on));
+                // A drag stays on the part it pressed on, past its edges, wherever the window goes.
+                let mut px = hits.map(|h| h.map(|h| (h.px, h.t)));
+                if let (Some(i), Some(g)) = (holding, self.grip) {
+                    px[i] = rays[i].and_then(|(from, dir)| g.pixel(from, dir, false));
+                }
+                px
+            }
+            (Shown::Screen, Some(s)) => {
+                self.grips = [None; 2];
+                rays.map(|r| {
+                    let (from, dir) = r?;
+                    screen_hit(screen, s.src_size, from, dir)
                 })
             }
-            (Shown::Screen, Some(s)) => rays.map(|r| {
-                let (from, dir) = r?;
-                screen_hit(screen, s.src_size, from, dir)
-            }),
             _ => {
                 self.laser.idle();
                 return;
@@ -446,6 +446,11 @@ impl Xr {
         let on = |l: &laser::Laser| l.beam().and_then(|b| b.at.map(|at| (b, at)));
         let was = on(&self.laser).is_some();
         self.laser.step(&self.hands, rays, hits);
+        self.grip = match (holding, self.laser.holding()) {
+            (None, Some(i)) => self.grips[i],
+            (_, None) => None,
+            _ => self.grip,
+        };
         match (on(&self.laser), was) {
             (Some((b, at)), false) => {
                 let (yaw, pitch) = ((-b.dir.x).atan2(-b.dir.z).to_degrees(), b.dir.y.asin().to_degrees());
@@ -806,7 +811,7 @@ impl Xr {
         if let Some((at, yaw)) = head {
             self.layout.step(at, yaw, frame.pieces.iter().any(|p| p.input), dt);
         }
-        self.point(&frame, pose, head);
+        self.point(&frame, pose, head, dt);
         let (beam, dot) = match (self.laser.beam(), head) {
             (Some(b), Some((head, _))) => (
                 self.beam.as_ref().filter(|_| laser_drawn[0]).and_then(|c| beam_layer(&self.space, c, b, head)),

@@ -265,15 +265,20 @@ desktop window has the focus, and with the Gamepad setting off.
 
 The **laser** (`xr/laser.rs`) points at the UI: a beam from the controller (its aim pose, which the runtime puts at
 the controller's front), and the pointer goes to the window pixel it meets (`panel::Layout::hit`, the same mapping
-the drawn pointer uses), on the lobby's floating screen too. It shows only while it meets the UI or holds a click,
-in the theme's accent colour, with a dot where it meets (the dot keeps its apparent size at any distance). The
-trigger clicks there; pulling the other trigger while that hand points at the UI hands the laser over. A trigger
-pointing at the UI is the laser's, not the pad's; pointing anywhere else it is the pad's trigger as before. A held
-click keeps the pointer still until the aim turns 1.5 degrees (a pull jerks the hand), and never turns the camera.
+the drawn pointer uses), on the lobby's floating screen too. The beam is in the theme's accent colour, with a dot
+where it meets the UI (the dot keeps its apparent size at any distance). The trigger clicks there; pulling the other
+trigger while that hand points at the UI hands the laser over. A trigger pointing at the UI is the laser's, not the
+pad's; pointing anywhere else it is the pad's trigger as before. A held click keeps the pointer still until the aim
+turns a degree (a pull jerks the hand), and never turns the camera. A drag stays on the part it pressed on: the
+pointer follows the ray on that part's surface, past its edges, so a dragged window follows the beam however the
+layout moves round it.
 
-A controller whose position the runtime does not track (orientation only: its position is a stand-in) points from an
-arm's reach below the head, turned with it. The log says which (`the right controller's position is tracked`), and
-every 3 s where the runtime puts both aims and its location flags (`VR: aims: ...`; 0xf is fully tracked).
+The rays are steadied. Runtimes lose a controller's position now and then (the PS VR2 driver often, for moments):
+the location then says valid but not tracked, and the position is mostly where the runtime last saw it, sometimes a
+stand-in far off. An untracked position is followed while it moves no more than 10 cm a frame and kept otherwise;
+before a controller is ever tracked, its beam starts at an arm's reach below the head. Jitter is filtered with the
+one euro filter (smooth while the aim moves slowly, no lag when it moves fast). Every 3 s the log says where the
+runtime puts both aims and their location flags (`VR: aims: ...`; 0xf is fully tracked, 0x7 orientation only).
 
 The mouse works on the lobby's screen as in the world: the game's sprite cursor stands in for a hardware one (the
 headset cannot show the system's arrow) and the mouse is kept in the window.

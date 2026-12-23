@@ -1,7 +1,8 @@
 //! The controllers' laser (ours): one hand points at the UI, the pointer follows the window pixel it meets and its
 //! trigger clicks there. Pulling the other hand's trigger while it points at the UI hands the laser over. A trigger
-//! pointing at the UI is the laser's, not the pad's. The beam shows only while it meets the UI (or holds a click),
-//! in the theme's accent colour, with a dot where it meets.
+//! pointing at the UI is the laser's, not the pad's. The beam is in the theme's accent colour, with a dot where it
+//! meets the UI. The rays are steadied: a position the runtime stops tracking is kept unless it leaps, and jitter is
+//! filtered out of slow aims without lagging fast ones.
 
 use super::input::{Hand, State};
 use glam::Vec3;
@@ -9,13 +10,22 @@ use glam::Vec3;
 /// The trigger's pull that presses, and the pull it must fall under to let go.
 const PRESS: f32 = 0.6;
 const LET_GO: f32 = 0.4;
-/// The beam's length while a held click is off the UI (metres).
+/// The beam's length when it meets nothing (metres).
 const STUB: f32 = 0.4;
+/// An untracked position further than this from the last frame's (metres) is the runtime's stand-in, not the hand.
+const LEAP: f32 = 0.1;
+/// The pointer moves once the laser's pixel has moved this far (the filter's tail would move it every frame).
+const MOVE_PX: f32 = 0.5;
+/// The jitter filter (one euro: cutoff in Hz, rising with speed) for the aim's direction (per radian a second) and its
+/// position (per metre a second), and for the speed itself.
+const DIR_FILTER: (f32, f32) = (1.5, 8.0);
+const POS_FILTER: (f32, f32) = (1.5, 20.0);
+const SPEED_CUTOFF: f32 = 1.0;
 /// Where a controller whose position is not tracked is taken to be, from the head (metres; right, up, ahead negative),
 /// for the right hand; the left's is mirrored.
 const ARM: Vec3 = Vec3::new(0.18, -0.45, -0.3);
 /// A held click keeps the pointer where it pressed until the aim turns this far (radians): a pull jerks the hand.
-const STEADY: f32 = 1.5 * std::f32::consts::PI / 180.0;
+const STEADY: f32 = 1.0 * std::f32::consts::PI / 180.0;
 
 /// What the laser does to the window's pointer.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -46,6 +56,9 @@ pub struct Laser {
     /// Each trigger as the laser's this frame.
     taken: [bool; 2],
     beam: Option<Beam>,
+    /// Per hand: the ray's last origin, and the filters on its origin and direction.
+    origin: [Option<Vec3>; 2],
+    smooth: [[Smooth; 2]; 2],
 }
 
 impl Default for Laser {
@@ -59,6 +72,8 @@ impl Default for Laser {
             acts: Vec::new(),
             taken: [false; 2],
             beam: None,
+            origin: [None; 2],
+            smooth: Default::default(),
         }
     }
 }
@@ -85,7 +100,7 @@ impl Laser {
             self.steady = None;
         }
         if let Some((px, _)) = hits[h]
-            && self.at != Some(px)
+            && self.at.is_none_or(|a| (a[0] - px[0]).abs().max((a[1] - px[1]).abs()) >= MOVE_PX)
             && self.steady.is_none()
         {
             self.acts.push(Act::Move(px));
@@ -99,7 +114,7 @@ impl Laser {
             (self.held, self.steady) = (false, None);
         }
         self.taken = [0, 1].map(|i| hits[i].is_some() || (self.held && i == h));
-        self.beam = rays[h].filter(|_| hits[h].is_some() || self.held).map(|(from, dir)| Beam {
+        self.beam = rays[h].map(|(from, dir)| Beam {
             from,
             dir,
             length: hits[h].map_or(STUB, |(_, t)| t),
@@ -128,22 +143,68 @@ impl Laser {
     pub fn beam(&self) -> Option<Beam> {
         self.beam
     }
+
+    /// The hand holding a click.
+    pub fn holding(&self) -> Option<usize> {
+        self.held.then_some(self.hand)
+    }
+
+    /// Both hands' rays this frame, `dt` seconds on (`ray`, steadied).
+    pub fn rays(&mut self, hands: &State, head: Option<(Vec3, f32)>, dt: f32) -> [Option<(Vec3, Vec3)>; 2] {
+        [0, 1].map(|i| {
+            let h = &hands[i];
+            let Some((from, dir)) = ray(h) else {
+                (self.origin[i], self.smooth[i]) = (None, Default::default());
+                return None;
+            };
+            // Never tracked yet: from an arm's reach below the head.
+            let from = match (h.tracked, self.origin[i], head) {
+                (false, Some(last), _) if last.distance(from) > LEAP => last,
+                (false, None, Some(head)) => arm(i, head),
+                _ => from,
+            };
+            self.origin[i] = Some(from);
+            let [p, d] = &mut self.smooth[i];
+            let from = p.step(from, dt, POS_FILTER);
+            let dir = d.step(dir, dt, DIR_FILTER).try_normalize().unwrap_or(dir);
+            Some((from, dir))
+        })
+    }
 }
 
-/// The aim of hand `side` (0 left, 1 right): from, along. From the controller where its position is tracked; else
-/// from an arm's reach below the head (`head`: where, heading), as the runtime's stand-in position is nowhere real.
-pub fn ray(hand: &Hand, side: usize, head: Option<(Vec3, f32)>) -> Option<(Vec3, Vec3)> {
+/// The one euro filter (Casiez, Roussel and Vogel, 2012) on a vector: smooth when slow, quick when fast.
+#[derive(Clone, Copy, Default)]
+struct Smooth {
+    x: Option<Vec3>,
+    speed: Vec3,
+}
+
+impl Smooth {
+    fn step(&mut self, v: Vec3, dt: f32, (min_cutoff, beta): (f32, f32)) -> Vec3 {
+        let Some(prev) = self.x.filter(|_| dt > 0.0) else {
+            self.x = Some(v);
+            return v;
+        };
+        let alpha = |cutoff: f32| 1.0 / (1.0 + 1.0 / (std::f32::consts::TAU * cutoff * dt));
+        self.speed += ((v - prev) / dt - self.speed) * alpha(SPEED_CUTOFF);
+        let x = prev + (v - prev) * alpha(min_cutoff + beta * self.speed.length());
+        self.x = Some(x);
+        x
+    }
+}
+
+/// The aim of `hand` as the runtime gives it: from, along.
+pub fn ray(hand: &Hand) -> Option<(Vec3, Vec3)> {
     let p = hand.aim.filter(|_| hand.active)?;
     let (o, q) = (p.orientation, p.position);
-    let dir = glam::Quat::from_xyzw(o.x, o.y, o.z, o.w) * Vec3::NEG_Z;
-    let from = match (hand.tracked, head) {
-        (false, Some((at, yaw))) => {
-            let arm = if side == 0 { ARM * Vec3::new(-1.0, 1.0, 1.0) } else { ARM };
-            at + glam::Quat::from_rotation_y(yaw) * arm
-        }
-        _ => Vec3::new(q.x, q.y, q.z),
-    };
-    Some((from, dir))
+    Some((Vec3::new(q.x, q.y, q.z), glam::Quat::from_xyzw(o.x, o.y, o.z, o.w) * Vec3::NEG_Z))
+}
+
+/// Where hand `side` (0 left) is taken to be before its position is ever tracked: an arm's reach below the head
+/// (`head`: where, heading).
+fn arm(side: usize, (at, yaw): (Vec3, f32)) -> Vec3 {
+    let arm = if side == 0 { ARM * Vec3::new(-1.0, 1.0, 1.0) } else { ARM };
+    at + glam::Quat::from_rotation_y(yaw) * arm
 }
 
 /// The beam's image (premultiplied, gamma-encoded RGBA): pixels across, along (the far end first).
@@ -210,7 +271,7 @@ mod tests {
     }
 
     fn step(l: &mut Laser, hands: &State, hits: [Option<([f32; 2], f32)>; 2]) {
-        l.step(hands, [0, 1].map(|i| ray(&hands[i], i, None)), hits);
+        l.step(hands, [0, 1].map(|i| ray(&hands[i])), hits);
     }
 
     #[test]
@@ -228,8 +289,7 @@ mod tests {
         assert_eq!((l.take_acts(), l.taken()), (vec![], [false, true]));
         step(&mut l, &hands(0.0, 0.1), [None, None]);
         assert_eq!((l.take_acts(), l.taken()), (vec![Act::Release], [false, false]));
-        // Off the UI with nothing held: no beam.
-        assert_eq!(l.beam(), None);
+        assert_eq!(l.beam().map(|b| (b.length, b.at)), Some((STUB, None)));
         // Off the UI, a pull is the pad's.
         step(&mut l, &hands(0.0, 1.0), [None, None]);
         assert!(l.take_acts().is_empty());
@@ -250,7 +310,7 @@ mod tests {
         step(&mut l, &turned(0.0, 0.0), [None, Some(([100.0, 50.0], 1.0))]);
         step(&mut l, &turned(0.0, 1.0), [None, Some(([100.0, 50.0], 1.0))]);
         assert_eq!(l.take_acts(), [Act::Move([100.0, 50.0]), Act::Press]);
-        step(&mut l, &turned(1.0, 1.0), [None, Some(([120.0, 50.0], 1.0))]);
+        step(&mut l, &turned(0.5, 1.0), [None, Some(([120.0, 50.0], 1.0))]);
         assert!(l.take_acts().is_empty());
         // Turned on past it: a drag.
         step(&mut l, &turned(2.0, 1.0), [None, Some(([140.0, 50.0], 1.0))]);
@@ -260,14 +320,46 @@ mod tests {
     }
 
     #[test]
-    fn an_untracked_controller_points_from_an_arms_reach() {
-        let mut h = hands(0.0, 0.0)[1];
-        h.aim = Some(xr::Posef { position: xr::Vector3f { x: 5.0, y: 5.0, z: 5.0 }, ..xr::Posef::IDENTITY });
+    fn an_untracked_position_is_kept_unless_it_leaps() {
+        let mut l = Laser::default();
+        let at = |x: f32, tracked: bool| {
+            let mut h = hands(0.0, 0.0);
+            h[1].tracked = tracked;
+            h[1].aim = Some(xr::Posef { position: xr::Vector3f { x, y: 0.0, z: 0.0 }, ..xr::Posef::IDENTITY });
+            h
+        };
         let head = Some((Vec3::new(0.0, 1.6, 0.0), 0.0));
-        assert_eq!(ray(&h, 1, head).unwrap().0, Vec3::new(5.0, 5.0, 5.0));
-        h.tracked = false;
-        assert_eq!(ray(&h, 1, head).unwrap().0, Vec3::new(0.0, 1.6, 0.0) + ARM);
-        assert_eq!(ray(&h, 0, head).unwrap().0.x, -ARM.x);
+        let from = |l: &mut Laser, h: &State| l.rays(h, head, 0.0)[1].unwrap().0;
+        // Never tracked: an arm's reach.
+        assert_eq!(from(&mut l, &at(5.0, false)), Vec3::new(0.0, 1.6, 0.0) + ARM);
+        assert_eq!(from(&mut l, &at(0.3, true)).x, 0.3);
+        // The runtime carrying it on untracked: followed; a leap to a stand-in: kept where it was.
+        assert_eq!(from(&mut l, &at(0.35, false)).x, 0.35);
+        assert_eq!(from(&mut l, &at(1.4, false)).x, 0.35);
+        assert_eq!(from(&mut l, &at(0.5, true)).x, 0.5);
+    }
+
+    #[test]
+    fn slow_jitter_is_filtered_and_fast_moves_are_not() {
+        let mut s = Smooth::default();
+        let dt = 1.0 / 90.0;
+        s.step(Vec3::ZERO, dt, DIR_FILTER);
+        // A tremble of 0.002 rad back and forth.
+        let mut worst: f32 = 0.0;
+        for i in 0..90 {
+            let v = Vec3::X * if i % 2 == 0 { 0.002 } else { -0.002 };
+            worst = worst.max(s.step(v, dt, DIR_FILTER).length());
+        }
+        assert!(worst < 0.0006, "{worst}");
+        // A sweep at 2 rad/s: within 0.03 rad (about one window's width in pixels at 30) once under way.
+        let mut x = 0.0;
+        for _ in 0..90 {
+            x += 2.0 * dt;
+            let got = s.step(Vec3::X * x, dt, DIR_FILTER);
+            if x > 0.5 {
+                assert!((got.x - x).abs() < 0.03, "{} {x}", got.x);
+            }
+        }
     }
 
     #[test]
