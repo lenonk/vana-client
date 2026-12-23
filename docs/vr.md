@@ -247,6 +247,22 @@ headset the atlas is copied into its image (`Mode::Layer`): the colour is divide
 multiplied back, because the runtime
 composites in linear light. Text the UI adds on top (colour with no coverage) stays added light.
 
+## Controllers
+
+OpenXR reads controllers through **actions** (`xr/input.rs`): the game declares what it wants (a stick, a trigger, a
+face button, where the controller points) and suggests, per controller type (an **interaction profile**), which
+inputs those are. The runtime binds them to the controllers in use, translating between types it knows, and can let
+the player rebind them (SteamVR's controller binding screen). Suggested: the PS VR2 Sense controllers
+(`/interaction_profiles/mndx/pssense_controller_mndx`, Monado's, with `XR_MNDX_psvr2_interaction`), Meta Touch,
+Valve Index and the simple controller every runtime has. The log names the profile each hand is bound to.
+
+The controllers play as a gamepad (`gamepad::vr_pad`), through the same path and button layout as a real pad, so
+every pad function works and the Controller settings apply. On the Sense controllers: cross confirms and circle
+cancels (A / B), square and triangle are X / Y (the main menu, the active window), the grips the bumpers, the
+triggers the triggers (macros), the sticks move and turn the camera and press as L3 / R3, Options is Start and
+Create is Back. They have no d-pad, so in a menu the left stick stands in for it. They play whether or not the
+desktop window has the focus, and with the Gamepad setting off.
+
 ## Working without wearing the headset
 
 `scripts/vr/sim.sh` runs any command against a virtual headset: a Monado build's "remote" driver (no hardware is
@@ -258,8 +274,11 @@ running for the real headset.
     MONADO_BUILD=/path/to/monado/build scripts/vr/sim.sh target/release/vana-client vr-check
     MONADO_BUILD=/path/to/monado/build FFXI_VR=1 scripts/vr/sim.sh target/release/vana-client play
 
+The remote driver's controllers (Index-type) are driven by `scripts/vr/controllers.py` while such a run is up, over
+the driver's socket: `scripts/vr/controllers.py left.a=1 wait:0.3 left.a=0 left.stick=0,-1 wait:1 left.stick=0,0`.
+
 ## What comes next
 
-- **Polish (phase 2).** Controller bindings and a pointer that reaches into the world and the UI's parts, the
+- **Polish (phase 2).** A pointer from the controller that reaches into the world and the UI's parts, haptics, the
   upscaler's history per eye.
 - Windows (the code builds there; the OpenXR loader DLL would ship with the client).

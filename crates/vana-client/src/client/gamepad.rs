@@ -527,6 +527,57 @@ fn gilrs_pad(pad: &gilrs::Gamepad) -> Pad {
     }
 }
 
+/// VR: the left stick pushed past half way as the d-pad's buttons, the stick then centred.
+fn stick_dpad(buttons: &mut Vec<u8>, axes: &mut [f32; 6]) {
+    let [x, y] = [axes[0], axes[1]];
+    for (on, b) in [
+        (x > 0.5, Button::DPadRight),
+        (x < -0.5, Button::DPadLeft),
+        (y > 0.5, Button::DPadUp),
+        (y < -0.5, Button::DPadDown),
+    ] {
+        if let Some(&(_, n)) = VIRTUAL.iter().find(|(v, _)| *v == b).filter(|_| on) {
+            buttons.push(n);
+        }
+    }
+    buttons.sort_unstable();
+    buttons.dedup();
+    (axes[0], axes[1]) = (0.0, 0.0);
+}
+
+/// VR: the controllers as an XInput pad: the right hand's lower / upper face buttons A / B (cross confirms, circle
+/// cancels), the left's X / Y, grips the bumpers, triggers the triggers, stick presses L3 / R3, the right menu button
+/// Start, the left Back; the left stick moves, the right turns the camera. `hands`: (active, stick, trigger, squeeze,
+/// click, lower, upper, menu) left, right.
+pub fn vr_pad(hands: [(bool, [f32; 2], f32, f32, bool, bool, bool, bool); 2]) -> Option<Pad> {
+    let [l, r] = hands;
+    if !l.0 && !r.0 {
+        return None;
+    }
+    let held = [
+        (r.6, Button::East),
+        (l.5, Button::West),
+        (l.6, Button::North),
+        (r.5, Button::South),
+        (l.3 > 0.5, Button::LeftTrigger),
+        (l.2 > 0.1, Button::LeftTrigger2),
+        (l.4, Button::LeftThumb),
+        (r.3 > 0.5, Button::RightTrigger),
+        (r.2 > 0.1, Button::RightTrigger2),
+        (r.4, Button::RightThumb),
+        (r.7, Button::Start),
+        (l.7, Button::Select),
+    ];
+    let mut buttons: Vec<u8> = held
+        .iter()
+        .filter(|(on, _)| *on)
+        .filter_map(|(_, b)| VIRTUAL.iter().find(|(v, _)| v == b))
+        .map(|(_, n)| *n)
+        .collect();
+    buttons.sort_unstable();
+    Some(Pad { buttons, axes: [l.1[0], l.1[1], r.1[0], r.1[1], l.2, r.2], di: None })
+}
+
 /// macOS: the pad sends only reports gilrs cannot read (gamepad_mute.rs).
 #[cfg(target_os = "macos")]
 fn mute(pad: &gilrs::Gamepad) -> bool {
@@ -608,6 +659,8 @@ pub struct Gamepad {
     ff: Option<(GamepadId, gilrs::ff::Effect)>,
     ff_level: u16,
     ff_refused: Option<GamepadId>,
+    /// VR: the controllers as a pad this frame (they play before any other, focused or not).
+    vr: Option<Pad>,
 }
 
 /// FUN_10007ae0, the XInput branch, once a retail frame from the pad poll (FUN_10005a40): the frame's rumble sum
@@ -638,6 +691,11 @@ impl Rumble {
 }
 
 impl Gamepad {
+    /// VR: this frame's controllers, as a pad.
+    pub fn set_vr(&mut self, pad: Option<Pad>) {
+        self.vr = pad;
+    }
+
     /// Reads the pads. `focused`: the window has the focus (a pad in the background does nothing, as padmode's
     /// foreground default, unless config gamepad_background). `mods` sees the buttons held (VIRTUAL's numbers), the
     /// sticks and triggers (lx, ly, rx, ry, lt, rt) and whether a pad plays, before the game: the buttons it returns
@@ -662,7 +720,8 @@ impl Gamepad {
             self.retail = r;
         }
         let set = settings(cfg, self.retail.as_ref()).for_dinput(self.plays_dinput());
-        if !set.on && !capture {
+        let vr = self.vr.take();
+        if !set.on && !capture && vr.is_none() {
             mods(&[], [0.0; 6], false);
             // The pad turned off lets the DirectInput device go (a changed padmode000, DAT_10456df0), so a background
             // exclusive acquisition does not hold it from other programs; turned on again it is picked anew.
@@ -690,14 +749,19 @@ impl Gamepad {
             self.maps =
                 Some((padsin.to_string(), padexsin.to_string(), PadMap::parse(padsin), PadMap::parse(padexsin)));
         }
-        let pad = match self.read_pad(&set, dt) {
-            Some(p) if focused || set.background => p,
+        let (is_vr, phys) = (vr.is_some(), self.read_pad(&set, dt));
+        let pad = match vr.or(phys) {
+            Some(p) if focused || set.background || is_vr => p,
             _ => {
                 mods(&[], [0.0; 6], false);
                 return self.release_all();
             }
         };
-        let Pad { mut buttons, axes, di } = pad;
+        let Pad { mut buttons, mut axes, di } = pad;
+        // VR: the controllers have no d-pad; in a menu the left stick stands in for it.
+        if is_vr && (menu || palette || party_cursor || !field) {
+            stick_dpad(&mut buttons, &mut axes);
+        }
         if capture {
             // Buttons already down when it starts (the A that asked) are not presses.
             if !self.capturing {
@@ -1234,6 +1298,24 @@ fn uuid_text(u: [u8; 16]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// VR controllers: cross confirms (A, 3), circle cancels (B, 0), the sticks are the pad's; in a menu the left
+    /// stick is the d-pad. No controller is no pad.
+    #[test]
+    fn vr_controllers_as_a_pad() {
+        let off = (false, [0.0; 2], 0.0, 0.0, false, false, false, false);
+        assert!(vr_pad([off, off]).is_none());
+        let right = (true, [0.5, -0.25], 0.9, 0.0, false, true, true, false);
+        let left = (true, [0.0, 0.8], 0.0, 1.0, false, false, false, true);
+        let p = vr_pad([left, right]).unwrap();
+        // B 0, A 3, LB 8, RT 12, Back 15.
+        assert_eq!(p.buttons, vec![0, 3, 8, 12, 15]);
+        assert_eq!(p.axes, [0.0, 0.8, 0.5, -0.25, 0.0, 0.9]);
+        let (mut b, mut a) = (p.buttons.clone(), p.axes);
+        stick_dpad(&mut b, &mut a);
+        // Up (6) added, the left stick centred.
+        assert_eq!((b, a[..2].to_vec()), (vec![0, 3, 6, 8, 12, 15], vec![0.0, 0.0]));
+    }
 
     fn dev<'a>(buttons: &'a [u8], axis: &'a dyn Fn(u8) -> f32) -> Device<'a> {
         Device { buttons, axis, di: false }

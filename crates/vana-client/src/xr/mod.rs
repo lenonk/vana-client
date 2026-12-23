@@ -14,6 +14,7 @@
 //! draws (`draw_eyes`, or `draw_screen` for the floating screen); `end_frame` hands the images back and ends the
 //! frame with its layers.
 
+pub mod input;
 mod panel;
 
 use crate::render::stereo;
@@ -41,6 +42,8 @@ pub struct Start {
     device_exts: Vec<&'static CStr>,
     /// The runtime draws cylinder layers (XR_KHR_composition_layer_cylinder): the UI's parts bend round the head.
     cylinder: bool,
+    /// The PS VR2 Sense controllers' profile is on (XR_MNDX_psvr2_interaction).
+    psvr2: bool,
 }
 
 /// The runtime's space-separated extension names, as the 'static strings wgpu-hal's callbacks take (made once).
@@ -60,6 +63,10 @@ impl Start {
         let mut exts = xr::ExtensionSet::default();
         exts.khr_vulkan_enable = true;
         exts.khr_composition_layer_cylinder = available.khr_composition_layer_cylinder;
+        let psvr2 = available.other.iter().any(|e| e.as_slice() == input::PSVR2_EXT);
+        if psvr2 {
+            exts.other.push(input::PSVR2_EXT.to_vec());
+        }
         let app = xr::ApplicationInfo {
             application_name: "vana-client",
             application_version: 1,
@@ -86,7 +93,7 @@ impl Start {
         let instance_exts = ext_list(&instance.vulkan_legacy_instance_extensions(system)?);
         let device_exts = ext_list(&instance.vulkan_legacy_device_extensions(system)?);
         log::info!("VR: Vulkan instance extensions {instance_exts:?}, device extensions {device_exts:?}");
-        Ok(Self { instance, system, instance_exts, device_exts, cylinder })
+        Ok(Self { instance, system, instance_exts, device_exts, cylinder, psvr2 })
     }
 
     /// Our Vulkan instance, made by wgpu-hal with the runtime's instance extensions added.
@@ -152,6 +159,14 @@ impl Start {
         let formats = session.enumerate_swapchain_formats().context("listing swapchain formats")?;
         let format = pick_format(&formats).with_context(|| format!("no usable swapchain format in {formats:?}"))?;
         log::info!("VR: session made; swapchain format {format:?}");
+        // No controllers is no reason to stop: the keyboard, mouse and pads still play.
+        let controllers = match input::Controllers::new(&self.instance, &session, self.psvr2) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log::warn!("VR: no controllers: {e:#}");
+                None
+            }
+        };
         Ok(Xr {
             instance: self.instance,
             system: self.system,
@@ -180,6 +195,8 @@ impl Start {
             layer: None,
             frame: None,
             events: xr::EventDataBuffer::new(),
+            controllers,
+            hands: Default::default(),
         })
     }
 }
@@ -315,6 +332,9 @@ pub struct Xr {
     layout: panel::Layout,
     cylinder: bool,
     last_end: Option<std::time::Instant>,
+    /// The controllers' actions, and both hands as last read.
+    controllers: Option<input::Controllers>,
+    hands: input::State,
 }
 
 impl Xr {
@@ -359,6 +379,11 @@ impl Xr {
     /// Settings' VR page: the UI's distance (cm), size and lower half's spread (percent).
     pub fn set_ui_shape(&mut self, distance: u32, size: u32, lower: u32) {
         self.layout.shape = panel::Shape::of(distance, size, lower);
+    }
+
+    /// The controllers as read at this frame's start (left, right).
+    pub fn hands(&self) -> &input::State {
+        &self.hands
     }
 
     /// Whether the runtime paces the frames (its frame wait runs every frame): no other limit is wanted then.
@@ -406,6 +431,9 @@ impl Xr {
         }
         if self.density.is_none() {
             self.density = self.density(time);
+        }
+        if let Some(c) = self.controllers.as_mut() {
+            self.hands = c.sync(&self.session, &self.space, time);
         }
         if !state.should_render {
             return Ok(None);

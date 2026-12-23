@@ -19228,6 +19228,12 @@ impl App {
         };
         #[cfg(windows)]
         self.gamepad.set_window(&gfx.window);
+        #[cfg(any(target_os = "linux", windows))]
+        self.gamepad.set_vr(self.xr.as_ref().and_then(|x| {
+            gamepad::vr_pad(
+                x.hands().map(|h| (h.active, h.stick, h.trigger, h.squeeze, h.click, h.lower, h.upper, h.menu)),
+            )
+        }));
         let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
         let sum = if let Phase::World(w) = &self.phase { rumble_sum(w) } else { 0 };
