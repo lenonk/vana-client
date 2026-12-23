@@ -16381,7 +16381,8 @@ impl App {
         }
         let busy = self.busy || self.lobby_popup.is_some();
         let status = self.status.clone();
-        let (mut apply, mut save) = (false, false);
+        let (mut apply, mut save, mut stop_vr) = (false, false, false);
+        let vr_running = self.vr_running();
         let mut settings_new = false;
         let mut lobby_apply = LobbyApply::default();
         // The game UI is the only UI: until its data loads nothing draws, and if it fails one plain error shows.
@@ -17204,6 +17205,7 @@ impl App {
                                     let mut s = settings::SettingsUi::open(&self.cfg, window);
                                     s.monitors = self.monitors.clone();
                                     s.gpus = self.gpus.clone();
+                                    s.s.vr_running = vr_running;
                                     let v = self.lobby_values.get(0xa8);
                                     (s.s.music, s.s.effects) = (v, v);
                                     self.lobby_settings = Some(s);
@@ -17286,6 +17288,7 @@ impl App {
                                             let mut s = settings::SettingsUi::open(&self.cfg, window);
                                             s.monitors = self.monitors.clone();
                                             s.gpus = self.gpus.clone();
+                                            s.s.vr_running = vr_running;
                                             let v = self.lobby_values.get(0xa8);
                                             (s.s.music, s.s.effects) = (v, v);
                                             self.lobby_settings = Some(s);
@@ -17335,6 +17338,7 @@ impl App {
                                 if s.dirty {
                                     s.dirty = false;
                                     s.s.store(&mut self.cfg);
+                                    stop_vr |= std::mem::take(&mut s.s.vr_stop);
                                     // The lobby has one volume (0xa8): the row changed sets both.
                                     let old = self.lobby_values.get(0xa8);
                                     let v = if s.s.music != old { s.s.music } else { s.s.effects };
@@ -18206,6 +18210,7 @@ impl App {
                     let mut s = settings::SettingsUi::open_kind(&self.cfg, window, kind);
                     s.monitors = self.monitors.clone();
                     s.gpus = self.gpus.clone();
+                    s.s.vr_running = vr_running;
                     s.in_game = true;
                     s.profiles = uiconf::others(world);
                     s.scope_at = Some(uiconf::at(world));
@@ -18330,6 +18335,7 @@ impl App {
                 if let Some(s) = world.settings.as_mut().filter(|s| s.dirty) {
                     s.dirty = false;
                     s.s.store(&mut self.cfg);
+                    stop_vr |= std::mem::take(&mut s.s.vr_stop);
                     apply = true;
                     // UI Setup's Reset: this character's saved places go; From: another setup copied in; the row reads As
                     // Moved again.
@@ -18418,6 +18424,9 @@ impl App {
         }
         if apply {
             self.apply_settings();
+        }
+        if stop_vr {
+            self.stop_vr();
         }
         if save && let Err(e) = self.cfg.save() {
             log::error!("saving the config: {e:#}");
@@ -20382,6 +20391,24 @@ impl App {
         }
         self.set_vr_paced(false);
         None
+    }
+
+    /// Whether VR runs now.
+    fn vr_running(&self) -> bool {
+        #[cfg(any(target_os = "linux", windows))]
+        return self.xr.is_some();
+        #[cfg(not(any(target_os = "linux", windows)))]
+        false
+    }
+
+    /// Settings' VR turned off: VR ends now and the game goes on on the monitor (on again needs a restart: the GPU is
+    /// opened the way the runtime asks at start-up).
+    fn stop_vr(&mut self) {
+        #[cfg(any(target_os = "linux", windows))]
+        if self.xr.take().is_some() {
+            log::info!("VR: turned off in Settings");
+            self.set_vr_paced(false);
+        }
     }
 
     /// VR: while the headset's frame wait paces the frames, the frame limit and the window's vsync stand aside (a

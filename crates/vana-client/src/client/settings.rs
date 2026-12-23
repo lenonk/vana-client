@@ -56,6 +56,9 @@ pub struct Settings {
     /// UI Setup's Reset pressed: this character's modern panels go back to where they start; its From: the setup
     /// in SettingsUi::profiles copied in (neither kept).
     pub reset_places: bool,
+    /// VR runs now (started by the config or FFXI_VR), and the row turned it off: the client ends it.
+    pub vr_running: bool,
+    pub vr_stop: bool,
     pub copy_ui: Option<usize>,
     /// Edit Layout pressed: the layout editor opens.
     pub edit_layout: bool,
@@ -111,6 +114,8 @@ impl Settings {
             modern_theme: c.modern_theme.clone(),
             mods: crate::modpack::merged(&c.mods, &crate::modpack::folders()),
             reset_places: false,
+            vr_running: false,
+            vr_stop: false,
             copy_ui: None,
             edit_layout: false,
             gamepad: c.gamepad,
@@ -838,10 +843,10 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
     const VR: &[SRow] = &[
         row(
             "VR",
-            "Shows the game in a VR headset through OpenXR. Start the headset's runtime (SteamVR, Monado) first. Off plays on the monitor (not retail).",
+            "Shows the game in a VR headset through OpenXR. Start the headset's runtime (SteamVR, Monado) first. Turning it on takes effect on restart; turning it off leaves VR at once and plays on the monitor (not retail).",
             Vr,
             OFF_ON,
-            Restart,
+            Now,
         ),
         row(
             "VR Resolution",
@@ -1254,7 +1259,7 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness,
             Val::Neural => self.s.neural as u32,
             Val::DrawDistance => self.s.draw_distance,
-            Val::Vr => self.s.vr as u32,
+            Val::Vr => (self.s.vr || self.s.vr_running) as u32,
             Val::VrResolution => self.s.vr_resolution,
             Val::VrUiDistance => self.s.vr_ui_distance,
             Val::VrUiWidth => self.s.vr_ui_width,
@@ -1335,7 +1340,12 @@ impl SettingsUi {
             Val::UpscaleSharpness => self.s.upscale_sharpness = x,
             Val::Neural => self.neural_do(x),
             Val::DrawDistance => self.s.draw_distance = x,
-            Val::Vr => self.s.vr = x != 0,
+            Val::Vr => {
+                self.s.vr = x != 0;
+                if x == 0 && std::mem::take(&mut self.s.vr_running) {
+                    self.s.vr_stop = true;
+                }
+            }
             Val::VrResolution => self.s.vr_resolution = x,
             Val::VrUiDistance => self.s.vr_ui_distance = x,
             Val::VrUiWidth => self.s.vr_ui_width = x,
@@ -3135,6 +3145,19 @@ mod tests {
 
     /// Settings: Left / Right turn the page on a slider row, move between buttons on a buttons row, and always turn
     /// it with the page modifier; the page wraps.
+    /// VR started by FFXI_VR shows On whatever the config says; Off asks the client to end it and is saved.
+    #[test]
+    fn vr_off_ends_a_running_vr() {
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        ui.s.vr_running = true;
+        assert_eq!(ui.get(Val::Vr), 1);
+        ui.set(Val::Vr, 0);
+        assert_eq!((ui.get(Val::Vr), ui.s.vr_stop, ui.s.vr), (0, true, false));
+        let mut ui = SettingsUi::open(&Config::default(), [1280, 800]);
+        ui.set(Val::Vr, 1);
+        assert_eq!((ui.get(Val::Vr), ui.s.vr_stop, ui.s.vr), (1, false, true));
+    }
+
     #[test]
     fn pages_turn() {
         let c = Config::default();
