@@ -154,7 +154,19 @@ impl Stamps {
             _ => String::new(),
         }
     }
+
+    /// The column the every-line stamps stand in, their widest text and its space (0 with them off): each line's text
+    /// starts after it and its wrapped rows stay in line with it. Ours; retail's chat stamps take none.
+    pub fn column(&self, width: impl Fn(&str) -> f32) -> f32 {
+        if !self.all {
+            return 0.0;
+        }
+        (0..10u8).map(|d| width(&self.text([0; 3], true).replace(['0', '1', '2'], &d.to_string()))).fold(0.0, f32::max)
+    }
 }
+
+/// A row's timestamp bytes when it continues a line whose stamp stands in the column (`Stamps::column`).
+const HANG: usize = usize::MAX;
 
 #[derive(Default)]
 pub struct LogWin {
@@ -503,7 +515,8 @@ pub fn tab_shows(filter: u8, route: &Route, mode: Option<u8>, gm: bool) -> bool 
     }
 }
 
-/// A wrapped row: its text, colour, timestamp bytes and the log line it came from.
+/// A wrapped row: its text, colour, timestamp bytes (HANG: none, but in line with the stamped row's text) and the log
+/// line it came from.
 pub type Row = (String, [u8; 4], usize, usize);
 
 /// A full log tab's rows (wrapped at window 1's width) and what they were built from: the filter, the log's length and
@@ -704,6 +717,12 @@ impl LogWin {
         // FUN_10129090: a chat line (its mode word's second byte has no low bits) takes German's quotation marks after
         // the expansion (its 0x800-byte buffer). Retail keeps them in the log; ours draws them.
         let line = if is_chat { crate::dat::font::german_quotes_str(line, 0x800) } else { line.as_str().into() };
+        let col = self.stamps.column(|t| gu.text_width(t));
+        if col > 0.0 {
+            return hung(&st, gu.wrap_indent(&line, tw - col, indent))
+                .map(|(piece, n)| (piece, *colour, n, k))
+                .collect();
+        }
         let rows = gu.wrap_indent(&format!("{st}{line}"), tw, indent);
         rows.into_iter()
             .enumerate()
@@ -1092,8 +1111,17 @@ impl LogWin {
         }
         gu.clip(Some([x0, y0 + 3.0, w, (bottom - (y0 + 3.0)).max(0.0)]));
         let rows = self.full_rows(fl.filter);
+        let col = self.stamps.column(|t| gu.text_width(t));
         for (i, (line, colour, st, _)) in rows.iter().rev().skip(fl.scroll).take(n).enumerate() {
-            stamped(gu, line, *st, x0 + 4.0, bottom + yoff - 16.0 - 16.0 * i as f32, *colour, self.stamps.colour);
+            stamped(
+                gu,
+                line,
+                *st,
+                x0 + 4.0,
+                bottom + yoff - 16.0 - 16.0 * i as f32,
+                *colour,
+                (self.stamps.colour, col),
+            );
         }
         gu.clip(None);
         // Child 1 (the hand, anc_s) at the cursor row: (x0 + 3, yb - 15), yb = bottom + 16 (row - lines) (inferred
@@ -1211,13 +1239,15 @@ impl LogWin {
         gu.clip(Some(clip));
         // FUN_101622e0: the kaipage arrow after the newest drawn row of the waiting page (none once the rem took it).
         let mut newest = None;
+        let col = self.stamps.column(|t| gu.text_width(t));
         for (k, (line, colour, st, n)) in
             self.wrapped.iter().rev().skip(a.pending).take(a.draw_n().saturating_sub(r)).enumerate()
         {
             let y = (y1 - 4.0) - 16.0 * (k as f32 + 1.0) + a.off as f32;
-            stamped(gu, line, *st, x0 + 4.0, y, *colour, self.stamps.colour);
+            let end = stamped(gu, line, *st, x0 + 4.0, y, *colour, (self.stamps.colour, col));
             if newest.is_none() && !self.rem.shown && chat.mark(*n) == 1 {
-                newest = Some((x0 + 4.0, y, line.clone()));
+                // Its x such that the line ends where the row's text does.
+                newest = Some((end - gu.text_width(line), y, line.clone()));
             }
         }
         gu.clip(None);
@@ -1225,20 +1255,58 @@ impl LogWin {
     }
 }
 
-/// A wrapped line whose first `st` bytes are a timestamp, drawn in its colour.
-fn stamped(gu: &mut GameUi, line: &str, st: usize, x: f32, y: f32, colour: [u8; 4], stamp: [u8; 4]) {
-    if st == 0 {
-        gu.text(line, x, y, 0, colour);
-        return;
+/// The rows of a line whose stamp `st` stands in the column: the first after its stamp, the others in line with it.
+fn hung(st: &str, mut rows: Vec<String>) -> impl Iterator<Item = (String, usize)> {
+    if rows.is_empty() {
+        rows.push(String::new());
     }
-    let (head, rest) = line.split_at(st);
-    gu.text(head, x, y, 0, stamp);
-    gu.text(rest, x + gu.text_width(head), y, 0, colour);
+    rows.into_iter().enumerate().map(move |(i, piece)| match i {
+        0 => (format!("{st}{piece}"), st.trim_end().len()),
+        _ => (piece, HANG),
+    })
+}
+
+/// A wrapped line whose first `st` bytes are a timestamp, drawn in its colour; its text after the stamps' column when
+/// there is one (`col` over 0). Returns the text's right end.
+fn stamped(
+    gu: &mut GameUi,
+    line: &str,
+    st: usize,
+    x: f32,
+    y: f32,
+    colour: [u8; 4],
+    (stamp, col): ([u8; 4], f32),
+) -> f32 {
+    let (head, rest) = if st == HANG { ("", line) } else { line.split_at(st) };
+    if !head.is_empty() {
+        gu.text(head, x, y, 0, stamp);
+    }
+    let (rest, x) = match st {
+        0 => (rest, x),
+        _ if col > 0.0 => (if st == HANG { rest } else { rest.strip_prefix(' ').unwrap_or(rest) }, x + col),
+        _ => (rest, x + gu.text_width(head)),
+    };
+    gu.text(rest, x, y, 0, colour);
+    x + gu.text_width(rest)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The every-line stamps take a column as wide as their widest text; a line's other rows hang in it. Retail's chat
+    /// stamps (all off) take none.
+    #[test]
+    fn stamps_take_a_column() {
+        let width = |t: &str| t.chars().map(|c| if c == '1' { 4.0 } else { 6.0 }).sum::<f32>();
+        let all = Stamps { all: true, ..Default::default() };
+        assert_eq!(all.column(width), width("[00:00:00] "));
+        assert_eq!(Stamps { mode: 1, ..all }.column(width), width("[00:00] "));
+        assert_eq!(Stamps { mode: 2, ..Default::default() }.column(width), 0.0);
+        let rows: Vec<_> = hung("[10:31:51] ", vec!["Have you met".into(), "them?".into()]).collect();
+        assert_eq!(rows, [("[10:31:51] Have you met".to_string(), 10), ("them?".to_string(), HANG)]);
+        assert_eq!(hung("[10:31:51] ", vec![]).collect::<Vec<_>>(), [("[10:31:51] ".to_string(), 10)]);
+    }
 
     /// FUN_1015ae90 at 100 %: W - 160 (frame W - 146) from 512 up; never under 352. Say is sprite 276.
     #[test]
