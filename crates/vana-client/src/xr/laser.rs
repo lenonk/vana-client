@@ -1,6 +1,6 @@
 //! The controllers' laser (ours): one hand points at the UI, the pointer follows the window pixel it meets and its
-//! trigger clicks there. Pulling the other hand's trigger while it points at the UI hands the laser over. A trigger
-//! pointing at the UI is the laser's, not the pad's. The beam is in the theme's accent colour, with a dot where it
+//! trigger clicks there. Pulling the other hand's trigger hands the laser over (and clicks, on the UI); that pull is
+//! the laser's, as is a trigger pointing at the UI, never the pad's. The beam is in the theme's accent colour, with a dot where it
 //! meets the UI. The rays are steadied: while the runtime has lost a controller's position the last tracked one is
 //! held (the runtime's own guess drifts), the beam glides back when it is found, and jitter is filtered out of slow
 //! aims without lagging fast ones.
@@ -11,8 +11,8 @@ use glam::Vec3;
 /// The trigger's pull that presses, and the pull it must fall under to let go.
 const PRESS: f32 = 0.6;
 const LET_GO: f32 = 0.4;
-/// The beam's length when it meets nothing (metres).
-const STUB: f32 = 0.4;
+/// The beam's length when it meets neither the UI nor the surface the UI is on (metres).
+const FAR: f32 = 3.0;
 /// How fast the beam glides to where a controller is found again (the time constant, seconds).
 const GLIDE: f32 = 0.12;
 /// The pointer moves once the laser's pixel has moved this far (the filter's tail would move it every frame).
@@ -50,6 +50,8 @@ pub struct Laser {
     hand: usize,
     pulled: [bool; 2],
     held: bool,
+    /// The hand whose pull handed it the laser off the UI, until let go.
+    switch: Option<usize>,
     /// The aim when the click pressed, until it turns past STEADY.
     steady: Option<Vec3>,
     at: Option<[f32; 2]>,
@@ -72,6 +74,7 @@ impl Default for Laser {
             hand: 1,
             pulled: [false; 2],
             held: false,
+            switch: None,
             steady: None,
             at: None,
             acts: Vec::new(),
@@ -87,8 +90,15 @@ impl Default for Laser {
 }
 
 impl Laser {
-    /// One frame: the hands, their rays (`ray`) and where each meets the UI (window pixel, distance).
-    pub fn step(&mut self, hands: &State, rays: [Option<(Vec3, Vec3)>; 2], hits: [Option<([f32; 2], f32)>; 2]) {
+    /// One frame: the hands, their rays (`rays`), where each meets the UI (window pixel, distance) and, off it, how
+    /// far the surface the UI is on is (where the beam ends).
+    pub fn step(
+        &mut self,
+        hands: &State,
+        rays: [Option<(Vec3, Vec3)>; 2],
+        hits: [Option<([f32; 2], f32)>; 2],
+        ends: [Option<f32>; 2],
+    ) {
         let mut pressed = [false; 2];
         for (i, h) in hands.iter().enumerate() {
             let pull = if h.active { h.trigger } else { 0.0 };
@@ -97,8 +107,14 @@ impl Laser {
             pressed[i] = self.pulled[i] && !was;
         }
         let other = 1 - self.hand;
-        if !self.held && pressed[other] && hits[other].is_some() {
+        if !self.held && pressed[other] {
             self.hand = other;
+            log::info!("VR: the laser goes to the {} hand", SIDES[other]);
+            // Off the UI the pull only hands the laser over: kept from the pad until let go.
+            self.switch = hits[other].is_none().then_some(other);
+        }
+        if self.switch.is_some_and(|i| !self.pulled[i]) {
+            self.switch = None;
         }
         let h = self.hand;
         let aim = rays[h].map(|r| r.1);
@@ -114,18 +130,18 @@ impl Laser {
             self.acts.push(Act::Move(px));
             self.at = Some(px);
         }
-        if !self.held && pressed[h] && hits[h].is_some() {
+        if !self.held && pressed[h] && hits[h].is_some() && self.switch.is_none() {
             self.acts.push(Act::Press);
             (self.held, self.steady) = (true, aim);
         } else if self.held && !self.pulled[h] {
             self.acts.push(Act::Release);
             (self.held, self.steady) = (false, None);
         }
-        self.taken = [0, 1].map(|i| hits[i].is_some() || (self.held && i == h));
+        self.taken = [0, 1].map(|i| hits[i].is_some() || (self.held && i == h) || self.switch == Some(i));
         self.beam = rays[h].map(|(from, dir)| Beam {
             from,
             dir,
-            length: hits[h].map_or(STUB, |(_, t)| t),
+            length: hits[h].map(|(_, t)| t).or(ends[h]).unwrap_or(FAR),
             at: hits[h].map(|(px, _)| px),
         });
     }
@@ -303,7 +319,7 @@ mod tests {
     }
 
     fn step(l: &mut Laser, hands: &State, hits: [Option<([f32; 2], f32)>; 2]) {
-        l.step(hands, [0, 1].map(|i| ray(&hands[i])), hits);
+        l.step(hands, [0, 1].map(|i| ray(&hands[i])), hits, [None, Some(2.0)]);
     }
 
     #[test]
@@ -321,7 +337,8 @@ mod tests {
         assert_eq!((l.take_acts(), l.taken()), (vec![], [false, true]));
         step(&mut l, &hands(0.0, 0.1), [None, None]);
         assert_eq!((l.take_acts(), l.taken()), (vec![Act::Release], [false, false]));
-        assert_eq!(l.beam().map(|b| (b.length, b.at)), Some((STUB, None)));
+        // Off the UI: on to the surface it is on.
+        assert_eq!(l.beam().map(|b| (b.length, b.at)), Some((2.0, None)));
         // Off the UI, a pull is the pad's.
         step(&mut l, &hands(0.0, 1.0), [None, None]);
         assert!(l.take_acts().is_empty());
@@ -412,6 +429,23 @@ mod tests {
         let d = dot_pixels([200, 100, 50]);
         let at = |x: u32, y: u32| d[((y * DOT_PX + x) * 4 + 3) as usize];
         assert_eq!((at(0, 0), at(DOT_PX / 2, DOT_PX / 2)), (0, 255));
+    }
+
+    #[test]
+    fn the_other_trigger_off_the_ui_takes_the_laser_and_not_the_pad() {
+        let mut l = Laser::default();
+        step(&mut l, &hands(0.0, 0.0), [None, None]);
+        step(&mut l, &hands(1.0, 0.0), [None, None]);
+        assert_eq!((l.take_acts(), l.taken(), l.hand), (vec![], [true, false], 0));
+        // Held, then let go: the next pull off the UI is the pad's.
+        step(&mut l, &hands(1.0, 0.0), [None, None]);
+        assert_eq!(l.taken(), [true, false]);
+        step(&mut l, &hands(0.0, 0.0), [None, None]);
+        step(&mut l, &hands(1.0, 0.0), [None, None]);
+        assert_eq!((l.taken(), l.hand), ([false, false], 0));
+        // And back.
+        step(&mut l, &hands(1.0, 1.0), [None, None]);
+        assert_eq!((l.taken(), l.hand), ([false, true], 1));
     }
 
     #[test]

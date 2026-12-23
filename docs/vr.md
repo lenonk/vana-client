@@ -265,10 +265,12 @@ desktop window has the focus, and with the Gamepad setting off.
 
 The **laser** (`xr/laser.rs`) points at the UI: a beam from the controller (its aim pose, which the runtime puts at
 the controller's front), and the pointer goes to the window pixel it meets (`panel::Layout::hit`, the same mapping
-the drawn pointer uses), on the lobby's floating screen too. The beam is in the theme's accent colour, with a dot
-where it meets the UI (the dot keeps its apparent size at any distance). The trigger clicks there; pulling the other
-trigger while that hand points at the UI hands the laser over. A trigger pointing at the UI is the laser's, not the
-pad's; pointing anywhere else it is the pad's trigger as before. A held click keeps the pointer still until the aim
+the drawn pointer uses), on the lobby's floating screen too. The beam always shows, in the theme's accent colour: off
+the windows it runs on to the surface they are on (the cylinder, or the lobby screen's plane), so its end shows where
+it is about to land, with a dot at its end (the dot keeps its apparent size at any distance). The trigger clicks;
+pulling the other hand's trigger hands the laser over, wherever it points (on the UI the pull clicks too; off it the
+pull is kept from the pad). A trigger pointing at the UI is the laser's, not the pad's; pointing anywhere else it is
+the pad's trigger as before. A held click keeps the pointer still until the aim
 turns a degree (a pull jerks the hand), and never turns the camera. A drag stays on the part it pressed on: the
 pointer follows the ray on that part's surface, past its edges, so a dragged window follows the beam however the
 layout moves round it.

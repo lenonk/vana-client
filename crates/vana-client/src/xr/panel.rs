@@ -218,6 +218,12 @@ impl Layout {
         })
     }
 
+    /// How far along a ray the cylinder the windows are on is (the laser's end between windows).
+    pub fn surface(&self, from: Vec3, dir: Vec3) -> Option<f32> {
+        let p = Place { axis: self.body.anchor, yaw: 0.0, radius: self.shape.radius, angle: 0.0, height: 0.0 };
+        section_hit(&p, from, dir, false).map(|(_, t)| t)
+    }
+
     /// The rects pushed apart, and the keyed ones' shift to the middle (yaw, height per radius, radius).
     fn moved(&self, rects: &[[f32; 4]], input: &[bool], window: [f32; 2]) -> (Vec<[f32; 4]>, Option<[f32; 3]>) {
         let mut rects = rects.to_vec();

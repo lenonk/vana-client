@@ -413,8 +413,8 @@ impl Xr {
     fn point(&mut self, frame: &Frame, screen: xr::Posef, head: Option<(glam::Vec3, f32)>, dt: f32) {
         let rays = self.laser.rays(&self.hands, head, dt);
         let holding = self.laser.holding();
-        let hits = match (frame.shown, self.screen.as_ref()) {
-            (Shown::Eyes { pieces }, _) if pieces != 0 => {
+        let (hits, ends) = match (frame.shown, self.screen.as_ref()) {
+            (Shown::Eyes { .. }, _) => {
                 let parts: Vec<&Part> = frame.pieces.iter().filter(|p| p.tip.is_none()).collect();
                 let rects: Vec<_> = parts.iter().map(|p| on_window(p, frame.atlas)).collect();
                 let input: Vec<_> = parts.iter().map(|p| p.input).collect();
@@ -429,14 +429,14 @@ impl Xr {
                 if let (Some(i), Some(g)) = (holding, self.grip) {
                     px[i] = rays[i].and_then(|(from, dir)| g.pixel(from, dir, false));
                 }
-                px
+                (px, rays.map(|r| r.and_then(|(from, dir)| self.layout.surface(from, dir))))
             }
             (Shown::Screen, Some(s)) => {
                 self.grips = [None; 2];
-                rays.map(|r| {
-                    let (from, dir) = r?;
-                    screen_hit(screen, s.src_size, from, dir)
-                })
+                let at = |bounded| {
+                    rays.map(|r| r.and_then(|(from, dir)| screen_hit(screen, s.src_size, from, dir, bounded)))
+                };
+                (at(true), at(false).map(|h| h.map(|h| h.1)))
             }
             _ => {
                 self.laser.idle();
@@ -445,7 +445,7 @@ impl Xr {
         };
         let on = |l: &laser::Laser| l.beam().and_then(|b| b.at.map(|at| (b, at)));
         let was = on(&self.laser).is_some();
-        self.laser.step(&self.hands, rays, hits);
+        self.laser.step(&self.hands, rays, hits, ends);
         self.grip = match (holding, self.laser.holding()) {
             (None, Some(i)) => self.grips[i],
             (_, None) => None,
@@ -926,7 +926,13 @@ fn v3(p: xr::Vector3f) -> glam::Vec3 {
 }
 
 /// Where a ray meets the floating screen at `pose`: the game's pixel (`src` big) and the distance.
-fn screen_hit(pose: xr::Posef, src: [u32; 2], from: glam::Vec3, dir: glam::Vec3) -> Option<([f32; 2], f32)> {
+fn screen_hit(
+    pose: xr::Posef,
+    src: [u32; 2],
+    from: glam::Vec3,
+    dir: glam::Vec3,
+    bounded: bool,
+) -> Option<([f32; 2], f32)> {
     use glam::Vec3;
     let o = pose.orientation;
     let (rot, c) = (glam::Quat::from_xyzw(o.x, o.y, o.z, o.w), v3(pose.position));
@@ -939,7 +945,7 @@ fn screen_hit(pose: xr::Posef, src: [u32; 2], from: glam::Vec3, dir: glam::Vec3)
     let h = from + dir * t - c;
     let height = SCREEN_WIDTH * src[1] as f32 / src[0].max(1) as f32;
     let (u, v) = (h.dot(rot * Vec3::X) / SCREEN_WIDTH + 0.5, 0.5 - h.dot(rot * Vec3::Y) / height);
-    (t > 0.0 && (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v))
+    (t > 0.0 && (!bounded || (0.0..1.0).contains(&u) && (0.0..1.0).contains(&v)))
         .then_some(([u * src[0] as f32, v * src[1] as f32], t))
 }
 
@@ -969,14 +975,13 @@ fn beam_layer<'a>(
     )
 }
 
-/// The laser's dot where the beam meets the UI, facing the head, as big as it is far.
+/// The laser's dot where the beam ends, facing the head, as big as it is far.
 fn dot_layer<'a>(
     space: &'a xr::Space,
     c: &'a Chain,
     b: laser::Beam,
     head: glam::Vec3,
 ) -> Option<xr::CompositionLayerQuad<'a, xr::Vulkan>> {
-    b.at?;
     let at = b.from + b.dir * b.length;
     let z = (head - at).try_normalize()?;
     let x = glam::Vec3::Y.cross(z).try_normalize()?;
