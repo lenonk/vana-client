@@ -1,8 +1,9 @@
 //! The controllers' laser (ours): one hand points at the UI, the pointer follows the window pixel it meets and its
 //! trigger clicks there. Pulling the other hand's trigger while it points at the UI hands the laser over. A trigger
 //! pointing at the UI is the laser's, not the pad's. The beam is in the theme's accent colour, with a dot where it
-//! meets the UI. The rays are steadied: a position the runtime stops tracking is kept unless it leaps, and jitter is
-//! filtered out of slow aims without lagging fast ones.
+//! meets the UI. The rays are steadied: while the runtime has lost a controller's position the last tracked one is
+//! held (the runtime's own guess drifts), the beam glides back when it is found, and jitter is filtered out of slow
+//! aims without lagging fast ones.
 
 use super::input::{Hand, State};
 use glam::Vec3;
@@ -12,8 +13,8 @@ const PRESS: f32 = 0.6;
 const LET_GO: f32 = 0.4;
 /// The beam's length when it meets nothing (metres).
 const STUB: f32 = 0.4;
-/// An untracked position further than this from the last frame's (metres) is the runtime's stand-in, not the hand.
-const LEAP: f32 = 0.1;
+/// How fast the beam glides to where a controller is found again (the time constant, seconds).
+const GLIDE: f32 = 0.12;
 /// The pointer moves once the laser's pixel has moved this far (the filter's tail would move it every frame).
 const MOVE_PX: f32 = 0.5;
 /// The jitter filter (one euro: cutoff in Hz, rising with speed) for the aim's direction (per radian a second) and its
@@ -56,8 +57,12 @@ pub struct Laser {
     /// Each trigger as the laser's this frame.
     taken: [bool; 2],
     beam: Option<Beam>,
-    /// Per hand: the ray's last origin, and the filters on its origin and direction.
+    /// Per hand: the last tracked position, whether it is tracked now, the last ray, the glide still to go (origin,
+    /// direction) and the filters on the origin and direction.
     origin: [Option<Vec3>; 2],
+    tracked: [bool; 2],
+    last: [Option<(Vec3, Vec3)>; 2],
+    glide: [(Vec3, Vec3); 2],
     smooth: [[Smooth; 2]; 2],
 }
 
@@ -73,6 +78,9 @@ impl Default for Laser {
             taken: [false; 2],
             beam: None,
             origin: [None; 2],
+            tracked: [false; 2],
+            last: [None; 2],
+            glide: [(Vec3::ZERO, Vec3::ZERO); 2],
             smooth: Default::default(),
         }
     }
@@ -153,17 +161,39 @@ impl Laser {
     pub fn rays(&mut self, hands: &State, head: Option<(Vec3, f32)>, dt: f32) -> [Option<(Vec3, Vec3)>; 2] {
         [0, 1].map(|i| {
             let h = &hands[i];
-            let Some((from, dir)) = ray(h) else {
-                (self.origin[i], self.smooth[i]) = (None, Default::default());
+            let Some((raw, dir)) = ray(h) else {
+                (self.origin[i], self.last[i], self.smooth[i]) = (None, None, Default::default());
                 return None;
             };
-            // Never tracked yet: from an arm's reach below the head.
+            // Lost: held where last tracked (never tracked yet: an arm's reach below the head).
             let from = match (h.tracked, self.origin[i], head) {
-                (false, Some(last), _) if last.distance(from) > LEAP => last,
+                (true, ..) => {
+                    self.origin[i] = Some(raw);
+                    raw
+                }
+                (false, Some(held), _) => held,
                 (false, None, Some(head)) => arm(i, head),
-                _ => from,
+                (false, None, None) => raw,
             };
-            self.origin[i] = Some(from);
+            // Found again (or lost): from the last ray, gliding to the new one.
+            if h.tracked != self.tracked[i] {
+                self.tracked[i] = h.tracked;
+                if let Some((f, d)) = self.last[i] {
+                    self.glide[i] = (f - from, d - dir);
+                    if h.tracked && f.distance(from) > 0.1 {
+                        log::info!(
+                            "VR: the {} controller found {:.0} cm from where it was held",
+                            SIDES[i],
+                            f.distance(from) * 100.0
+                        );
+                    }
+                }
+            }
+            let k = (-dt.max(0.0) / GLIDE).exp();
+            let g = &mut self.glide[i];
+            (g.0, g.1) = (g.0 * k, g.1 * k);
+            let (from, dir) = (from + g.0, (dir + g.1).try_normalize().unwrap_or(dir));
+            self.last[i] = Some((from, dir));
             let [p, d] = &mut self.smooth[i];
             let from = p.step(from, dt, POS_FILTER);
             let dir = d.step(dir, dt, DIR_FILTER).try_normalize().unwrap_or(dir);
@@ -192,6 +222,8 @@ impl Smooth {
         x
     }
 }
+
+const SIDES: [&str; 2] = ["left", "right"];
 
 /// The aim of `hand` as the runtime gives it: from, along.
 pub fn ray(hand: &Hand) -> Option<(Vec3, Vec3)> {
@@ -320,7 +352,7 @@ mod tests {
     }
 
     #[test]
-    fn an_untracked_position_is_kept_unless_it_leaps() {
+    fn a_lost_position_is_held_and_the_beam_glides_back() {
         let mut l = Laser::default();
         let at = |x: f32, tracked: bool| {
             let mut h = hands(0.0, 0.0);
@@ -329,14 +361,24 @@ mod tests {
             h
         };
         let head = Some((Vec3::new(0.0, 1.6, 0.0), 0.0));
-        let from = |l: &mut Laser, h: &State| l.rays(h, head, 0.0)[1].unwrap().0;
+        let from = |l: &mut Laser, h: &State, dt: f32| l.rays(h, head, dt)[1].unwrap().0;
         // Never tracked: an arm's reach.
-        assert_eq!(from(&mut l, &at(5.0, false)), Vec3::new(0.0, 1.6, 0.0) + ARM);
-        assert_eq!(from(&mut l, &at(0.3, true)).x, 0.3);
-        // The runtime carrying it on untracked: followed; a leap to a stand-in: kept where it was.
-        assert_eq!(from(&mut l, &at(0.35, false)).x, 0.35);
-        assert_eq!(from(&mut l, &at(1.4, false)).x, 0.35);
-        assert_eq!(from(&mut l, &at(0.5, true)).x, 0.5);
+        assert_eq!(from(&mut l, &at(5.0, false), 0.0), Vec3::new(0.0, 1.6, 0.0) + ARM);
+        let mut l = Laser::default();
+        assert_eq!(from(&mut l, &at(0.3, true), 0.0).x, 0.3);
+        // Lost, the runtime's guess drifting away: held.
+        for x in [0.35, 0.5, 0.8, 1.0] {
+            assert_eq!(from(&mut l, &at(x, false), 0.0).x, 0.3);
+        }
+        // Found 20 cm on: no jump, there within half a second.
+        let dt = 1.0 / 90.0;
+        let first = from(&mut l, &at(0.5, true), dt).x;
+        assert!(first < 0.32, "{first}");
+        let mut x = first;
+        for _ in 0..45 {
+            x = from(&mut l, &at(0.5, true), dt).x;
+        }
+        assert!((x - 0.5).abs() < 0.005, "{x}");
     }
 
     #[test]

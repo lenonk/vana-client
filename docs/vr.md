@@ -274,11 +274,13 @@ pointer follows the ray on that part's surface, past its edges, so a dragged win
 layout moves round it.
 
 The rays are steadied. Runtimes lose a controller's position now and then (the PS VR2 driver often, for moments):
-the location then says valid but not tracked, and the position is mostly where the runtime last saw it, sometimes a
-stand-in far off. An untracked position is followed while it moves no more than 10 cm a frame and kept otherwise;
-before a controller is ever tracked, its beam starts at an arm's reach below the head. Jitter is filtered with the
-one euro filter (smooth while the aim moves slowly, no lag when it moves fast). Every 3 s the log says where the
-runtime puts both aims and their location flags (`VR: aims: ...`; 0xf is fully tracked, 0x7 orientation only).
+the location then says valid but not tracked, and the runtime's guess at the position drifts, up to a metre away.
+While lost, the beam starts where the controller was last tracked; when it is found again the beam glides there
+(and to any turn the runtime corrects) over about a tenth of a second instead of jumping. Before a controller is ever
+tracked, its beam starts at an arm's reach below the head. Jitter is filtered with the one euro filter (smooth while
+the aim moves slowly, no lag when it moves fast). Every 3 s the log says where the runtime puts both aims and their
+location flags (`VR: aims: ...`; 0xf is fully tracked, 0x7 orientation only), and it says when a controller is found
+more than 10 cm from where it was held.
 
 The mouse works on the lobby's screen as in the world: the game's sprite cursor stands in for a hardware one (the
 headset cannot show the system's arrow) and the mouse is kept in the window.
