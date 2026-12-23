@@ -28,6 +28,10 @@ pub struct Settings {
     pub vr_ui_distance: u32,
     pub vr_ui_size: u32,
     pub vr_ui_lower: u32,
+    pub vr_shake: u32,
+    pub vr_flash: u32,
+    pub vr_trails: bool,
+    pub vr_cutscene: u32,
     pub send_interval: u32,
     pub move_rate: u32,
     pub party_tp: bool,
@@ -88,6 +92,10 @@ impl Settings {
             vr_ui_distance: c.vr_ui_distance,
             vr_ui_size: c.vr_ui_size,
             vr_ui_lower: c.vr_ui_lower,
+            vr_shake: c.vr_shake,
+            vr_flash: c.vr_flash,
+            vr_trails: c.vr_trails,
+            vr_cutscene: c.vr_cutscene,
             send_interval: c.send_interval,
             move_rate: c.move_rate,
             party_tp: c.party_tp,
@@ -142,6 +150,10 @@ impl Settings {
         c.vr_ui_distance = self.vr_ui_distance;
         c.vr_ui_size = self.vr_ui_size;
         c.vr_ui_lower = self.vr_ui_lower;
+        c.vr_shake = self.vr_shake;
+        c.vr_flash = self.vr_flash;
+        c.vr_trails = self.vr_trails;
+        c.vr_cutscene = self.vr_cutscene;
         c.send_interval = self.send_interval;
         c.move_rate = self.move_rate;
         c.party_tp = self.party_tp;
@@ -204,6 +216,10 @@ enum Val {
     VrUiDistance,
     VrUiSize,
     VrUiLower,
+    VrShake,
+    VrFlash,
+    VrTrails,
+    VrCutscene,
     SendRate,
     MoveRate,
     PartyTp,
@@ -460,7 +476,7 @@ const fn row(
     SRow { label, help, val, choices, when }
 }
 
-const TABS: [&str; 13] = [
+const TABS: [&str; 14] = [
     "General",
     "Screen",
     "Textures",
@@ -472,12 +488,13 @@ const TABS: [&str; 13] = [
     "Graphics",
     "Upscaling",
     "VR",
+    "VR Comfort",
     "DAT Packs",
     "Mods",
 ];
 /// The DAT Packs and Mods pages (client/modsui.rs): their rows come from the mods folder, not a table.
-const PACKS: usize = 11;
-const MODS: usize = 12;
+const PACKS: usize = 12;
+const MODS: usize = 13;
 const EXTRA_TABS: [&str; 4] = ["Maps", "Timers", "Battle", "Misc."];
 
 /// Rows only the modern UI's Config page shows (it groups rows by name; no classic page holds them).
@@ -895,6 +912,37 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
     ];
+    // Ours: VR comfort (client/comfort.rs), in the headset only.
+    const VR_COMFORT: &[SRow] = &[
+        row(
+            "VR Screen Shake",
+            "How hard the view shakes from big hits and spells in a VR headset. A view moving on its own makes some people feel sick in VR; 100% is retail's (not retail).",
+            VrShake,
+            &[(0, "Off"), (25, "25%"), (50, "50%"), (100, "100%")],
+            Now,
+        ),
+        row(
+            "VR Flashes",
+            "How bright the full-screen flashes of spells and effects are in a VR headset. 100% is retail's (not retail).",
+            VrFlash,
+            &[(0, "Off"), (25, "25%"), (50, "50%"), (100, "100%")],
+            Now,
+        ),
+        row(
+            "VR Trails",
+            "The zooming trails some effects leave over the whole view, in a VR headset. They can feel like being pushed forward (not retail).",
+            VrTrails,
+            OFF_ON,
+            Now,
+        ),
+        row(
+            "VR Cutscene Camera",
+            "How the camera moves in cutscenes in a VR headset. Smooth moves it as retail does. Blink holds the view still and, once the camera has moved on, jumps there behind a short blink to black, so the view never moves on its own (not retail).",
+            VrCutscene,
+            &[(0, "Smooth"), (1, "Blink")],
+            Now,
+        ),
+    ];
     // A page holds 7 rows; the controls' (the gamepad, mouse look) have theirs.
     const GAMEPAD: &[SRow] = &[
         row(
@@ -959,7 +1007,8 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         // UI Setup (the last Linux row) is a character's: in game only.
         Kind::Settings if !in_game && tab == 6 => &CLIENT[..CLIENT.len() - 1],
         Kind::Settings => {
-            [GENERAL, SCREEN, TEXTURES, EFFECTS, SOUND, MISC, CLIENT, GAMEPAD, GRAPHICS, UPSCALING, VR][tab.min(10)]
+            [GENERAL, SCREEN, TEXTURES, EFFECTS, SOUND, MISC, CLIENT, GAMEPAD, GRAPHICS, UPSCALING, VR, VR_COMFORT]
+                [tab.min(11)]
         }
     }
 }
@@ -1274,6 +1323,10 @@ impl SettingsUi {
             Val::VrUiDistance => self.s.vr_ui_distance,
             Val::VrUiSize => self.s.vr_ui_size,
             Val::VrUiLower => self.s.vr_ui_lower,
+            Val::VrShake => self.s.vr_shake,
+            Val::VrFlash => self.s.vr_flash,
+            Val::VrTrails => self.s.vr_trails as u32,
+            Val::VrCutscene => self.s.vr_cutscene,
             Val::SendRate => self.s.send_interval,
             Val::MoveRate => self.s.move_rate,
             Val::PartyTp => self.s.party_tp as u32,
@@ -1360,6 +1413,10 @@ impl SettingsUi {
             Val::VrUiDistance => self.s.vr_ui_distance = x,
             Val::VrUiSize => self.s.vr_ui_size = x,
             Val::VrUiLower => self.s.vr_ui_lower = x,
+            Val::VrShake => self.s.vr_shake = x,
+            Val::VrFlash => self.s.vr_flash = x,
+            Val::VrTrails => self.s.vr_trails = x != 0,
+            Val::VrCutscene => self.s.vr_cutscene = x,
             Val::SendRate => self.s.send_interval = x,
             Val::MoveRate => self.s.move_rate = x,
             Val::PartyTp => self.s.party_tp = x != 0,

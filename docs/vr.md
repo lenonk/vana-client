@@ -175,6 +175,19 @@ cutscene's crossfade (op 0x10) fades out a snapshot of the shot before the cut, 
 the frame before. Each eye keeps its own copies (`screen_fx_right`, swapped in while the right eye draws), or the
 right eye would show the left eye's picture, which reads as one eye not fading.
 
+### Comfort
+
+A view that moves without your head moving is what makes people sick in VR: the eyes say you move, the inner ear
+says you don't. Settings' **VR Comfort** page (VR > Comfort in the modern UI; `client/comfort.rs`) tones down what
+the game does to the view on its own, in the headset only (the defaults are retail's):
+
+- **VR Screen Shake** scales effect op 0x5f's view shake (`camera::Shake`).
+- **VR Flashes** scales the full-screen flashes (event op 0x72 and the effects' flash).
+- **VR Trails** drops op 0x0e's feedback blur, the zooming trail over the whole view.
+- **VR Cutscene Camera**: Blink holds a cutscene's (or a camera rig's) view still until the camera has moved 1.5 m
+  or turned 25 degrees from it, then jumps there behind a 0.12 s fade to black and back, at most every 0.5 s. The
+  view never slides or turns on its own; the darkness goes over the scene as the fades' multiply does.
+
 ### Marks over actors
 
 The name plates, the target cursors and layout mode's cursor are 2D pictures placed where a world point lands on
@@ -247,7 +260,6 @@ running for the real headset.
 
 ## What comes next
 
-- **Polish (phase 2).** Controller bindings and a
-  pointer that reaches into the world and the UI's parts, comfort settings (screen shake, flashes, forced camera
-  moves), the upscaler's history per eye.
+- **Polish (phase 2).** Controller bindings and a pointer that reaches into the world and the UI's parts, the
+  upscaler's history per eye.
 - Windows (the code builds there; the OpenXR loader DLL would ship with the client).

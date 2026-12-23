@@ -514,6 +514,12 @@ pub struct Config {
     pub vr_ui_distance: u32,
     pub vr_ui_size: u32,
     pub vr_ui_lower: u32,
+    /// VR comfort: the view's shake and the screen flashes (percent), op 0x0e's trails, and the cutscene camera (0
+    /// moving as retail, 1 held still between blinks). Not retail.
+    pub vr_shake: u32,
+    pub vr_flash: u32,
+    pub vr_trails: bool,
+    pub vr_cutscene: u32,
     /// Set by builds that halved the background the first time a software adapter (WARP, llvmpipe) was seen; no
     /// longer read (low_spec_defaults runs on a first start only), kept so those configs load. Not retail.
     pub software_gpu_seen: bool,
@@ -948,6 +954,10 @@ impl Default for Config {
             vr_ui_distance: 140,
             vr_ui_size: 100,
             vr_ui_lower: 120,
+            vr_shake: 100,
+            vr_flash: 100,
+            vr_trails: true,
+            vr_cutscene: 0,
             software_gpu_seen: false,
             first_start: false,
             game: Default::default(),

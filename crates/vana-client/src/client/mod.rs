@@ -7,6 +7,7 @@ mod charlnk;
 mod chaticons;
 pub mod cloth;
 pub mod combat;
+mod comfort;
 mod costume;
 mod creator;
 mod flyover;
@@ -8158,6 +8159,9 @@ struct World {
     zone_uploading: Option<Instant>,
     /// Config `party_tp` (retail config 0xae bit 0); /partyinfo asks the App to save it.
     party_tp: bool,
+    /// VR comfort (Settings' VR Comfort page) and the held cutscene camera.
+    comfort: comfort::Comfort,
+    vr_hold: comfort::Hold,
     /// Config `modern_ui`: the modern layer draws the windows it has, the retail ones are left out.
     modern: bool,
     /// Config `modern_condense` (with `modern`): an action's battle lines merge (combat::condense).
@@ -9805,6 +9809,7 @@ impl App {
         }
         if let Phase::World(w) = &mut self.phase {
             w.party_tp = self.cfg.party_tp;
+            w.comfort = comfort::Comfort::of(&self.cfg);
             w.modern = self.cfg.modern_ui;
             w.condense = self.cfg.modern_condense;
             w.chat.set_fold(self.cfg.modern_ui && self.cfg.modern_condense);
@@ -11008,6 +11013,8 @@ impl App {
                             models_loading: HashSet::new(),
                             zone_uploading: None,
                             party_tp: self.cfg.party_tp,
+                            comfort: comfort::Comfort::of(&self.cfg),
+                            vr_hold: Default::default(),
                             modern: self.cfg.modern_ui,
                             condense: self.cfg.modern_condense,
                             condensed: Vec::new(),
@@ -15240,6 +15247,7 @@ impl App {
         // FUN_100adf70: the "Screen shaking" filter is off while the player is busy, not only in an event.
         world.effects.busy = textcmd::busy(world);
         camera::shake_step(world, dt);
+        comfort::step(world, dt);
         let heard = world.call_heard;
         if world.call.as_mut().is_some_and(|c| !c.step(dt * 60.0, heard)) {
             world.call = None;
@@ -16189,8 +16197,8 @@ impl App {
     }
 
     fn camera(world: &World) -> Camera {
-        let mut c = rig_camera(world).or_else(|| event::camera(world)).unwrap_or_else(|| camera::view(world));
-        world.camst.shake.apply(&mut c);
+        let mut c = comfort::forced(world).unwrap_or_else(|| camera::view(world));
+        world.camst.shake.apply(&mut c, comfort::shake(world));
         c
     }
 
@@ -22423,8 +22431,10 @@ fn world_overlays(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut Worl
     }
     // Event crossfade, the effect flash and feedback blur, and the fades over the scene, under the 2D layer;
     // the zoning fade as a multiply too.
-    let (cross, m) = (w.screen.cross_alpha(), w.screen.multiply().map(|c| c * (1.0 - w.fade)));
-    let (flash, blur) = (w.screen.flash(w.effects.flash), w.screen.blur());
+    let dark = 1.0 - comfort::dark(w);
+    let (cross, m) = (w.screen.cross_alpha(), w.screen.multiply().map(|c| c * (1.0 - w.fade) * dark));
+    let flash = comfort::flash(w, w.screen.flash(w.effects.flash));
+    let blur = comfort::blur(w, w.screen.blur());
     if cross.is_some() || flash.is_some() || blur.is_some() || m.iter().any(|c| (c - 1.0).abs() > 0.005) {
         let fx = cx.screen_fx_world.get_or_insert_with(|| crate::render::screenfx::ScreenFx::new(&gfx.gpu, scene_fmt));
         fx.draw_all(&gfx.gpu, &mut fg.encoder, &scene_raw, Some(&scene_tex), bg, cross, flash, blur, m);

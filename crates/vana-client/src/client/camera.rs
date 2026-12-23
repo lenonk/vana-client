@@ -229,13 +229,13 @@ impl Shake {
         self.scale = ((self.seed >> 8) % 200_000) as f32 * 1e-5;
     }
 
-    /// FUN_10021c10: the unit look direction's y nudged by scale x, at the view build only.
-    pub fn apply(&self, c: &mut Camera) {
-        if self.x == 0.0 {
+    /// FUN_10021c10: the unit look direction's y nudged by scale x, at the view build only; `k` scales it (VR comfort).
+    pub fn apply(&self, c: &mut Camera, k: f32) {
+        if self.x == 0.0 || k == 0.0 {
             return;
         }
         let v = c.target - c.eye;
-        let d = (v.normalize_or_zero() + Vec3::Y * (self.scale * self.x)).normalize_or_zero();
+        let d = (v.normalize_or_zero() + Vec3::Y * (self.scale * self.x * k)).normalize_or_zero();
         c.target = c.eye + d * v.length();
     }
 }
