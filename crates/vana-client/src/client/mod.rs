@@ -20369,7 +20369,7 @@ impl App {
         #[cfg(any(target_os = "linux", windows))]
         if let Some(xr) = self.xr.as_mut() {
             xr.set_world_percent(self.cfg.vr_resolution);
-            xr.set_ui_shape(self.cfg.vr_ui_distance, self.cfg.vr_ui_width, self.cfg.vr_ui_lower);
+            xr.set_ui_shape(self.cfg.vr_ui_distance, self.cfg.vr_ui_size, self.cfg.vr_ui_lower);
             match xr.begin_frame() {
                 Ok(v) => {
                     let paced = xr.running();

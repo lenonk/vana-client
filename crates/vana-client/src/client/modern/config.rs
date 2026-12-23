@@ -239,7 +239,7 @@ const PAGES: [(&str, &str, &[Item]); 16] = [
     ),
     ("Input", "Controller", &[Head("Controller"), Ours("Gamepad"), Ours("Stick Dead Zone")]),
     ("VR", "Headset", &[Head("Headset"), Ours("VR"), Ours("VR Resolution")]),
-    ("VR", "Menus", &[Head("Menus"), Ours("VR Menu Distance"), Ours("VR Menu Width"), Ours("VR Lower Spread")]),
+    ("VR", "Menus", &[Head("Menus"), Ours("VR Menu Distance"), Ours("VR Menu Size"), Ours("VR Lower Spread")]),
     (
         "System",
         "Startup & Account",

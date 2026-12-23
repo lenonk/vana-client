@@ -26,7 +26,7 @@ pub struct Settings {
     pub vr: bool,
     pub vr_resolution: u32,
     pub vr_ui_distance: u32,
-    pub vr_ui_width: u32,
+    pub vr_ui_size: u32,
     pub vr_ui_lower: u32,
     pub send_interval: u32,
     pub move_rate: u32,
@@ -86,7 +86,7 @@ impl Settings {
             vr: c.vr,
             vr_resolution: c.vr_resolution,
             vr_ui_distance: c.vr_ui_distance,
-            vr_ui_width: c.vr_ui_width,
+            vr_ui_size: c.vr_ui_size,
             vr_ui_lower: c.vr_ui_lower,
             send_interval: c.send_interval,
             move_rate: c.move_rate,
@@ -140,7 +140,7 @@ impl Settings {
         c.vr = self.vr;
         c.vr_resolution = self.vr_resolution;
         c.vr_ui_distance = self.vr_ui_distance;
-        c.vr_ui_width = self.vr_ui_width;
+        c.vr_ui_size = self.vr_ui_size;
         c.vr_ui_lower = self.vr_ui_lower;
         c.send_interval = self.send_interval;
         c.move_rate = self.move_rate;
@@ -202,7 +202,7 @@ enum Val {
     Vr,
     VrResolution,
     VrUiDistance,
-    VrUiWidth,
+    VrUiSize,
     VrUiLower,
     SendRate,
     MoveRate,
@@ -857,7 +857,7 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
         ),
         row(
             "VR Menu Distance",
-            "How far away menus and windows float in a VR headset. They take up the same part of your view at any distance; pick the one your eyes focus on most easily (not retail).",
+            "How far away menus and windows float in a VR headset. Like a real screen, farther away also looks smaller; VR Menu Size makes them bigger again (not retail).",
             VrUiDistance,
             &[
                 (100, "1.0 m"),
@@ -871,10 +871,20 @@ fn rows(kind: Kind, tab: usize, in_game: bool, modern: bool) -> &'static [SRow] 
             Now,
         ),
         row(
-            "VR Menu Width",
-            "How much of your view the menus and windows spread across in a VR headset, from one side to the other, in degrees. Wider makes them bigger and pushes the side ones further out (not retail).",
-            VrUiWidth,
-            &[(60, "60"), (70, "70"), (80, "80"), (90, "90"), (100, "100"), (110, "110"), (120, "120")],
+            "VR Menu Size",
+            "How big menus and windows are in a VR headset. Like a real screen, they also look smaller the farther away VR Menu Distance puts them (not retail).",
+            VrUiSize,
+            &[
+                (60, "60%"),
+                (70, "70%"),
+                (80, "80%"),
+                (90, "90%"),
+                (100, "100%"),
+                (120, "120%"),
+                (140, "140%"),
+                (170, "170%"),
+                (200, "200%"),
+            ],
             Now,
         ),
         row(
@@ -1262,7 +1272,7 @@ impl SettingsUi {
             Val::Vr => (self.s.vr || self.s.vr_running) as u32,
             Val::VrResolution => self.s.vr_resolution,
             Val::VrUiDistance => self.s.vr_ui_distance,
-            Val::VrUiWidth => self.s.vr_ui_width,
+            Val::VrUiSize => self.s.vr_ui_size,
             Val::VrUiLower => self.s.vr_ui_lower,
             Val::SendRate => self.s.send_interval,
             Val::MoveRate => self.s.move_rate,
@@ -1348,7 +1358,7 @@ impl SettingsUi {
             }
             Val::VrResolution => self.s.vr_resolution = x,
             Val::VrUiDistance => self.s.vr_ui_distance = x,
-            Val::VrUiWidth => self.s.vr_ui_width = x,
+            Val::VrUiSize => self.s.vr_ui_size = x,
             Val::VrUiLower => self.s.vr_ui_lower = x,
             Val::SendRate => self.s.send_interval = x,
             Val::MoveRate => self.s.move_rate = x,

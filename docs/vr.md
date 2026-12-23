@@ -111,9 +111,10 @@ whatever the list didn't know, such as a mod's hotbar, in front of the eyes. So 
   menu's column, the classic menu windows, which stay there while a window without a cursor opened from them, such as
   Status, is up).
 - Settings' VR page (VR > Menus in the modern UI) sets the cylinder's shape (`panel::Shape`): **VR Menu Distance**
-  (its radius; the windows keep their angles, so only the distance your eyes focus at changes), **VR Menu Width**
-  (the degrees the window's width spans; the UI's image is drawn at the pixels that angle takes in the headset) and
-  **VR Lower Spread** (how much further down the lower half goes, 120 % by default).
+  (its radius) and **VR Menu Size** (100 % is 90 degrees at the default 1.4 m) work as a real screen would: twice as
+  far looks half as big, so distance alone is seen as the UI moving away, not only felt as where the eyes focus. The
+  UI's image is drawn at the pixels its angle takes in the headset. **VR Lower Spread** is how much further down the
+  lower half goes (120 % by default).
 - The top bar, and what is drawn over the world rather than in a window (damage numbers, a Lua mod's HUD drawing),
   are not shown in VR.
 

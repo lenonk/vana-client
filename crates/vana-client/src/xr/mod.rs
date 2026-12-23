@@ -356,9 +356,9 @@ impl Xr {
         self.world_percent = percent;
     }
 
-    /// Settings' VR page: the UI's distance (cm), width (degrees) and lower half's spread (percent).
-    pub fn set_ui_shape(&mut self, distance: u32, width: u32, lower: u32) {
-        self.layout.shape = panel::Shape::of(distance, width, lower);
+    /// Settings' VR page: the UI's distance (cm), size and lower half's spread (percent).
+    pub fn set_ui_shape(&mut self, distance: u32, size: u32, lower: u32) {
+        self.layout.shape = panel::Shape::of(distance, size, lower);
     }
 
     /// Whether the runtime paces the frames (its frame wait runs every frame): no other limit is wanted then.

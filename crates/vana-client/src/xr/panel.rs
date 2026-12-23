@@ -32,13 +32,13 @@ impl Default for Shape {
 }
 
 impl Shape {
-    /// From the config: centimetres, degrees and percent.
-    pub fn of(distance: u32, width: u32, lower: u32) -> Self {
-        Self {
-            radius: distance.clamp(50, 500) as f32 / 100.0,
-            span: width.clamp(30, 180) as f32 * DEG,
-            stretch: lower.clamp(100, 200) as f32 / 100.0,
-        }
+    /// From the config: the distance (cm), the size and the lower spread (percent). As a real screen, farther looks
+    /// smaller: the size is the width's angle at the default distance.
+    pub fn of(distance: u32, size: u32, lower: u32) -> Self {
+        let d = Self::default();
+        let radius = distance.clamp(50, 500) as f32 / 100.0;
+        let span = d.span * size.clamp(25, 300) as f32 / 100.0 * d.radius / radius;
+        Self { radius, span: span.clamp(20.0 * DEG, 180.0 * DEG), stretch: lower.clamp(100, 200) as f32 / 100.0 }
     }
 }
 /// The gap kept between windows pushed apart (window pixels).
@@ -355,23 +355,25 @@ mod tests {
         assert!(yaw_of(p.centre()) > yaw_of(m.centre()), "left of the menu's middle");
     }
 
-    /// Settings' VR page: the distance moves the windows out at the same angles; the width spreads them wider.
+    /// Settings' VR page: farther moves the windows out and they look smaller, as a real screen would; the size
+    /// spreads them wider.
     #[test]
     fn the_shape_follows_the_settings() {
         let mut l = Layout::default();
         settle(&mut l, 0.0, false);
         let r = [1500.0, 800.0, 200.0, 100.0];
         let base = one(&l, r);
-        l.shape = Shape::of(250, 90, 120);
+        assert_eq!(Shape::of(140, 100, 120), Shape::default());
+        l.shape = Shape::of(280, 100, 120);
         let far = one(&l, r);
         let across = |p: Place| (p.centre() - HEAD).with_y(0.0).length();
-        assert!((across(far) - 2.5).abs() < 1e-3);
-        assert!((yaw_of(far.centre()) - yaw_of(base.centre())).abs() < 1e-4 && (far.angle - base.angle).abs() < 1e-5);
-        let down = |p: Place| ((p.centre().y - HEAD.y) / p.radius).atan();
-        assert!((down(far) - down(base)).abs() < 1e-4);
-        l.shape = Shape::of(140, 120, 120);
-        let wide = one(&l, r);
-        assert!(wide.angle > base.angle * 1.3 && yaw_of(wide.centre()) < yaw_of(base.centre()));
+        assert!((across(far) - 2.8).abs() < 1e-3);
+        // Twice as far: half the angle, and the same width and height in metres.
+        assert!((far.angle - base.angle / 2.0).abs() < 1e-5 && (far.height - base.height).abs() < 1e-4);
+        assert!((yaw_of(far.centre()) - yaw_of(base.centre()) / 2.0).abs() < 1e-4);
+        l.shape = Shape::of(140, 150, 120);
+        let big = one(&l, r);
+        assert!((big.angle - base.angle * 1.5).abs() < 1e-5 && yaw_of(big.centre()) < yaw_of(base.centre()));
     }
 
     /// In the stretched lower half the tip is drawn on the pixel of the window that a click there hits.
