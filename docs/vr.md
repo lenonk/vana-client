@@ -263,6 +263,14 @@ triggers the triggers (macros), the sticks move and turn the camera and press as
 Create is Back. They have no d-pad, so in a menu the left stick stands in for it. They play whether or not the
 desktop window has the focus, and with the Gamepad setting off.
 
+The **laser** (`xr/laser.rs`) points at the UI: a beam from the right controller, and the pointer goes to the window
+pixel it meets (`panel::Layout::hit`, the same mapping the drawn pointer uses), on the floating screen too. The
+trigger clicks there; pulling the other trigger while that hand points at the UI hands the laser over. A trigger
+pointing at the UI is the laser's, not the pad's; pointing anywhere else it is the pad's trigger as before. A held
+click keeps the pointer still until the aim turns 1.5 degrees (a pull jerks the hand), and never turns the camera.
+The beam is a thin quad layer turned about its length to face the head; the log says when the laser comes onto or
+leaves the UI and where each click lands.
+
 ## Working without wearing the headset
 
 `scripts/vr/sim.sh` runs any command against a virtual headset: a Monado build's "remote" driver (no hardware is
@@ -275,10 +283,11 @@ running for the real headset.
     MONADO_BUILD=/path/to/monado/build FFXI_VR=1 scripts/vr/sim.sh target/release/vana-client play
 
 The remote driver's controllers (Index-type) are driven by `scripts/vr/controllers.py` while such a run is up, over
-the driver's socket: `scripts/vr/controllers.py left.a=1 wait:0.3 left.a=0 left.stick=0,-1 wait:1 left.stick=0,0`.
+the driver's socket: `scripts/vr/controllers.py left.a=1 wait:0.3 left.a=0 left.stick=0,-1 wait:1 left.stick=0,0`;
+`right.aim=-43,41 right.trigger=1 wait:0.2 right.trigger=0` aims (yaw left positive, pitch up, degrees) and clicks.
 
 ## What comes next
 
-- **Polish (phase 2).** A pointer from the controller that reaches into the world and the UI's parts, haptics, the
-  upscaler's history per eye.
+- **Polish (phase 2).** The laser reaching into the world (targeting), the stick scrolling the list under it,
+  haptics, the upscaler's history per eye.
 - Windows (the code builds there; the OpenXR loader DLL would ship with the client).

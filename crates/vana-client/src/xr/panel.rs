@@ -163,6 +163,34 @@ impl Layout {
         }
     }
 
+    /// Where a ray from `from` along `dir` meets the parts (the topmost as drawn): the window pixel under it, as the
+    /// pointer would be placed there, and the distance. `flat`: the parts are flat panels, not cylinder sections.
+    pub fn hit(
+        &self,
+        rects: &[[f32; 4]],
+        input: &[bool],
+        window: [f32; 2],
+        from: Vec3,
+        dir: Vec3,
+        flat: bool,
+    ) -> Option<([f32; 2], f32)> {
+        let (moved, shift) = self.moved(rects, input, window);
+        let a = self.shape.span / window[0].max(1.0);
+        let mut order: Vec<usize> = (0..rects.len()).collect();
+        order.sort_by_key(|&i| std::cmp::Reverse((input[i], i)));
+        order.into_iter().find_map(|i| {
+            let p = self.put(moved[i], shift.filter(|_| input[i]), window);
+            let r = rects[i];
+            let (off, t) = if flat { flat_hit(&p, from, dir)? } else { section_hit(&p, from, dir)? };
+            let off = if flat {
+                [off[0] / p.flat_width().max(1e-6) * r[2], off[1] / p.height.max(1e-6) * r[3]]
+            } else {
+                [off[0] / a, off[1] / (a * p.radius)]
+            };
+            Some(([r[0] + r[2] / 2.0 + off[0], r[1] + r[3] / 2.0 + off[1]], t))
+        })
+    }
+
     /// The rects pushed apart, and the keyed ones' shift to the middle (yaw, height per radius, radius).
     fn moved(&self, rects: &[[f32; 4]], input: &[bool], window: [f32; 2]) -> (Vec<[f32; 4]>, Option<[f32; 3]>) {
         let mut rects = rects.to_vec();
@@ -237,6 +265,38 @@ fn at(shape: &Shape, x: f32, y: f32, window: [f32; 2]) -> (f32, f32) {
 }
 
 /// An angle into -pi..pi.
+/// A ray's meeting with a cylinder section: the offset from its middle (angle to the right, metres down) and the
+/// distance; the nearer of the two crossings that falls on the section.
+fn section_hit(p: &Place, from: Vec3, dir: Vec3) -> Option<([f32; 2], f32)> {
+    let o = from - p.axis;
+    let (a, b) = (dir.x * dir.x + dir.z * dir.z, o.x * dir.x + o.z * dir.z);
+    let c = o.x * o.x + o.z * o.z - p.radius * p.radius;
+    let disc = b * b - a * c;
+    if a < 1e-9 || disc < 0.0 {
+        return None;
+    }
+    let s = disc.sqrt();
+    [(-b - s) / a, (-b + s) / a].into_iter().filter(|t| *t > 0.0).find_map(|t| {
+        let h = o + dir * t;
+        let right = wrap(p.yaw - (-h.x).atan2(-h.z));
+        (right.abs() <= p.angle / 2.0 && h.y.abs() <= p.height / 2.0).then_some(([right, -h.y], t))
+    })
+}
+
+/// A ray's meeting with a flat panel at the section's middle: the offset (metres right, down) and the distance.
+fn flat_hit(p: &Place, from: Vec3, dir: Vec3) -> Option<([f32; 2], f32)> {
+    let (rot, c) = (p.rot(), p.centre());
+    let n = rot * Vec3::Z;
+    let dn = dir.dot(n);
+    if dn > -1e-6 {
+        return None;
+    }
+    let t = (c - from).dot(n) / dn;
+    let h = from + dir * t - c;
+    let (x, y) = (h.dot(rot * Vec3::X), h.dot(Vec3::Y));
+    (t > 0.0 && x.abs() <= p.flat_width() / 2.0 && y.abs() <= p.height / 2.0).then_some(([x, -y], t))
+}
+
 fn wrap(a: f32) -> f32 {
     let tau = std::f32::consts::TAU;
     (a + std::f32::consts::PI).rem_euclid(tau) - std::f32::consts::PI
@@ -377,6 +437,30 @@ mod tests {
     }
 
     /// In the stretched lower half the tip is drawn on the pixel of the window that a click there hits.
+    #[test]
+    fn a_ray_finds_the_pixel_the_pointer_would_show_at() {
+        let mut l = Layout::default();
+        settle(&mut l, 0.3, true);
+        let rects = [[200.0, 800.0, 600.0, 200.0], [1500.0, 100.0, 300.0, 400.0], [700.0, 700.0, 300.0, 300.0]];
+        let input = [false, false, true];
+        let hand = HEAD + Vec3::new(0.25, -0.4, -0.2);
+        for tip in [[260.0, 820.0], [1600.0, 380.0], [850.0, 850.0], [790.0, 990.0]] {
+            let q = l.place_pointer(&rects, &input, WINDOW, [tip[0], tip[1], 20.0, 30.0], tip);
+            let corner = q.axis + Quat::from_rotation_y(q.yaw + q.angle / 2.0) * Vec3::new(0.0, 0.0, -q.radius);
+            let at = corner + Vec3::Y * (q.height / 2.0);
+            let (px, t) = l.hit(&rects, &input, WINDOW, hand, (at - hand).normalize(), false).expect("a hit");
+            assert!((px[0] - tip[0]).abs() < 0.05 && (px[1] - tip[1]).abs() < 0.05, "{tip:?}: {px:?}");
+            assert!((t - hand.distance(at)).abs() < 1e-3, "{tip:?}");
+        }
+        // Between windows, and behind.
+        assert!(l.hit(&rects, &input, WINDOW, HEAD, Vec3::Y, false).is_none());
+        assert!(l.hit(&rects, &input, WINDOW, HEAD, Quat::from_rotation_y(0.3) * Vec3::Z, false).is_none());
+        // A flat panel's middle is its rect's.
+        let p = l.place(&rects, &input, WINDOW)[1];
+        let (px, _) = l.hit(&rects, &input, WINDOW, hand, (p.centre() - hand).normalize(), true).expect("flat");
+        assert!((px[0] - 1650.0).abs() < 0.05 && (px[1] - 300.0).abs() < 0.05, "{px:?}");
+    }
+
     #[test]
     fn the_tip_is_on_the_pixel_it_clicks() {
         let mut l = Layout::default();

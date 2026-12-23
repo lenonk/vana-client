@@ -9177,6 +9177,8 @@ pub struct App {
     keys: HashSet<KeyCode>,
     dragging: bool,
     left_down: bool,
+    /// VR: the left button is held by the controllers' laser.
+    laser_down: bool,
     middle_down: bool,
     /// Where and when the middle button went down (a click is told from a look drag on release).
     middle_press: Option<((f64, f64), Instant)>,
@@ -9627,6 +9629,7 @@ impl App {
             keys: HashSet::new(),
             dragging: false,
             left_down: false,
+            laser_down: false,
             middle_down: false,
             middle_press: None,
             drag_from: None,
@@ -19230,9 +19233,14 @@ impl App {
         self.gamepad.set_window(&gfx.window);
         #[cfg(any(target_os = "linux", windows))]
         self.gamepad.set_vr(self.xr.as_ref().and_then(|x| {
-            gamepad::vr_pad(
-                x.hands().map(|h| (h.active, h.stick, h.trigger, h.squeeze, h.click, h.lower, h.upper, h.menu)),
-            )
+            // A trigger pointing at the UI clicks there (xr/laser.rs), never the pad's.
+            let mut hands = *x.hands();
+            for (h, taken) in hands.iter_mut().zip(x.laser_triggers()) {
+                if taken {
+                    h.trigger = 0.0;
+                }
+            }
+            gamepad::vr_pad(hands.map(|h| (h.active, h.stick, h.trigger, h.squeeze, h.click, h.lower, h.upper, h.menu)))
         }));
         let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
         // FUN_10007ae0: the frame's rumble, from the world only (the creator's foley tracks carry none).
@@ -20405,6 +20413,33 @@ impl App {
         }
         self.set_vr_paced(false);
         None
+    }
+
+    /// VR: the controllers' laser moves and clicks the pointer as the mouse does (xr/laser.rs).
+    #[cfg(any(target_os = "linux", windows))]
+    fn vr_laser(&mut self, event_loop: &ActiveEventLoop) {
+        use crate::xr::laser::Act;
+        let (Some(xr), Some(id)) = (self.xr.as_mut(), self.gfx.as_ref().map(|g| g.window.id())) else { return };
+        let device_id = winit::event::DeviceId::dummy();
+        let click = |state| WindowEvent::MouseInput { device_id, state, button: MouseButton::Left };
+        for act in xr.laser_acts() {
+            let event = match act {
+                Act::Move([x, y]) => WindowEvent::CursorMoved {
+                    device_id,
+                    position: winit::dpi::PhysicalPosition::new(x as f64, y as f64),
+                },
+                Act::Press => {
+                    log::info!("VR: laser click at {:?}", self.last_cursor);
+                    self.laser_down = true;
+                    click(ElementState::Pressed)
+                }
+                Act::Release => {
+                    self.laser_down = false;
+                    click(ElementState::Released)
+                }
+            };
+            self.window_event(event_loop, id, event);
+        }
     }
 
     /// Whether VR runs now.
@@ -22470,6 +22505,8 @@ impl ApplicationHandler for App {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         use winit::event_loop::ControlFlow;
+        #[cfg(any(target_os = "linux", windows))]
+        self.vr_laser(event_loop);
         match self.next_frame {
             Some(t) if Instant::now() < t => event_loop.set_control_flow(ControlFlow::WaitUntil(t)),
             Some(_) => {
@@ -22831,9 +22868,11 @@ impl ApplicationHandler for App {
                 {
                     self.mouse.visible = true;
                 }
+                // A laser click never turns the camera (xr/laser.rs).
                 let looking = self.dragging
                     || self.middle_down
                     || (self.left_down
+                        && !self.laser_down
                         && self.press_at.is_some_and(|a| (a.0 - position.x).abs() + (a.1 - position.y).abs() >= 5.0));
                 if let (true, Some((x, y))) = (looking, self.last_cursor) {
                     if self.look_grab.is_none() {
