@@ -20639,7 +20639,8 @@ fn world_frame(cx: &mut WorldDraw, gfx: &mut Gfx, g: &mut FrameGpu, w: &mut Worl
     world_prepare(cx, gfx, g, w, &mut wf, dt);
     // VR: what is decided once a frame (culling, posing, the shadow casters) from the head, then each eye drawn.
     let game_camera = wf.camera;
-    let stereo = g.views.map(|v| crate::render::stereo::cameras(&v, &game_camera));
+    let wall = |a, b| w.ground.as_ref().and_then(|g| g.cam_ray(a, b));
+    let stereo = g.views.map(|v| crate::render::stereo::cameras(&v, &game_camera, wall));
     if let Some(c) = &stereo {
         (wf.camera, g.aspect) = c.head;
     }
@@ -21151,7 +21152,9 @@ fn cross_capture(cx: &mut WorldDraw, gfx: &Gfx, fg: &FrameGpu, w: &mut World, r:
             // the effects were last placed in to its own.
             let shots: Vec<(crate::render::Camera, f32, usize, Option<glam::Mat4>)> = match fg.views {
                 Some(v) => {
-                    let c = crate::render::stereo::cameras(&v, &cam);
+                    let c = crate::render::stereo::cameras(&v, &cam, |a, b| {
+                        w.ground.as_ref().and_then(|g| g.cam_ray(a, b))
+                    });
                     let from = wf.fx_view;
                     vec![(c.eyes[0].0, c.eyes[0].1, 0, from), (c.eyes[1].0, c.eyes[1].1, 1, from)]
                 }

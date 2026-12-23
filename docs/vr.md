@@ -152,6 +152,16 @@ on the level) and the head (how it moved and turned since VR began). The game ca
 headset the horizon must stay level with the room, or the world seems to tilt under you, which makes people ill.
 So the mouse or stick still turns the camera around your character, and your head looks around from there.
 
+The game's camera already stops short of walls (it is pulled in toward the character when a wall is between them),
+but a head that leans or steps from there could still put an eye inside a wall or under the floor. So the head's
+place is tested too, with the same collision the game's camera uses (`Ground::cam_ray`, which lets the camera
+through the faces retail marks as see-through for it): a line from the game's camera to the head, then one from the
+head to each eye. Where one meets a wall, that point stops 0.3 m in front of it (`stereo::WALL_GAP`: the near plane
+is 0.1 ahead, and a headset's wide view puts its corners about 0.2 out), so the near plane never cuts into the
+surface. Turning the camera with the mouse or stick moves the game's camera, which is already held off walls, and
+the head is tested from there, so both ways are covered. Leaning into a wall feels like the head stopping at it,
+not like a jump.
+
 The headset also fixes the field of view, so retail's zoom (the zoom keys and wheel change the focal length) would
 only change the name plates' size. In VR they move the camera in and out instead (`camera::vr_zoom`, the same scale
 a Lua mod's distance sets, half to three times retail's distance), locked on too; both keys together go back to

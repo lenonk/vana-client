@@ -6,7 +6,8 @@ it, and sends both controllers 50 times a second while the steps run:
     scripts/vr/controllers.py right.a=1 wait:0.2 right.a=0 left.stick=0,-1 wait:1 left.stick=0,0
 
 Steps: HAND.FIELD=VALUE (hand left / right; fields a, b, trigger, squeeze, click, system: 0 / 1 or a value; stick:
-X,Y; aim: yaw,pitch in degrees, where the controller points; pos: X,Y,Z metres from the head's centre), wait:SECONDS.
+X,Y; aim: yaw,pitch in degrees, where the controller points; pos: X,Y,Z metres from the head's centre),
+head=X,Y,Z (the head moved that far from where it started, metres; the hands stay put), wait:SECONDS.
 Both controllers are on, held at chest height in front, pointing ahead.
 """
 
@@ -76,8 +77,9 @@ def main(steps):
     s = socket.create_connection(("127.0.0.1", PORT), timeout=10)
     read_exact(s, SIZE)  # reset
     head = read_exact(s, SIZE)[:SIZE_HEAD]  # latest
+    fields = list(struct.unpack(HEAD, head))
     # The head's centre (its pose's position) is where the hands are held from.
-    centre = struct.unpack(HEAD, head)[29:32]
+    centre = tuple(fields[29:32])
     hands = {"left": Hand(centre, -0.2), "right": Hand(centre, 0.2)}
     lock = threading.Lock()
     done = threading.Event()
@@ -96,6 +98,12 @@ def main(steps):
                 time.sleep(float(step[5:]))
                 continue
             key, value = step.split("=", 1)
+            if key == "head":
+                with lock:
+                    fields[29:32] = [c + float(v) for c, v in zip(centre, value.split(","))]
+                    head = struct.pack(HEAD, *fields)
+                print(f"{time.strftime('%H:%M:%S')} {step}", flush=True)
+                continue
             hand, field = key.split(".")
             with lock:
                 h = hands[hand]
