@@ -156,10 +156,22 @@ local function wearable(r, slot, p)
   return true
 end
 
-local function named(r, name, log_names)
+-- An item's names in lower case, by id (a wear compares every held piece with every wanted slot).
+local lower_names = {}
+local function names_of(id, r)
+  local c = lower_names[id]
+  if not c then
+    c = { r.name and r.name:lower(), r.log_name and r.log_name:lower() }
+    lower_names[id] = c
+  end
+  return c
+end
+
+-- `n`: the wanted name, already in lower case.
+local function named(id, r, n, log_names)
   if not r then return false end
-  local n = name:lower()
-  return (r.name and r.name:lower() == n) or (log_names and r.log_name and r.log_name:lower() == n) or false
+  local c = names_of(id, r)
+  return c[1] == n or (log_names and c[2] == n) or false
 end
 
 -- `wants`: {[slot] = {name=, augments=, bag=, priority=, test=, remove=true}} (`test(extdata)`: a further check on the
@@ -183,6 +195,10 @@ function M.resolve(wants, opt)
   end
   local out, used, left = {}, {}, {}
   local function key(bag, index) return bag * 256 + index end
+  local lname = {}
+  for slot, w in pairs(wants) do
+    if w.name then lname[slot] = w.name:lower() end
+  end
   for slot, w in pairs(wants) do
     local cur = worn[slot]
     if w.remove then
@@ -195,7 +211,7 @@ function M.resolve(wants, opt)
           if it.slot == cur.index then ext = it.extdata break end
         end
       end
-      if cur and named(r, w.name, opt.log_names) and (not w.bag or w.bag == cur.bag) and M.augments_match(ext, w.augments, cur.id)
+      if cur and named(cur.id, r, lname[slot], opt.log_names) and (not w.bag or w.bag == cur.bag) and M.augments_match(ext, w.augments, cur.id)
         and (not w.test or w.test(ext)) then
         used[key(cur.bag, cur.index)] = true
       else
@@ -214,7 +230,7 @@ function M.resolve(wants, opt)
         if (lock == 0 or lock == 5) and not used[key(bag, it.slot)] then
           local r = M.record(it.id)
           for slot, w in pairs(left) do
-            if named(r, w.name, opt.log_names) and (not w.bag or w.bag == bag) and wearable(r, slot, p)
+            if named(it.id, r, lname[slot], opt.log_names) and (not w.bag or w.bag == bag) and wearable(r, slot, p)
               and M.augments_match(it.extdata, w.augments, it.id) and (not w.test or w.test(it.extdata)) then
               out[#out + 1] = { slot = slot, bag = bag, index = it.slot, id = it.id, priority = w.priority or 0 }
               used[key(bag, it.slot)] = true

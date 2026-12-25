@@ -294,15 +294,20 @@ function M.build(ctx, set, set_name)
   local used = {}
   -- The best in slot itself, when we hold it: the guides weigh what the set's weights miss. Every slot claims its
   -- own first, so a pair's left slot cannot take the right slot's reference by score.
+  -- Of several held copies of it (each with its own augments), the one scoring most for the set.
   local held = {}
   for slot = 0, 15 do
     local r = ref[slot]
+    local best, bv
     for _, c in ipairs(r and owned[slot] or {}) do
       if c.id == r.id and not (c.key and used[c.key]) then
-        held[slot] = c
-        if c.key then used[c.key] = true end
-        break
+        local v = M.score(c.s, set)
+        if not bv or v > bv then best, bv = c, v end
       end
+    end
+    if best then
+      held[slot] = best
+      if best.key then used[best.key] = true end
     end
   end
   for slot = 0, 15 do

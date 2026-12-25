@@ -27,12 +27,10 @@ M.H = {
   time = function() return game.time() end,
   weather = function() return game.weather() end,
   buffs = function() return game.buffs() end,
-  -- Our pet is out: an entity marked as ours.
+  -- Our pet is out.
   pet = function()
-    for _, e in ipairs(game.entities() or {}) do
-      if e.pet then return true end
-    end
-    return false
+    local p = game.player()
+    return p ~= nil and p.pet ~= nil
   end,
   storage = function() return storage.character end,
   -- Our superior level (0 before the server sent our stats).

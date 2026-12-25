@@ -45,6 +45,9 @@ local function main_job()
 end
 
 local started = false
+-- The bags are read again at most once a frame, after a change to a piece of gear (an auto-sort or a loot burst is
+-- many events), and every 15 s in case one was missed.
+local bags_dirty = false
 local function start()
   started = true
   job_now = main_job()
@@ -110,6 +113,10 @@ events.on("settings_changed", start)
 -- The first frame our main job is known loads its file (the mod can start before the server has said).
 local texts = require("src.texts")
 events.on("frame", function()
+  if bags_dirty then
+    bags_dirty = false
+    builder.refresh()
+  end
   core.decode_augments()
   texts.frame()
   if not started and main_job() and main_job() ~= 0 then
@@ -123,9 +130,12 @@ timer.every(0.4, function()
   acxml.tick()
   if not file_loaded() then builder.tick() end
 end)
-timer.every(3.0, function() builder.refresh() end)
+timer.every(15.0, function() bags_dirty = true end)
 timer.every(0.5, function() builder_window.redraw() end)
-events.on("item_change", function() builder.refresh() end)
+events.on("item_change", function(_, _, id, count, previous)
+  local r = id and id > 0 and res.item(id)
+  if not r or (r.slots and r.slots ~= 0) or count == 0 or previous == 0 then bags_dirty = true end
+end)
 
 -- For other mods (Bag Manager): the item names the loaded file's sets hold, and which file.
 mods.provide("gear_names", function()

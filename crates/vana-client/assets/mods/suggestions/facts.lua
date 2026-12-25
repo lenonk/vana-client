@@ -7,30 +7,42 @@ local F = {}
 -- each species' ranks, and each monster's zone, shown name, species and own ranks. Ranks in the spells' element
 -- order (fire .. dark); higher resists more, below 0 is a weakness.
 local ELEMENTS = { "fire", "ice", "wind", "earth", "thunder", "water", "light", "dark" }
-local monsters
+local monsters, loading
+-- Every `pace` lines it waits a frame (the file is 13 000 lines: read at once it held a frame some 50 ms).
+local function load_ranks(pace)
+  if monsters or loading then return end
+  loading = true
+  local m, species, lines = {}, {}, 0
+  for line in (fs.read("data/resistances.txt") or ""):gmatch("[^\n]+") do
+    lines = lines + 1
+    if pace and lines % pace == 0 then sleep_frames(1) end
+    local f = {}
+    for w in line:gmatch("%S+") do f[#f + 1] = w end
+    if f[1] == "s" and #f == 10 then
+      local r = {}
+      for k = 1, 8 do r[k] = math.tointeger(tonumber(f[k + 2])) or 0 end
+      species[f[2]] = r
+    elseif f[1] == "m" and #f >= 4 and tonumber(f[2]) and species[f[4]] then
+      local r = {}
+      for k = 1, 8 do r[k] = species[f[4]][k] end
+      for k = 5, #f do
+        local e, v = f[k]:match("^(%a+)=(%-?%d+)$")
+        for i, n in ipairs(ELEMENTS) do
+          if n == e then r[i] = tonumber(v) end
+        end
+      end
+      m[f[2] .. " " .. f[3]:lower()] = r
+    end
+  end
+  monsters, loading = m, false
+end
+F.load_ranks = load_ranks
+
 local function ranks_of(zone, name)
   if not monsters then
-    monsters = {}
-    local species = {}
-    for line in (fs.read("data/resistances.txt") or ""):gmatch("[^\n]+") do
-      local f = {}
-      for w in line:gmatch("%S+") do f[#f + 1] = w end
-      if f[1] == "s" and #f == 10 then
-        local r = {}
-        for k = 1, 8 do r[k] = math.tointeger(tonumber(f[k + 2])) or 0 end
-        species[f[2]] = r
-      elseif f[1] == "m" and #f >= 4 and tonumber(f[2]) and species[f[4]] then
-        local r = {}
-        for k = 1, 8 do r[k] = species[f[4]][k] end
-        for k = 5, #f do
-          local e, v = f[k]:match("^(%a+)=(%-?%d+)$")
-          for i, n in ipairs(ELEMENTS) do
-            if n == e then r[i] = tonumber(v) end
-          end
-        end
-        monsters[f[2] .. " " .. f[3]:lower()] = r
-      end
-    end
+    -- Being read over frames: none yet.
+    if loading then return nil end
+    load_ranks(nil)
   end
   local key = tostring(zone) .. " " .. name:gsub("^%s+", ""):gsub("%s+$", ""):gsub(" ", "_"):lower()
   return monsters[key]
@@ -68,6 +80,25 @@ local WEATHER = { [4] = 0, [5] = 0, [6] = 5, [7] = 5, [8] = 3, [9] = 3, [10] = 2
   [14] = 4, [15] = 4, [16] = 6, [17] = 6, [18] = 7, [19] = 7 }
 local DAY_ELEMENTS = { [0] = 0, 3, 5, 2, 1, 4, 6, 7 }
 
+-- The game's tables never change in a session: each spell and ability read once.
+local spells, abilities = {}, {}
+local function spell(id)
+  local s = spells[id]
+  if s == nil then
+    s = res.spell(id) or false
+    spells[id] = s
+  end
+  return s or nil
+end
+local function ability(id)
+  local a = abilities[id]
+  if a == nil then
+    a = res.ability(id) or false
+    abilities[id] = a
+  end
+  return a or nil
+end
+
 local function call(mod, name, ...)
   local ok, v = pcall(mods.call, mod, name, ...)
   if ok then return v end
@@ -79,7 +110,7 @@ local function ability_kinds()
   if not sub_kinds then
     local kinds, seen, any = { 1 }, { [1] = true }, false
     for id = 0x200, 0x7ff do
-      local a = res.ability(id)
+      local a = ability(id)
       if a then
         any = true
         if a.kind == 1 and a.sub ~= 0 and not seen[a.sub] then
@@ -131,7 +162,7 @@ function F.gather()
   local main = p.main_job or 0
   for _, id in ipairs(game.spells()) do
     if id < 1024 and game.usable("spell", id) and F.has_tool(id, held, main) then
-      local s = res.spell(id)
+      local s = spell(id)
       if s and not F.other_school(main, s.kind) then
         f.spells[#f.spells + 1] = { id = id, name = s.name or "", skill = s.skill, element = s.element, mp = s.mp,
           targets = s.targets, area = s.area == true }
@@ -140,18 +171,26 @@ function F.gather()
   end
   -- Job abilities and weapon skills usable now, in the lists' order.
   local known = game.abilities()
-  for _, kind in ipairs(ability_kinds()) do
-    for _, id in ipairs(known) do
-      local a = res.ability(id)
-      if a and a.kind == kind and game.usable("ability", id) then
-        f.abilities[#f.abilities + 1] = { index = id, name = a.name or "" }
+  local by_kind = {}
+  for _, id in ipairs(known) do
+    local a = ability(id)
+    if a then
+      local l = by_kind[a.kind]
+      if not l then
+        l = {}
+        by_kind[a.kind] = l
       end
+      l[#l + 1] = { id, a.name or "" }
+    end
+  end
+  for _, kind in ipairs(ability_kinds()) do
+    for _, x in ipairs(by_kind[kind] or {}) do
+      if game.usable("ability", x[1]) then f.abilities[#f.abilities + 1] = { index = x[1], name = x[2] } end
     end
   end
   local ws = {}
-  for _, id in ipairs(known) do
-    local a = res.ability(id)
-    if a and a.kind == 3 and game.usable("ability", id) then ws[#ws + 1] = { id, a.name or "" } end
+  for _, x in ipairs(by_kind[3] or {}) do
+    if game.usable("ability", x[1]) then ws[#ws + 1] = x end
   end
   local ids = {}
   for _, x in ipairs(ws) do ids[#ids + 1] = x[1] end
