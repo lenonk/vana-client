@@ -2921,19 +2921,19 @@
         },
         {
           "path": "facts.lua",
-          "sha256": "d525fa1e61e1b3627230d7127fe211aeb84dcf6f5ed94409df83806fb3caea16",
-          "size": 9336,
+          "sha256": "0ab1112967aed607bfec2934427a759dd18c8648839cfe22a5f411d7358741da",
+          "size": 9355,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/suggestions/facts.lua"
         },
         {
           "path": "init.lua",
-          "sha256": "7bd0a9be44709317cbbcaecec75d949c352707c7f495e579c1f757e5afd446db",
-          "size": 3474,
+          "sha256": "d9c1856dd703e9e92920e6ebc2e516fde321676d3bdc9ba9a5f93283cd6fcac5",
+          "size": 3450,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/suggestions/init.lua"
         },
         {
           "path": "mod.toml",
-          "sha256": "37dd33005844df176915c8cb800d3623e26ebe79041a2d148c7efff066e3bfa6",
+          "sha256": "70a0b847fc68ba3b2e7e4e9e0464086702ccfa992fd8ed15f1920777c0f39b18",
           "size": 415,
           "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/suggestions/mod.toml"
         },
@@ -2947,7 +2947,7 @@
       "id": "suggestions",
       "kind": "lua",
       "name": "Battle Suggestions",
-      "version": "2.0.2"
+      "version": "2.0.3"
     },
     {
       "authors": [],

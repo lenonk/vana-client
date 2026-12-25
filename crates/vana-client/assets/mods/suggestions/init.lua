@@ -5,8 +5,8 @@
 
 local R = require("rules")
 local F = require("facts")
--- The resistance ranks read in the background from the start, not in the first fight's frame.
-if timer.after then timer.after(1, function() F.load_ranks(300) end) end
+-- The resistance file read at the start, not in the first fight's frame.
+if timer.after then timer.after(1, function() F.load_ranks() end) end
 
 local rows = {}       -- the rules' rows now (with their families)
 local sent = nil      -- the slot's value as last set

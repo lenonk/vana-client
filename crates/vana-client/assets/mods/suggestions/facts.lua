@@ -7,45 +7,48 @@ local F = {}
 -- each species' ranks, and each monster's zone, shown name, species and own ranks. Ranks in the spells' element
 -- order (fire .. dark); higher resists more, below 0 is a weakness.
 local ELEMENTS = { "fire", "ice", "wind", "earth", "thunder", "water", "light", "dark" }
-local monsters, loading
--- Every `pace` lines it waits a frame (the file is 13 000 lines: read at once it held a frame some 50 ms).
-local function load_ranks(pace)
-  if monsters or loading then return end
-  loading = true
-  local m, species, lines = {}, {}, 0
-  for line in (fs.read("data/resistances.txt") or ""):gmatch("[^\n]+") do
-    lines = lines + 1
-    if pace and lines % pace == 0 then sleep_frames(1) end
-    local f = {}
-    for w in line:gmatch("%S+") do f[#f + 1] = w end
-    if f[1] == "s" and #f == 10 then
-      local r = {}
-      for k = 1, 8 do r[k] = math.tointeger(tonumber(f[k + 2])) or 0 end
-      species[f[2]] = r
-    elseif f[1] == "m" and #f >= 4 and tonumber(f[2]) and species[f[4]] then
-      local r = {}
-      for k = 1, 8 do r[k] = species[f[4]][k] end
-      for k = 5, #f do
-        local e, v = f[k]:match("^(%a+)=(%-?%d+)$")
-        for i, n in ipairs(ELEMENTS) do
-          if n == e then r[i] = tonumber(v) end
-        end
-      end
-      m[f[2] .. " " .. f[3]:lower()] = r
-    end
-  end
-  monsters, loading = m, false
+-- The file is kept as one string and each monster's ranks worked out when first asked: as 13 000 small tables it
+-- doubled the mod's memory, and each garbage collection over them held a frame some 6 ms.
+local text
+local ranks = {}
+local function load_ranks()
+  text = text or ("\n" .. (fs.read("data/resistances.txt") or ""):lower())
 end
 F.load_ranks = load_ranks
 
+-- The rest of the line that starts with `prefix`.
+local function line_after(prefix)
+  local at = text:find("\n" .. prefix, 1, true)
+  if not at then return nil end
+  local from = at + 1 + #prefix
+  local to = text:find("\n", from, true)
+  return text:sub(from, (to or 0) - 1)
+end
+
 local function ranks_of(zone, name)
-  if not monsters then
-    -- Being read over frames: none yet.
-    if loading then return nil end
-    load_ranks(nil)
-  end
+  load_ranks()
   local key = tostring(zone) .. " " .. name:gsub("^%s+", ""):gsub("%s+$", ""):gsub(" ", "_"):lower()
-  return monsters[key]
+  local r = ranks[key]
+  if r == nil then
+    r = false
+    local m = line_after("m " .. key .. " ")
+    local species = m and m:match("^(%S+)")
+    local s = species and line_after("s " .. species .. " ")
+    if s then
+      local v = {}
+      for w in s:gmatch("%S+") do v[#v + 1] = math.tointeger(tonumber(w)) or 0 end
+      if #v == 8 then
+        for e, n in m:gmatch("(%a+)=(%-?%d+)") do
+          for i, el in ipairs(ELEMENTS) do
+            if el == e then v[i] = tonumber(n) end
+          end
+        end
+        r = v
+      end
+    end
+    ranks[key] = r
+  end
+  return r or nil
 end
 F.ranks_of = ranks_of
 
