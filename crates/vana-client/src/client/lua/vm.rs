@@ -167,6 +167,8 @@ pub(super) struct ModState {
     pub provided: Vec<(String, RegistryKey)>,
     /// HUD elements (docs/lua-mods.md 4.10) and their click handlers.
     pub hud: Vec<super::hud::Elem>,
+    /// Each element's place in `hud`, by id.
+    pub hud_ix: std::collections::HashMap<String, usize>,
     pub hud_handlers: Vec<(String, RegistryKey)>,
     /// World shapes (draw.*).
     pub shapes: Vec<super::draw::Shape>,

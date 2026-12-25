@@ -617,9 +617,13 @@ fn put(lua: &Lua, id: String, kind: Kind, spec: Table) -> mlua::Result<()> {
     apply(&mut e, &spec)?;
     let st = super::api::state(lua);
     let mut s = st.borrow_mut();
-    match s.hud.iter_mut().find(|x| x.id == id) {
-        Some(old) => *old = e,
-        None => s.hud.push(e),
+    match s.hud_ix.get(&id).copied() {
+        Some(i) => s.hud[i] = e,
+        None => {
+            let i = s.hud.len();
+            s.hud.push(e);
+            s.hud_ix.insert(id, i);
+        }
     }
     Ok(())
 }
@@ -841,11 +845,8 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
             let png = picture(lua, &src3, &mod3, &fields)?;
             let st = super::api::state(lua);
             let mut s = st.borrow_mut();
-            let e = s
-                .hud
-                .iter_mut()
-                .find(|x| x.id == id)
-                .ok_or_else(|| mlua::Error::runtime(format!("no HUD element {id:?}")))?;
+            let i = *s.hud_ix.get(&id).ok_or_else(|| mlua::Error::runtime(format!("no HUD element {id:?}")))?;
+            let e = &mut s.hud[i];
             // A new picture: its size unless the fields give one.
             if let Some((p, size)) = png {
                 let Kind::Image { pic, w, h, sized, .. } = &mut e.kind else {
@@ -873,14 +874,29 @@ pub(super) fn install(lua: &Lua, g: &Table, vm: &super::vm::Vm) -> mlua::Result<
     t.set(
         "remove",
         lua.create_function(move |lua, id: String| {
-            super::api::state(lua).borrow_mut().hud.retain(|x| x.id != id);
+            {
+                let st = super::api::state(lua);
+                let mut s = st.borrow_mut();
+                if let Some(i) = s.hud_ix.remove(&id) {
+                    s.hud.remove(i);
+                    let s = &mut *s;
+                    for (k, e) in s.hud.iter().enumerate().skip(i) {
+                        s.hud_ix.insert(e.id.clone(), k);
+                    }
+                }
+            }
             off(lua, &|h| h == id)
         })?,
     )?;
     t.set(
         "clear",
         lua.create_function(move |lua, ()| {
-            super::api::state(lua).borrow_mut().hud.clear();
+            {
+                let st = super::api::state(lua);
+                let mut s = st.borrow_mut();
+                s.hud.clear();
+                s.hud_ix.clear();
+            }
             off(lua, &|_| true)
         })?,
     )?;

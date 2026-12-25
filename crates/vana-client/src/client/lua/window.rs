@@ -47,14 +47,8 @@ impl Icon {
         match self {
             Icon::Spell(id) => Some((Kind::Magic, id)),
             Icon::Ability(id) => {
-                // The list takes a record's index; ids and indexes match, but look it up if one does not.
-                let acts = w.actions.as_ref()?;
-                let k = if acts.abilities.get(id as usize).is_some_and(|a| a.id == id) {
-                    id
-                } else {
-                    acts.abilities.iter().position(|a| a.id == id)? as u16
-                };
-                Some((Kind::Ability, k))
+                // The list takes a record's index.
+                Some((Kind::Ability, w.actions.as_ref()?.ability(id)?.0 as u16))
             }
             _ => None,
         }

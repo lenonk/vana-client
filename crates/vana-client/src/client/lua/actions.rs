@@ -175,8 +175,9 @@ pub(super) fn apply(w: &mut World, gu: Option<&GameUi>, a: Action) {
             textcmd::run_unfiltered(w, &format!("/magic \"{name}\"{}", token(&t)), textcmd::Mode::Internal);
         }
         Action::Ability(id, t) => {
-            let Some(i) = w.actions.as_ref().and_then(|x| x.abilities.iter().position(|a| a.id == id)) else { return };
-            let Some(a) = w.actions.as_ref().and_then(|x| x.abilities.get(i)).cloned() else { return };
+            let Some((i, a)) = w.actions.as_ref().and_then(|x| x.ability(id)).map(|(i, a)| (i, a.clone())) else {
+                return;
+            };
             // A category row (Blood Pact: Rage, ...) is a list, not an action.
             if a.sub != 0 {
                 return;

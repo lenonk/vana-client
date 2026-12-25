@@ -107,6 +107,8 @@ pub struct Ability {
 pub struct Actions {
     pub spells: Vec<Spell>,
     pub abilities: Vec<Ability>,
+    /// Each ability id's first row.
+    pub ability_rows: std::collections::HashMap<u16, usize>,
 }
 
 impl Actions {
@@ -132,7 +134,7 @@ impl Actions {
                 jp_mask: u32::from_le_bytes(r[0x5c..0x60].try_into().unwrap()),
             })
             .collect();
-        let abilities = records(index, ABILITY_CHUNK, ABILITY_SIZE)?
+        let abilities: Vec<Ability> = records(index, ABILITY_CHUNK, ABILITY_SIZE)?
             .iter()
             .map(|r| Ability {
                 id: u16_at(r, 0),
@@ -148,11 +150,21 @@ impl Actions {
                 level: r[0xf],
             })
             .collect();
-        Ok(Actions { spells, abilities })
+        let mut ability_rows = std::collections::HashMap::new();
+        for (i, a) in abilities.iter().enumerate() {
+            ability_rows.entry(a.id).or_insert(i);
+        }
+        Ok(Actions { spells, abilities, ability_rows })
     }
 
     pub fn spell(&self, id: u16) -> Option<&Spell> {
         self.spells.get(id as usize).filter(|s| s.id != 0)
+    }
+
+    /// An ability's row and record by id.
+    pub fn ability(&self, id: u16) -> Option<(usize, &Ability)> {
+        let i = *self.ability_rows.get(&id)?;
+        Some((i, &self.abilities[i]))
     }
 
     /// FUN_1022b7d0: the main or sub job reaches the spell's level; a job-point spell needs main 99 and the points.
@@ -296,7 +308,7 @@ mod tests {
             levels[j] = l;
         }
         let spell = Spell { id: 1, kind, flags, levels, jp_mask, ..Default::default() };
-        Actions { spells: vec![Spell::default(), spell], abilities: vec![] }
+        Actions { spells: vec![Spell::default(), spell], abilities: vec![], ability_rows: Default::default() }
     }
 
     /// FUN_101021a0's job rule, branch by branch (SCH 20, GEO 21, RUN 23, WHM 3, RDM 5).

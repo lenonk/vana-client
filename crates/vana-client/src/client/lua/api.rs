@@ -1280,13 +1280,7 @@ pub(super) fn install(
             let refusal = match kind.as_str() {
                 "spell" => super::super::magic::magic_check(w, id),
                 "ability" => {
-                    let index = w.actions.as_ref().and_then(|a| {
-                        if a.abilities.get(id as usize).is_some_and(|x| x.id == id) {
-                            Some(id)
-                        } else {
-                            a.abilities.iter().position(|x| x.id == id).map(|p| p as u16)
-                        }
-                    });
+                    let index = w.actions.as_ref().and_then(|a| a.ability(id)).map(|(i, _)| i as u16);
                     match index {
                         Some(i) => super::super::magic::ability_check(w, i),
                         None => Some(super::super::magic::SILENT),
@@ -1488,7 +1482,7 @@ pub(super) fn install(
         lua.create_function(|lua, id: u16| {
             use crate::dat::names::NameSource;
             let w = world(lua)?;
-            let Some(a) = w.actions.as_ref().and_then(|a| a.abilities.iter().find(|x| x.id == id)) else {
+            let Some((_, a)) = w.actions.as_ref().and_then(|a| a.ability(id)) else {
                 return Ok(None);
             };
             let t = lua.create_table()?;
