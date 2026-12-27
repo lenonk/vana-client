@@ -1451,7 +1451,10 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         let w: &World = w;
         // Handlers a past frame paused go on first, then the calls queued behind them.
         for vm in host.vms.iter().filter(|v| v.busy()) {
-            lend(vm, w, |vm| vm.catch_up());
+            lend(vm, w, |vm| {
+                worker::stage("lua catch-up", &vm.manifest.id);
+                vm.catch_up()
+            });
         }
         // The mods turned on since the last mod phase.
         host.load_pending(Some(w), &mut out);
@@ -1567,6 +1570,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         }
         for vm in host.vms.iter().filter(|v| v.suspended.is_none()) {
             lend(vm, w, |vm| {
+                worker::stage("lua events", &vm.manifest.id);
                 for (name, args) in &events {
                     if !vm.has_handler(name) {
                         continue;
@@ -1575,7 +1579,9 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                         args.iter().map(|a| api::to_lua(&vm.lua, a).unwrap_or(mlua::Value::Nil)).collect();
                     vm.emit(name, mlua::MultiValue::from_iter(vals));
                 }
+                worker::stage("lua mod events", &vm.manifest.id);
                 emit_mod_events(vm, &mod_events);
+                worker::stage("lua ui events", &vm.manifest.id);
                 let mine: Vec<(String, window::Event)> =
                     ui_events.iter().filter(|e| e.0 == vm.manifest.id).map(|e| (e.1.clone(), e.2.clone())).collect();
                 for (win, ev) in mine {
@@ -1591,6 +1597,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                         vm.call_input(f, (win, t));
                     }
                 }
+                worker::stage("lua polls", &vm.manifest.id);
                 net::poll(vm);
                 sock::poll(vm);
                 if let Some(text) = &pasted {
@@ -1602,8 +1609,11 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                         let _ = vm.lua.remove_registry_value(k);
                     }
                 }
+                worker::stage("lua timers", &vm.manifest.id);
                 vm.timers();
+                worker::stage("lua wake", &vm.manifest.id);
                 vm.wake();
+                worker::stage("lua frame", &vm.manifest.id);
                 // A mod still behind (a call paused) skips the frame rather than queue it.
                 if vm.has_handler("frame") && !vm.busy() {
                     vm.emit("frame", dt);
