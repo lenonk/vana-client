@@ -88,6 +88,7 @@ mod myroom;
 pub mod net;
 pub mod neural;
 mod notes;
+mod offload;
 mod padcfg;
 pub(crate) mod perf;
 mod portrait;
@@ -9463,6 +9464,8 @@ pub struct App {
     /// The top-left debug lines (position, zone, frame timing), toggled with F12.
     debug_overlay: bool,
     perf: perf::Perf,
+    /// Work beside the main thread's (the UI's tessellation).
+    helper: offload::Helper,
     /// When the live effects were last counted into the log (once a minute: a leak shows as a growing name).
     fx_census: Option<Instant>,
     /// GPU time per frame stage (render/gputime.rs; the F12 overlay), made once the device is up if it has timestamps.
@@ -9825,6 +9828,7 @@ impl App {
             // FFXI_DEBUG_OVERLAY=1 starts with the F12 lines on (test shots).
             debug_overlay: std::env::var_os("FFXI_DEBUG_OVERLAY").is_some(),
             perf: Default::default(),
+            helper: Default::default(),
             fx_census: None,
             gpu_time: None,
             gpu_time_checked: false,
@@ -19560,7 +19564,7 @@ impl App {
         raw: egui::RawInput,
         size: [u32; 2],
         dt: f32,
-    ) -> (Vec<egui::ClippedPrimitive>, f32) {
+    ) -> (offload::Pending<Vec<egui::ClippedPrimitive>>, f32) {
         let ctx = gfx.egui_ctx.clone();
         self.update_netwait(dt);
         let before = self.ui_snap();
@@ -19670,19 +19674,24 @@ impl App {
             }
         }
         gfx.egui_state.handle_platform_output(&gfx.window, platform);
-        let jobs = ctx.tessellate(output.shapes, output.pixels_per_point);
-        // egui-wgpu writes its meshes too (update_buffers): counted with ours.
-        let egui_bytes: usize = jobs
-            .iter()
-            .map(|j| match &j.primitive {
-                egui::epaint::Primitive::Mesh(m) => {
-                    m.vertices.len() * std::mem::size_of::<egui::epaint::Vertex>() + m.indices.len() * 4
-                }
-                egui::epaint::Primitive::Callback(_) => 0,
-            })
-            .sum();
-        crate::render::WRITTEN.fetch_add(egui_bytes as u64, std::sync::atomic::Ordering::Relaxed);
-        (jobs, output.pixels_per_point)
+        // Tessellated beside the world's drawing (nothing uses the context until draw_egui waits for it).
+        let ppp = output.pixels_per_point;
+        let jobs = self.helper.run(move || {
+            let jobs = ctx.tessellate(output.shapes, ppp);
+            // egui-wgpu writes its meshes too (update_buffers): counted with ours.
+            let egui_bytes: usize = jobs
+                .iter()
+                .map(|j| match &j.primitive {
+                    egui::epaint::Primitive::Mesh(m) => {
+                        m.vertices.len() * std::mem::size_of::<egui::epaint::Vertex>() + m.indices.len() * 4
+                    }
+                    egui::epaint::Primitive::Callback(_) => 0,
+                })
+                .sum();
+            crate::render::WRITTEN.fetch_add(egui_bytes as u64, std::sync::atomic::Ordering::Relaxed);
+            jobs
+        });
+        (jobs, ppp)
     }
 
     /// The frame's GPU work set up: its encoder and GPU timer, the background size and aspect (3D LCD Mode's wider
@@ -20788,6 +20797,7 @@ impl App {
             None => None,
         };
         self.draw_game_ui(&gfx, &mut g, size, dt, levels);
+        let jobs = jobs.wait();
         let mut extra = self.draw_egui(&mut gfx, &mut g, size, &jobs, pixels_per_point);
         if window_view.is_some() {
             extra.extend(self.draw_vr_ui(&mut gfx, &mut g, size, pixels_per_point));
