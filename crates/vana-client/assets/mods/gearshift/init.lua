@@ -47,7 +47,7 @@ end
 local started = false
 -- The bags are read again at most once a frame, after a change to a piece of gear (an auto-sort or a loot burst is
 -- many events), and every 15 s in case one was missed.
-local bags_dirty = false
+local bags_dirty = true
 local function start()
   started = true
   job_now = main_job()
@@ -96,6 +96,7 @@ events.on("buff_lose", function(id)
   gs.user_event("lose buff", id)
 end)
 events.on("job_change", function(main, _, sub)
+  bags_dirty = true
   local sub_changed = gs.sub ~= nil and gs.sub ~= sub
   if main ~= job_now and main ~= 0 then
     started, job_now = true, main

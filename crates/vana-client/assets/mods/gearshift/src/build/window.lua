@@ -231,12 +231,14 @@ function M.draw()
     if g == group then gat = i end
   end
   local r = name and run.state.built[name]
+  -- A stored set has no scores: shown once the rebuild the opening started reaches it.
+  if r and r.stored then r = nil end
   if name and not r then run.want_first(name) end
   local score, colour = score_line(r)
   local title = run.state.job and ("Gearshift: %s %d"):format(run.state.job, run.state.level or 0) or "Gearshift"
   ui.window(WIN, {
     title = title, width = 860,
-    help = "Your sets, built from the gear you hold for your level. Pick a slot to choose its piece yourself.",
+    help = "Your sets, built from the gear you hold for your level each time this window opens, and worn as built until it opens again. Pick a slot to choose its piece yourself.",
     elements = {
       { type = "choice", id = "active", label = "Enable Gearshift", items = { "Off", "On" }, at = run.active() and 2 or 1,
         tip = "On: Gearshift wears these sets around your actions and between them. Off: they are only shown." },
@@ -264,6 +266,7 @@ end
 -- its value against the best in slot.
 local function alternatives(name, def, slot)
   local r = run.state.built[name]
+  if r and r.stored then r = nil end
   local o = r and r.slots[slot]
   local p = run.H.player() or {}
   local me = run.H.me() or {}
@@ -304,6 +307,7 @@ end
 
 function M.toggle()
   if ui.is_open(WIN) then ui.close(WIN) return end
+  run.opened()
   M.draw()
   ui.open(WIN)
 end
@@ -313,6 +317,7 @@ function M.redraw()
 end
 
 function M.install()
+  run.is_open = function() return ui.is_open(WIN) end
   ui.on(WIN, function(_, e)
     if e.kind == "set" and e.id == "active" then
       run.set_active(e.index == 2)

@@ -1,5 +1,7 @@
 -- Gearshift's set builder: a held item that only shares the best in slot's name (an early stage of a relic) is the
 -- pick only when it is no worse than the share's pick; held alone, the final stage is still worth getting.
+local now = 0
+clock = function() return now end
 
 local MAIN, BLM, ALL = 1, 1 << 4, 0x1fe
 local ITEMS = {
@@ -40,9 +42,16 @@ assert(main and main.ref and main.ref.id == 3002, "the reference is not the fina
 assert(main.pick and main.pick.id == 3003, "an early stage taken over a better staff: " ..
   tostring(main.pick and main.pick.id))
 
--- Only the early stage held: it is the pick, and the final stage is worth getting.
+-- Only the early stage held: with the window closed the set stays as built; opened, the early stage is the pick, and
+-- the final stage is worth getting.
 held = { 3001 }
+now = now + run.FIRST_SETTLE + 1
+run.frame()
 run.refresh()
+for _ = 1, 80 do run.frame() end
+main = run.state.built.Nuke.slots[0]
+assert(main.pick and main.pick.id == 3003, "rebuilt with the window closed: " .. tostring(main.pick and main.pick.id))
+run.opened()
 for _ = 1, 80 do run.frame() end
 main = run.state.built.Nuke.slots[0]
 assert(main.pick and main.pick.id == 3001, "the early stage not picked: " .. tostring(main.pick and main.pick.id))

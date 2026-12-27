@@ -1,8 +1,9 @@
 -- The set builder's engine: the whole item list indexed by slot (a slice a frame), our gear scanned, each set of the
--- job built for our level (one a frame, again when the job, the level or the bags change), and the sets worn around
--- actions as the other front ends wear theirs: precast, the action, midcast; between actions the set for our status.
--- Saved per character (storage.character.builder): only what the player chose by hand (a slot's piece, held through
--- rebuilds) and the toggles; every other pick follows the level.
+-- job built for our level (one a frame), and the sets worn around actions as the other front ends wear theirs:
+-- precast, the action, midcast; between actions the set for our status.
+-- Sets are built only while the window is open (and once for a job that has none yet); otherwise the sets last built
+-- are worn as they are, whatever is gained or lost meanwhile. Saved per character (storage.character.builder): what
+-- the player chose by hand (a slot's piece, held through rebuilds), the toggles, and the built sets of each job.
 
 local core = require("src.core")
 local pick = require("src.build.pick")
@@ -47,8 +48,11 @@ M.H = {
 -- Equipment item ids (armour and weapons).
 M.RANGES = { { 0x2800, 0x3FFF }, { 0x4000, 0x59FF }, { 0x5A00, 0x6FFF } }
 M.SLICE = 600
+M.FIRST_SETTLE = 10
 
 local state = {
+  -- building: a rebuild is under way (the window opened, or a job with no sets stored); stops when it is done.
+  building = false,
   index = {}, next_id = nil, range = 1, ready = false,
   job = nil, level = nil, su = 0, owned = nil, owned_sig = nil,
   at_cap = nil, at_level = nil, need_cands = false,
@@ -74,6 +78,39 @@ function M.hand(job, set_name)
 end
 
 function M.modes() return saved().modes end
+
+-- The window is showing (window.lua sets this): sets are built only then.
+M.is_open = function() return false end
+
+-- The built sets of each job and the gear held when they were built, as plain data.
+local function stored()
+  local b = saved()
+  b.stored = b.stored or {}
+  b.stored.jobs = b.stored.jobs or {}
+  return b.stored
+end
+
+local function pack(r)
+  local slots = {}
+  for slot, o in pairs(r.slots or {}) do
+    if o.pick then
+      local move = o.pick.s and o.pick.s.stats and o.pick.s.stats.move or 0
+      slots[#slots + 1] = { slot = slot, id = o.pick.id, aug = o.pick.owned and o.pick.owned.augments or nil,
+        move = move > 0 and move or nil }
+    end
+  end
+  return { at = r.at, slots = slots }
+end
+
+-- A stored set in the shape pieces() and tick() read; `stored` marks it for the window (no scores in it).
+local function unpack_set(t)
+  local r = { at = t.at, stored = true, slots = {} }
+  for _, s in ipairs(t.slots or {}) do
+    r.slots[s.slot] = { pick = { id = s.id, owned = s.aug and { augments = s.aug } or nil,
+      s = { stats = { move = s.move or 0 } } } }
+  end
+  return r
+end
 
 -- The sets the player turned off in the window, per job: never worn (the gear stays as it is).
 function M.set_off(job, name)
@@ -190,6 +227,7 @@ function M.build(name)
   local r = pick.build(c, def, name)
   r.at = state.level
   state.built[name] = r
+  if state.pending then state.pending.sets[name] = pack(r) end
   state.fresh = state.fresh or {}
   state.fresh[name] = true
   return r
@@ -226,25 +264,73 @@ function M.rebuild()
   state.queue, state.fresh = {}, {}
   if state.built_job ~= state.job then state.built, state.built_job = {}, state.job end
   if not state.job then return end
+  state.building = true
+  -- Stored when the whole rebuild is done: a logout half way keeps the sets stored before.
+  state.pending = { job = state.job, level = state.level, su = state.su, sets = {} }
   for _, s in ipairs(M.job_sets(state.job)) do state.queue[#state.queue + 1] = s end
+end
+
+-- A job's stored sets, worn as they were built: false when it has none. The augmented pieces they name are decoded
+-- now, so the first wear finds them.
+local function load_job(job)
+  local j = stored().jobs[job]
+  if not j or not j.sets or next(j.sets) == nil then return false end
+  state.built, state.built_job, state.fresh, state.queue = {}, job, {}, {}
+  local want = {}
+  for name, t in pairs(j.sets) do
+    local r = unpack_set(t)
+    state.built[name] = r
+    for _, o in pairs(r.slots) do
+      if o.pick.owned then want[o.pick.id] = true end
+    end
+  end
+  state.job, state.level, state.su = job, j.level, j.su or 0
+  state.owned, state.owned_sig = stored().owned or {}, nil
+  if next(want) then
+    for _, bag in ipairs(core.EQUIP_BAGS) do
+      for _, it in ipairs(M.H.items(bag) or {}) do
+        if want[it.id] then core.want_augments(it.extdata, it.id) end
+      end
+    end
+  end
+  return true
+end
+
+-- The window opened: the gear is read again and every set built again.
+function M.opened()
+  state.building, state.first = true, false
+  state.owned_sig = nil
+  M.refresh()
 end
 
 -- Puts a set first in the queue (the one the window shows, or an action wants).
 function M.want_first(name)
-  if not name or (state.fresh and state.fresh[name]) then return end
+  if not state.building or not name or (state.fresh and state.fresh[name]) then return end
   for i, s in ipairs(state.queue) do
     if s == name then table.remove(state.queue, i) break end
   end
   table.insert(state.queue, 1, name)
 end
 
--- The job, the level, the superior level and the bags: a change rebuilds every set (a timer and item_change call it).
+-- The job, the level, the superior level and the bags (a timer and item_change call it). A job change wears the new
+-- job's stored sets; only while building (the window open, or a job with none stored) is the gear read and a change
+-- rebuilds every set.
 function M.refresh()
   if not M.H.on() then return end
   local p = M.H.player()
   if not p or not p.main_job or p.main_job == 0 then return end
   local job = M.H.job(p.main_job)
+  if job ~= state.job and not M.is_open() and load_job(job) then
+    state.building = false
+    return
+  end
+  -- A job with no sets stored: built now, and again while the bags still change (at login they may not be in yet).
+  if job ~= state.job then state.building, state.first = true, true end
+  if not state.building then return end
   local owned, elsewhere, sig = scan()
+  local kept = {}
+  for _, o in ipairs(owned) do kept[#kept + 1] = { id = o.id, name = o.name } end
+  stored().owned = kept
   local su = M.H.su() or 0
   state.elsewhere = elsewhere
   local changed = job ~= state.job or p.main_level ~= state.level or su ~= state.su
@@ -258,7 +344,7 @@ end
 -- One step of the work: a slice of the index; once it is whole, the job's candidates (at the cap and at our level)
 -- when the job or the level changed; then one set from the queue. Returns true while there is work left.
 function M.step()
-  if not M.H.on() then return false end
+  if not M.H.on() or not (state.building or M.is_open()) then return false end
   if not state.ready then
     index_step()
     return true
@@ -284,6 +370,23 @@ function M.step()
       chat.add("Gearshift: the " .. tostring(name) .. " set could not be built: " .. tostring(err))
     end
     return true
+  end
+  -- The rebuild is done: stored (a set that failed keeps the one stored before), then kept as it is until the window
+  -- opens again.
+  local done = state.pending
+  if done and done.job == state.job then
+    state.pending = nil
+    local before = stored().jobs[done.job]
+    for name, t in pairs(before and before.sets or {}) do
+      if done.sets[name] == nil and state.fresh[name] then done.sets[name] = t end
+    end
+    stored().jobs[done.job] = { level = done.level, su = done.su, sets = done.sets }
+    if storage.save then storage.save() end
+  end
+  if state.building and not M.is_open() then
+    -- A first build stays open to bag changes until the bags have been still for FIRST_SETTLE seconds.
+    if state.first and done then state.settle = clock() + M.FIRST_SETTLE end
+    if not state.first or clock() >= (state.settle or 0) then state.building, state.first = false, false end
   end
   return false
 end
@@ -463,7 +566,7 @@ local restore = false
 -- Wearing the sets: the settings, and the player turned it on in the window (nothing moves after an update until
 -- they do).
 function M.loaded()
-  return M.H.on() and M.active() and state.job ~= nil and state.ready
+  return M.H.on() and M.active() and state.job ~= nil and next(state.built) ~= nil
 end
 
 -- The sets an action wears: {precast, midcast} names, and its element / weapon skill.

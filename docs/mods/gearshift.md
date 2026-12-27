@@ -10,6 +10,10 @@ With no file for the job, Gearshift builds your sets itself from the gear you ho
 turn **Enable Gearshift** on there (per character, off until you do) and it wears them around your actions too. The
 Gear Swapping and Set Builder settings switch it off whatever the window says.
 
+Sets are built only while the window is open (each opening builds them all again from the gear you hold then), and
+once for a job that has none yet. They are stored per character and job and worn exactly as built until you open the
+window again: gear gained, lost or levelled into meanwhile changes nothing, and nothing is read or built in a fight.
+
 - **Sets:** every set of your job: idle, resting, movement, PDT / MDT, TP (hybrid and accuracy too), a set per weapon
   skill of the weapon types you hold, Fast Cast, each kind of magic, songs, blood pacts, ninjutsu, blue magic,
   geomancy, pet and job ability sets.
@@ -22,7 +26,8 @@ Gear Swapping and Set Builder settings switch it off whatever the window says.
   guides count what the weights miss), else the piece you hold that the set's weights score highest. In
   the combat, idle and defence sets a slot none of your pieces help still gets your generally strongest piece
   (defence, attributes, accuracy, attack, evasion; not weapons, ammo or element gear). "Worth getting"
-  names the highest-scoring piece wearable at your level when it would do better. The sets follow your level, so level sync needs nothing.
+  names the highest-scoring piece wearable at your level when it would do better. The sets are for the level you were
+  when they were built: after a level change or under level sync, open the window to build them for the new one.
 - **The window:** the job's sets by category (Combat, Weapon Skills, Ranged, Magic, Pet, Abilities, Idle and
   Defence: pick one, then its set), each set's score against the best for your level and the cap's best in slot, and
   per slot the piece, its value for the set as a share of the best in slot's ("Match"), the best in slot and what is worth getting (with its Rare and Ex tags, as the item

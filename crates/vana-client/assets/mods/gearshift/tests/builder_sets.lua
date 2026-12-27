@@ -1,6 +1,8 @@
 -- Gearshift's set builder: items read from their descriptions, each set picked from our bags for our level, the
 -- Fast Cast piece before a cast and the Cure piece after it; below an item's level the next best is taken, and
 -- "worth getting" offers a piece wearable at our level that we do not hold.
+local now = 0
+clock = function() return now end
 
 local sent = {}
 local HEAD, RING = 1 << 4, (1 << 13) | (1 << 14)
@@ -145,7 +147,12 @@ EQUIP[rs] = nil
 -- (20, not held) is worth getting.
 level = 30
 core.sent = {}
+now = now + run.FIRST_SETTLE + 1
+run.frame()
 settle()
+assert(ITEMS[run.state.built.Cure.slots[4].pick.id].name == "Healer Hat", "rebuilt with the window closed")
+run.opened()
+for _ = 1, 80 do run.frame() end
 local cure = run.state.built.Cure.slots[4]
 local low = ITEMS[cure.pick.id].name .. " " .. cure.how .. " / " .. (cure.worth and ITEMS[cure.worth.id].name or "none")
 -- The midcast in slot order: the Cure hat, the light obi on Lightsday (waist), the MND ring.
