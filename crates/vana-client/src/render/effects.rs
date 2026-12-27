@@ -650,6 +650,7 @@ pub struct EffectsGpu {
     /// This frame: CMoDist / CMoVuDist draws, their repeats, the other scene-reading draws, then the haze runs,
     /// batches, hazes alone, hazes put off as hidden and hazes in chains (perf line).
     pub reads: [u32; 8],
+    pub dist_top: String,
     update: wgpu::ComputePipeline,
     update_layout: wgpu::BindGroupLayout,
     /// The scene depth and projection the update pass tests op 0x53 against (set_depth), and the 1 x 1 stand-in bound
@@ -1337,6 +1338,7 @@ impl EffectsGpu {
             clamp_sampler,
             wrap_sampler,
             reads: [0; 8],
+            dist_top: String::new(),
             dist_pipes,
             dist_iter,
             damv_pipes,
@@ -1659,6 +1661,7 @@ impl EffectsGpu {
     /// of its readback.
     pub fn update(&mut self, gpu: &Gpu, encoder: &mut wgpu::CommandEncoder, fx: &mut Effects, f: &Frame) {
         self.reads = [0; 8];
+        self.dist_top.clear();
         self.dist_iter.used = (0, 0);
         let q = &gpu.queue;
         let reg = &mut fx.reg;
@@ -2296,6 +2299,32 @@ impl EffectsGpu {
         // for the next frame). The depth only comes nearer through the frame (every depth write tests LESSEQUAL), so
         // one hidden now stays hidden.
         let mut seen_done = false;
+        {
+            let mut v: Vec<(f32, String)> = items
+                .iter()
+                .filter(|&&(_, e)| iter_dist(e))
+                .filter_map(|&(_, e)| {
+                    let c = fx.elems[e as usize].as_ref()?;
+                    let px = c.back.as_ref().map_or(-1.0, |b| 2.0 * b.scale.x.abs().max(b.scale.y.abs()) * focal / c.key.max(0.01));
+                    let src = fx.insts.get(c.inst).and_then(|i| i.as_ref()).map_or("?".to_string(), |i| {
+                        format!("{} ({})", String::from_utf8_lossy(&i.name), fx.reg.libs[i.src.0].file_id)
+                    });
+                    let n = dist_info(e).map_or(0, |x| x.0);
+                    Some((px, format!("{src} {px:.0} px at {:.2} n {n} hid {}", c.key, c.dist_hidden)))
+                })
+                .collect();
+            v.sort_by(|a, b| b.0.total_cmp(&a.0));
+            if !self.dist_top.is_empty() { self.dist_top.push_str(" | "); }
+            self.dist_top.push_str(&v.iter().take(4).map(|x| x.1.clone()).collect::<Vec<_>>().join(", "));
+            if std::env::var("TMPHIST").is_ok() {
+                let edges = [24.0f32, 48.0, 96.0, 192.0, 384.0, 768.0, 1e9];
+                let mut h = [0u32; 7];
+                for (px, _) in &v {
+                    h[edges.iter().position(|e| px <= e).unwrap_or(6)] += 1;
+                }
+                println!("TMPHIST <=24 {} <=48 {} <=96 {} <=192 {} <=384 {} <=768 {} more {}", h[0], h[1], h[2], h[3], h[4], h[5], h[6]);
+            }
+        }
         if let Some([_, ig, _]) = dist_groups.as_ref() {
             let list: Vec<u32> = items
                 .iter()

@@ -301,6 +301,7 @@ pub(super) struct Stats {
     pub frame: Duration,
     pub avg: f32,
     pub peak: f32,
+    pub win: (f32, f32, u32),
     pub calls: u64,
     pub slow: u64,
 }
@@ -888,9 +889,11 @@ impl Vm {
         // A slow frame names the mod in the worst-frame line.
         if ms >= 2.0 {
             crate::client::perf::note(|| format!("mod {} {ms:.1} ms", self.manifest.id));
+            log::info!("TMPMOD {} {ms:.1} ms kb {}", self.manifest.id, self.lua.used_memory() / 1024);
         }
         st.stats.avg = st.stats.avg * 0.95 + ms * 0.05;
         st.stats.peak = st.stats.peak.max(ms);
+        st.stats.win = (st.stats.win.0 + ms, st.stats.win.1.max(ms), st.stats.win.2 + 1);
         st.stats.frame = Duration::ZERO;
     }
 }

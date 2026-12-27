@@ -5260,6 +5260,18 @@ impl Host {
     }
 
     /// The `n` mods taking the most time a frame on average: "id avg / peak ms".
+    pub(super) fn window(&self) -> String {
+        self.vms
+            .iter()
+            .filter(|v| v.manifest.id == "dynamis-gps")
+            .map(|v| {
+                let mut st = v.st.borrow_mut();
+                let (sum, max, n) = std::mem::take(&mut st.stats.win);
+                format!("{} mean {:.3} max {:.2} ms over {n}", v.manifest.id, sum / n.max(1) as f32, max)
+            })
+            .collect()
+    }
+
     pub(super) fn slowest(&self, n: usize) -> Vec<String> {
         let mut v: Vec<(f32, String)> = self
             .vms

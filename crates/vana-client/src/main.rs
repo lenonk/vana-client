@@ -3806,7 +3806,7 @@ fn fx_sweep(
 
 /// Two stand-in actors for fx-shot: fixed placements facing each other, attach points at chest height.
 struct ShotActors {
-    at: [(u32, glam::Vec3, glam::Vec3); 2],
+    at: Vec<(u32, glam::Vec3, glam::Vec3)>,
     /// The caster's movement a tick, and the ticks walked.
     walk: glam::Vec3,
     ticks: std::cell::Cell<f32>,
@@ -4061,7 +4061,19 @@ fn fx_shot(
     }
     let walk = if walk.len() == 3 { v3(walk) } else { Vec3::ZERO };
     let actors = ShotActors {
-        at: [(0x0001_0001, c, t - c), (0x0100_0001, t, c - t)],
+        at: {
+            // TMPTARGETS: more victims in a ring around the first.
+            let n: u32 = std::env::var("TMPTARGETS").ok().and_then(|v| v.parse().ok()).unwrap_or(1);
+            let mut at = vec![(0x0001_0001, c, t - c), (0x0100_0001, t, c - t)];
+            for i in 1..n {
+                let a = i as f32 * 2.4;
+                let r = 1.2 + 0.35 * i as f32;
+                let mut p = t + Vec3::new(a.cos() * r, 0.0, a.sin() * r);
+                p.y = g.snap(p.x, p.z, p.y).unwrap_or(t.y);
+                at.push((0x0100_0001 + i, p, c - p));
+            }
+            at
+        },
         walk,
         ticks: std::cell::Cell::new(0.0),
         fx_files: Default::default(),
@@ -4083,14 +4095,17 @@ fn fx_shot(
         category,
         arg: if category == 1 { u32::from_le_bytes(*b"atk0") } else { anim as u32 },
         info: 0,
-        targets: vec![net::action::ActionTarget { id: 0x0100_0001, results: vec![result] }],
+        targets: actors.at[1..].iter().map(|a| net::action::ActionTarget { id: a.0, results: vec![result.clone()] }).collect(),
         seq: 0,
     };
     let camera = render::Camera {
         jitter: glam::Vec2::ZERO,
         shift: glam::Vec2::ZERO,
         eye: v3(eye),
-        target: (c + t) / 2.0 + Vec3::new(0.0, -1.2, 0.0),
+        target: std::env::var("TMPLOOK")
+            .ok()
+            .map(|s| v3(&s.split(',').map(|x| x.parse().unwrap()).collect::<Vec<f32>>()))
+            .unwrap_or((c + t) / 2.0 + Vec3::new(0.0, -1.2, 0.0)),
         up: Vec3::NEG_Y,
         fov_y: 50f32.to_radians(),
     };
@@ -4101,6 +4116,13 @@ fn fx_shot(
         paths.iter().map(|p| (&camera, p.as_path(), lighting)).collect();
     let mut eg: Option<render::effects::EffectsGpu> = None;
     let mut started = false;
+    // TMPB: size and GPU stage times of the effects draw.
+    let tmp_size: [u32; 2] = std::env::var("TMPRES")
+        .ok()
+        .and_then(|v| v.split_once(',').map(|(a, b)| [a.parse().unwrap(), b.parse().unwrap()]))
+        .unwrap_or([1600, 900]);
+    let mut tmp_q: Option<(wgpu::QuerySet, wgpu::Buffer, wgpu::Buffer)> = None;
+    let mut tmp_labels: Vec<&'static str> = Vec::new();
     let mut post = |gpu: &render::Gpu,
                     enc: &mut wgpu::CommandEncoder,
                     (color, color_tex): (&wgpu::TextureView, &wgpu::Texture),
@@ -4113,6 +4135,45 @@ fn fx_shot(
             eg = Some(render::effects::EffectsGpu::new(gpu, wgpu::TextureFormat::Rgba8Unorm)?);
         }
         let Some(eg) = eg.as_mut() else { unreachable!() };
+        let (q, rb, mb) = tmp_q.get_or_insert_with(|| {
+            let q = gpu.device.create_query_set(&wgpu::QuerySetDescriptor {
+                label: None,
+                ty: wgpu::QueryType::Timestamp,
+                count: 512,
+            });
+            let rb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4096,
+                usage: wgpu::BufferUsages::QUERY_RESOLVE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: false,
+            });
+            let mb = gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 4096,
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            (q, rb, mb)
+        });
+        if !tmp_labels.is_empty() {
+            mb.slice(..).map_async(wgpu::MapMode::Read, |_| {});
+            let _ = gpu.device.poll(wgpu::PollType::Wait { submission_index: None, timeout: None });
+            let t: Vec<u64> = bytemuck::cast_slice(&mb.slice(..).get_mapped_range().unwrap()).to_vec();
+            mb.unmap();
+            let per = gpu.queue.get_timestamp_period() as f64 / 1e6;
+            let mut sums: Vec<(&str, f64)> = Vec::new();
+            for i in 1..tmp_labels.len() {
+                let ms = t[i].saturating_sub(t[i - 1]) as f64 * per;
+                match sums.iter_mut().find(|x| x.0 == tmp_labels[i]) {
+                    Some(x) => x.1 += ms,
+                    None => sums.push((tmp_labels[i], ms)),
+                }
+            }
+            let total = t[tmp_labels.len() - 1].saturating_sub(t[0]) as f64 * per;
+            let parts: Vec<String> = sums.iter().map(|(l, v)| format!("{l} {v:.2}")).collect();
+            println!("TMPB total {total:.2} ms: {}", parts.join(", "));
+            tmp_labels.clear();
+        }
         eg.set_lights(&zr.lights);
         fx.reg.light_keys = zr.light_keys.clone();
         let view = cam.view();
@@ -4169,6 +4230,13 @@ fn fx_shot(
                 actors.gone.set(true);
                 fx.forget_actor(0x0100_0001);
             }
+            if let (Some(k), Some(n)) = (std::env::var("TMPREPEAT").ok().and_then(|v| v.parse::<u32>().ok()), fx_file) {
+                let t = actors.ticks.get() as u32;
+                if t > 0 && t % k == 0 {
+                    let who = fx::sched::Who::Actor(if t / k % 2 == 0 { 0x0001_0001 } else { 0x0100_0001 });
+                    fx.on_event_scheduler(n, u32::from_le_bytes(*b"main"), who, who);
+                }
+            }
             fx.tick(&f, &actors);
             sync_fx_files(&mut fx, &actors.fx_files);
             // CMoSkeletonElem models (the client's actors; not drawn here): their spawns, places and ends.
@@ -4198,20 +4266,46 @@ fn fx_shot(
             fx.describe().into_iter().filter(|d| !d.contains(" t_") || d.contains("/fses/")).collect();
         println!("{} live, {} tasks: {live:?}", fx.live_count(), fx.task_count());
         let (fog_color, fog) = l.map_or(([0.0; 3], [150.0, 600.0]), |l| (l.fog.to_array(), [l.fog_start, l.fog_end]));
-        eg.draw(
+        let warm: u32 = std::env::var("TMPWARM").ok().and_then(|v| v.parse().ok()).unwrap_or(0);
+        for _ in 0..warm {
+            let aspect = tmp_size[0] as f32 / tmp_size[1] as f32;
+            eg.draw(gpu, enc, (color, depth, tmp_size), Some(color_tex), &fx, (cam.proj(aspect), cam.view(), cam.eye), [render::NEAR, render::FAR], fog_color, fog);
+        }
+        enc.write_timestamp(q, 0);
+        tmp_labels.push("start");
+        let aspect = tmp_size[0] as f32 / tmp_size[1] as f32;
+        let tmp_t0 = std::time::Instant::now();
+        eg.draw_with_breaks(
             gpu,
             enc,
-            (color, depth, [1600, 900]),
+            (color, depth, tmp_size),
             Some(color_tex),
             &fx,
-            (cam.proj(1600.0 / 900.0), cam.view(), cam.eye),
+            (cam.proj(aspect), cam.view(), cam.eye),
             [render::NEAR, render::FAR],
             fog_color,
             fog,
+            &[],
+            &mut |_, _| {},
+            &mut |e, l, _| {
+                if tmp_labels.len() < 500 {
+                    e.write_timestamp(q, tmp_labels.len() as u32);
+                    tmp_labels.push(l);
+                }
+                true
+            },
         );
+        println!("TMPCPU encode {:.2} ms", tmp_t0.elapsed().as_secs_f64() * 1e3);
+        enc.write_timestamp(q, tmp_labels.len() as u32);
+        tmp_labels.push("fx draw");
+        let n = tmp_labels.len() as u32;
+        enc.resolve_query_set(q, 0..n, rb, 0);
+        enc.copy_buffer_to_buffer(rb, 0, mb, 0, n as u64 * 8);
+        let r = eg.reads;
+        println!("TMPC hazes {} in {} runs, {} batches, {} chained, {} alone, {} put off, scene reads {}", r[0], r[3], r[4], r[7], r[5], r[6], r[2]);
         Ok(())
     };
-    render::render_pngs_post(&scene, &list, 1600, 900, &|_, _| Vec::new(), &mut post)?;
+    render::render_pngs_post(&scene, &list, tmp_size[0], tmp_size[1], &|_, _| Vec::new(), &mut post)?;
     println!("wrote {} frames", paths.len());
     Ok(())
 }

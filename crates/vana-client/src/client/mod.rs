@@ -20448,7 +20448,7 @@ impl App {
                 "hazes {} in {} runs, {} chained, {} alone, {} put off; effect scene reads {}; among the effects {} faded \
                  and {} refracting actors",
                 r[0], r[3], r[7], r[5], r[6], r[2], late_drawn[0], late_drawn[1]
-            ));
+            ) + &format!("; TMP biggest hazes: {}", self.effects_gpu.as_ref().map_or("", |e| e.dist_top.as_str())));
             t.finish(&mut encoder);
         }
         self.xr_draw(&gfx.gpu, &mut encoder, &frame.texture, stereo_drawn);
@@ -20564,6 +20564,9 @@ impl App {
                             self.perf.mods_ms,
                             self.perf.mods_wait_ms
                         );
+                        if let Phase::World(w) = &self.phase {
+                            log::info!("TMP mods: {}", w.lua.window());
+                        }
                         // Over the headset's frame time: the GPU by stage, and what was drawn.
                         let budget = 1000.0 / hz.max(90.0);
                         let gpu_over = self.gpu_time.as_ref().is_some_and(|t| t.total > budget);
