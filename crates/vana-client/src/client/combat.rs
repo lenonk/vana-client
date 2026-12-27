@@ -43,17 +43,41 @@ pub struct ChatLog {
     restored: usize,
     /// Lines dropped from the front (KEPT): a line's number stays the same for as long as it is held.
     base: usize,
-    /// Ours (docs/lua-mods.md 4.3): the mods' filters, run on every line before it is kept, and each mode's colour for
-    /// a line a filter moves to another mode.
-    pub filter: Option<std::rc::Rc<dyn Fn(&str, u16) -> Filtered>>,
+    /// Ours (docs/lua-mods.md 4.3): the mods have chat filters, run on every line before it is kept (lua/pipe.rs); the
+    /// lines wait in `pending`, in order, until they are through. Each mode's colour for a line a filter moves to another
+    /// mode.
+    pub filtered: bool,
+    pending: std::collections::VecDeque<Held>,
     pub mode_colours: Option<std::rc::Rc<[[u8; 4]; 256]>>,
+    /// Each held line's serial (ChatLog::next_serial), and the next one.
+    serials: Vec<u64>,
+    serial: u64,
 }
 
-/// What the mods' filters made of a line.
-pub enum Filtered {
-    Keep,
-    Block,
-    Replace(String, u16),
+/// A line waiting for the mods' chat filters.
+pub struct Held {
+    serial: u64,
+    text: String,
+    colour: [u8; 4],
+    chat: bool,
+    indent: bool,
+    mode: u16,
+    /// Its mode as printed: a filter that moves it takes that mode's colour.
+    printed: u16,
+    gm: bool,
+    who: Option<(String, u8)>,
+    mark: u8,
+    blocked: bool,
+    pipe: super::lua::pipe::Pipe,
+}
+
+impl Held {
+    /// Its pipe and the line as the filters see it.
+    pub(in crate::client) fn parts(&mut self) -> (&mut super::lua::pipe::Pipe, super::lua::pipe::ChatItem<'_>) {
+        let item =
+            super::lua::pipe::ChatItem { text: &mut self.text, mode: &mut self.mode, blocked: &mut self.blocked };
+        (&mut self.pipe, item)
+    }
 }
 
 pub const NO_MODE: u16 = 0xffff;
@@ -118,29 +142,77 @@ impl ChatLog {
         gm: bool,
         who: Option<(String, u8)>,
     ) {
-        self.push_line(s, colour, true, indent, mode as u16);
-        if let Some(g) = self.gm.last_mut() {
-            *g = gm;
-        }
-        if let Some(n) = self.who.last_mut() {
-            *n = who;
+        self.push_held(s, colour, true, indent, mode as u16, gm, who);
+    }
+
+    fn push_line(&mut self, s: String, colour: [u8; 4], chat: bool, indent: bool, mode: u16) {
+        self.push_held(s, colour, chat, indent, mode, false, None);
+    }
+
+    /// A line in: kept at once, or in line behind the mods' chat filters.
+    #[allow(clippy::too_many_arguments)]
+    fn push_held(
+        &mut self,
+        text: String,
+        colour: [u8; 4],
+        chat: bool,
+        indent: bool,
+        mode: u16,
+        gm: bool,
+        who: Option<(String, u8)>,
+    ) {
+        let h = Held {
+            serial: self.serial,
+            text,
+            colour,
+            chat,
+            indent,
+            mode,
+            printed: mode,
+            gm,
+            who,
+            mark: 0,
+            blocked: false,
+            pipe: Default::default(),
+        };
+        self.serial += 1;
+        if self.filtered || !self.pending.is_empty() {
+            self.pending.push_back(h);
+        } else {
+            self.commit(h);
         }
     }
 
-    fn push_line(&mut self, mut s: String, mut colour: [u8; 4], chat: bool, indent: bool, mut mode: u16) {
-        if let Some(f) = self.filter.clone() {
-            match f(&s, mode) {
-                Filtered::Keep => {}
-                Filtered::Block => return,
-                Filtered::Replace(t, m) => {
-                    if m != mode
-                        && let Some(c) = &self.mode_colours
-                    {
-                        colour = c[(m & 0xff) as usize];
-                    }
-                    (s, mode) = (t, m);
-                }
-            }
+    /// Lines waiting for the mods' chat filters.
+    pub fn pending_len(&self) -> usize {
+        self.pending.len()
+    }
+
+    pub(in crate::client) fn take_pending(&mut self) -> std::collections::VecDeque<Held> {
+        std::mem::take(&mut self.pending)
+    }
+
+    /// Lines still waiting go back in front of any pushed meanwhile.
+    pub(in crate::client) fn put_back(&mut self, mut q: std::collections::VecDeque<Held>) {
+        q.append(&mut self.pending);
+        self.pending = q;
+    }
+
+    /// The serial the next line pushed gets: a line's handle for set_line, whether it is kept at once or waits.
+    pub fn next_serial(&self) -> u64 {
+        self.serial
+    }
+
+    /// A line through the filters into the log (none when one blocked it).
+    pub(in crate::client) fn commit(&mut self, h: Held) {
+        if h.blocked {
+            return;
+        }
+        let (s, mut colour, mode, chat, indent) = (h.text, h.colour, h.mode, h.chat, h.indent);
+        if mode != h.printed
+            && let Some(c) = &self.mode_colours
+        {
+            colour = c[(mode & 0xff) as usize];
         }
         log::debug!(target: "chat", "{}", crate::dat::font::strip_codes(&s));
         // Players' lines are never folded; system and battle lines are, when the last one is the same.
@@ -157,14 +229,18 @@ impl ChatLog {
             let k = *k;
             self.note_edit(k);
             self.folds += 1;
+            if h.mark != 0 {
+                self.marks[k] = h.mark;
+            }
             return;
         }
         self.repeat = (!chat).then(|| (self.lines.len(), s.clone(), 1));
         self.times.push((super::cfgapply::local_hms(), chat, indent));
         self.modes.push(mode);
-        self.gm.push(false);
-        self.who.push(None);
-        self.marks.push(0);
+        self.gm.push(h.gm);
+        self.who.push(h.who);
+        self.marks.push(h.mark);
+        self.serials.push(h.serial);
         self.lines.push((s, colour));
         self.trim();
     }
@@ -180,6 +256,7 @@ impl ChatLog {
         self.gm.drain(..DROP);
         self.who.drain(..DROP);
         self.marks.drain(..DROP);
+        self.serials.drain(..DROP);
         self.base += DROP;
         self.restored = self.restored.saturating_sub(DROP);
         self.repeat = self.repeat.take().and_then(|(k, s, n)| Some((k.checked_sub(DROP)?, s, n)));
@@ -196,12 +273,27 @@ impl ChatLog {
     }
 
     /// Line `k`'s text replaced (a condensed battle line grown); it no longer counts repeats.
+    #[cfg(test)]
     pub fn set_text(&mut self, k: usize, s: String) {
         let Some(i) = self.at(k) else { return };
+        self.set_held(i, s);
+    }
+
+    fn set_held(&mut self, i: usize, s: String) {
         self.lines[i].0 = s;
         self.note_edit(i);
         if self.repeat.as_ref().is_some_and(|r| r.0 == i) {
             self.repeat = None;
+        }
+    }
+
+    /// The line with this serial (next_serial) given new text, held or still waiting for the filters; nothing when it
+    /// was blocked, folded or dropped.
+    pub fn set_line(&mut self, serial: u64, s: String) {
+        if let Ok(i) = self.serials.binary_search(&serial) {
+            self.set_held(i, s);
+        } else if let Some(h) = self.pending.iter_mut().find(|h| h.serial == serial) {
+            h.text = s;
         }
     }
 
@@ -256,17 +348,22 @@ impl ChatLog {
         self.at(k).map_or(0, |i| self.marks[i])
     }
 
-    /// Marks the newest line.
+    /// Marks the newest line (one still waiting for the filters too).
     pub fn mark_last(&mut self, m: u8) {
-        if let Some(x) = self.marks.last_mut() {
+        if let Some(h) = self.pending.back_mut() {
+            h.mark = m;
+        } else if let Some(x) = self.marks.last_mut() {
             *x = m;
         }
     }
 
-    /// FUN_10129290: lines from `from` on lose mark `m`.
+    /// FUN_10129290: lines from `from` on lose mark `m` (the waiting ones come after every held one).
     pub fn unmark(&mut self, m: u8, from: usize) {
         for x in self.marks.iter_mut().skip(from.saturating_sub(self.base)).filter(|x| **x == m) {
             *x = 0;
+        }
+        for h in self.pending.iter_mut().filter(|h| h.mark == m) {
+            h.mark = 0;
         }
     }
 
@@ -290,6 +387,12 @@ impl ChatLog {
     /// The lines printed so far (held or dropped): the next line's number.
     pub fn len(&self) -> usize {
         self.base + self.lines.len()
+    }
+
+    /// The number the next line pushed will have, the lines waiting for the mods' chat filters counted (one of them
+    /// blocked moves it back by one).
+    pub fn next_line(&self) -> usize {
+        self.len() + self.pending.len()
     }
 
     #[cfg(test)]
@@ -349,6 +452,8 @@ impl ChatLog {
             self.gm.push(l.gm);
             self.who.push(None);
             self.marks.push(0);
+            self.serials.push(self.serial);
+            self.serial += 1;
             self.lines.push((l.text, [b, g, r, a / 2 + a / 8]));
         }
         self.times.push((super::cfgapply::local_hms(), false, false));
@@ -356,6 +461,8 @@ impl ChatLog {
         self.gm.push(false);
         self.who.push(None);
         self.marks.push(0);
+        self.serials.push(self.serial);
+        self.serial += 1;
         self.lines.push((divider.to_string(), [0x60, 0x60, 0x60, 0x60]));
         self.repeat = None;
         self.restored = self.lines.len();
@@ -588,7 +695,8 @@ pub(super) struct Condensed {
     seq: u32,
     id: u16,
     template: String,
-    line: usize,
+    /// Its line by serial (ChatLog::next_serial).
+    line: u64,
     /// The numbers so far, each with whether it was a critical hit.
     values: Vec<(i32, bool)>,
 }
@@ -602,7 +710,7 @@ const NAME: &str = "Xq7Zq9";
 pub(super) struct Targets {
     seq: u32,
     template: String,
-    line: usize,
+    line: u64,
     first: bool,
     entries: Vec<(String, i32)>,
 }
@@ -683,14 +791,20 @@ fn condense_targets(w: &mut World, bt: &battle::BattleText, m: &Msg, lines: &[(S
     {
         g.entries.push(entry);
         let text = targets_text(g);
-        w.chat.set_text(g.line, text);
+        w.chat.set_line(g.line, text);
         return true;
     }
     if w.condensed_targets.len() >= 32 {
         w.condensed_targets.remove(0);
     }
     let first = template.starts_with(NAME);
-    w.condensed_targets.push(Targets { seq: m.seq, template, line: w.chat.len() + k, first, entries: vec![entry] });
+    w.condensed_targets.push(Targets {
+        seq: m.seq,
+        template,
+        line: w.chat.next_serial() + k as u64,
+        first,
+        entries: vec![entry],
+    });
     false
 }
 
@@ -762,7 +876,7 @@ fn condense_crit(w: &mut World, bt: &battle::BattleText, m: &Msg, ctx: &Ctx) -> 
         return false;
     };
     g.values.push((m.work[1], true));
-    w.chat.set_text(g.line, condensed_text(&g.template, &g.values));
+    w.chat.set_line(g.line, condensed_text(&g.template, &g.values));
     true
 }
 
@@ -776,13 +890,19 @@ fn condense(w: &mut World, bt: &battle::BattleText, m: &Msg, which: u8, line: &s
     let value = m.work[slot];
     if let Some(g) = w.condensed.iter_mut().find(|g| g.seq == m.seq && g.id == m.id && g.template == template) {
         g.values.push((value, false));
-        w.chat.set_text(g.line, condensed_text(&g.template, &g.values));
+        w.chat.set_line(g.line, condensed_text(&g.template, &g.values));
         return true;
     }
     if w.condensed.len() >= 64 {
         w.condensed.remove(0);
     }
-    w.condensed.push(Condensed { seq: m.seq, id: m.id, template, line: w.chat.len(), values: vec![(value, false)] });
+    w.condensed.push(Condensed {
+        seq: m.seq,
+        id: m.id,
+        template,
+        line: w.chat.next_serial(),
+        values: vec![(value, false)],
+    });
     false
 }
 
@@ -818,10 +938,9 @@ fn print(w: &mut World, m: Msg) {
     }
     let mut ctx = Ctx { actor: who(w, m.actor), target: who(w, m.target), work: m.work, ..ctx(w) };
     let rel = relation(w, m.actor, m.target);
-    let mut lines = render(&bt, m.id, rel, &ctx, &w.game);
+    let lines = render(&bt, m.id, rel, &ctx, &w.game);
     // The mods' battle filters (filters.battle): they drop the message, colour its names or replace its lines (not
-    // condensed then).
-    let mut replaced = false;
+    // condensed then). The rest waits for them when they cannot finish now (lua/pipe.rs).
     if let Some(c) = lines.first().map(|l| l.1)
         && w.lua.has_battle_filters()
     {
@@ -834,35 +953,77 @@ fn print(w: &mut World, m: Msg) {
             mode: line_mode(&bt, m.id, rel, &ctx),
         };
         let (mut a, mut t) = (ctx.actor.take(), ctx.target.take());
-        let verdict = super::lua::filter_battle(w, &bm, &mut a, &mut t, lines.iter().map(|l| l.0.clone()).collect());
-        (ctx.actor, ctx.target) = (a, t);
-        match verdict {
-            super::lua::Verdict::Drop => return,
-            super::lua::Verdict::Replace(new) => {
-                lines = new.into_iter().map(|l| (l, c)).collect();
-                replaced = true;
-            }
-            super::lua::Verdict::Keep => {
-                if [&ctx.actor, &ctx.target].iter().any(|x| x.as_ref().is_some_and(|x| x.colour != 0)) {
-                    lines = render(&bt, m.id, rel, &ctx, &w.game);
-                }
+        let raw = lines.iter().map(|l| l.0.clone()).collect();
+        let mut tail = Some(Tail { m, ctx, rel, lines, c });
+        let verdict = super::lua::pipe::battle(w, bm, &mut a, &mut t, raw, || tail.take().expect("taken once"));
+        if let (Some(verdict), Some(tail)) = (verdict, tail) {
+            print_tail(w, tail, verdict, a, t);
+        }
+        return;
+    }
+    print_rest(w, &bt, &m, &ctx, lines, false);
+}
+
+/// A battle message waiting for the mods' battle filters: the rest of its printing.
+pub(super) struct Tail {
+    m: Msg,
+    ctx: Ctx,
+    rel: Relation,
+    lines: Vec<(String, [u8; 4])>,
+    /// Its first line's colour, for lines a filter gives.
+    c: [u8; 4],
+}
+
+/// A battle message's printing after the mods' battle filters: their verdict and its names as they left them.
+pub(super) fn print_tail(
+    w: &mut World,
+    t: Tail,
+    verdict: super::lua::Verdict,
+    actor: Option<Who>,
+    target: Option<Who>,
+) {
+    let Some(bt) = w.battle.clone() else { return };
+    let Tail { m, mut ctx, rel, mut lines, c } = t;
+    (ctx.actor, ctx.target) = (actor, target);
+    let mut replaced = false;
+    match verdict {
+        super::lua::Verdict::Drop => return,
+        super::lua::Verdict::Replace(new) => {
+            lines = new.into_iter().map(|l| (l, c)).collect();
+            replaced = true;
+        }
+        super::lua::Verdict::Keep => {
+            if [&ctx.actor, &ctx.target].iter().any(|x| x.as_ref().is_some_and(|x| x.colour != 0)) {
+                lines = render(&bt, m.id, rel, &ctx, &w.game);
             }
         }
     }
+    print_rest(w, &bt, &m, &ctx, lines, replaced);
+}
+
+/// A battle message's lines condensed or into the log.
+fn print_rest(
+    w: &mut World,
+    bt: &battle::BattleText,
+    m: &Msg,
+    ctx: &Ctx,
+    lines: Vec<(String, [u8; 4])>,
+    replaced: bool,
+) {
     let condense_on = w.modern && w.condense && !replaced;
-    if condense_on && m.which == Some(0) && condense_crit(w, &bt, &m, &ctx) {
+    if condense_on && m.which == Some(0) && condense_crit(w, bt, m, ctx) {
         return;
     }
-    if condense_on && m.which == Some(0) && m.multi && condense_targets(w, &bt, &m, &lines, &ctx) {
+    if condense_on && m.which == Some(0) && m.multi && condense_targets(w, bt, m, &lines, ctx) {
         return;
     }
     if condense_on
         && let (Some(which), [(line, _)]) = (m.which, lines.as_slice())
-        && condense(w, &bt, &m, which, line, &ctx)
+        && condense(w, bt, m, which, line, ctx)
     {
         return;
     }
-    let mode = line_mode(&bt, m.id, relation(w, m.actor, m.target), &ctx);
+    let mode = line_mode(bt, m.id, relation(w, m.actor, m.target), ctx);
     for (l, c) in lines {
         w.chat.push_battle(l, c, mode);
     }

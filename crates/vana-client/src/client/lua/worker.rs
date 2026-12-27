@@ -3,7 +3,8 @@
 //! wait for the next frame run meanwhile; nothing on the main thread touches either while they are lent.
 //!
 //! The main thread never waits for a slow mod: taking the world back pauses the running handler at its next hook
-//! (vm.rs), and the mod's other calls wait behind it for the next frame.
+//! (vm.rs), and the mod's other calls wait behind it for the next frame. What runs on the main thread (a filter, a
+//! window's handler) has a small budget per frame and pauses the same way, finished in the mods' frame.
 
 use super::super::World;
 use super::super::game_ui::GameUi;
@@ -23,14 +24,58 @@ type Done = std::thread::Result<Duration>;
 
 static PAUSE: AtomicBool = AtomicBool::new(false);
 
+/// The main thread's Lua per frame: past it, calls there pause and wait for the mods' frame.
+const MAIN_BUDGET: Duration = Duration::from_millis(1);
+
 thread_local! {
-    /// This is the mods' thread (only its handlers pause).
+    /// This is the mods' thread.
     static MODS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// This is the app's main thread (its Lua is budgeted), and what it has spent this frame.
+    static MAIN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static MAIN_SPENT: std::cell::Cell<Duration> = const { std::cell::Cell::new(Duration::ZERO) };
+    /// When the running pausable call on the main thread yields.
+    static YIELD_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// The main thread wants the world back: handlers pause at their next hook and calls wait for the next frame.
-pub(super) fn pausing() -> bool {
-    MODS_THREAD.get() && PAUSE.load(Ordering::Relaxed)
+fn on_main() -> bool {
+    MAIN.get() && !MODS_THREAD.get()
+}
+
+/// A new frame on the main thread: its Lua budget starts over.
+pub(in crate::client) fn main_frame() {
+    MAIN.set(true);
+    MAIN_SPENT.set(Duration::ZERO);
+}
+
+/// Runs `f` on the main thread without its budget: a frame that draws nothing has none to keep.
+pub(in crate::client) fn unbudgeted<R>(f: impl FnOnce() -> R) -> R {
+    let was = MAIN.replace(false);
+    let r = f();
+    MAIN.set(was);
+    r
+}
+
+/// Calls wait for the mods' frame rather than start here: the main thread wants the world back, or its budget is spent.
+pub(super) fn deferring() -> bool {
+    if MODS_THREAD.get() { PAUSE.load(Ordering::Relaxed) } else { on_main() && MAIN_SPENT.get() >= MAIN_BUDGET }
+}
+
+/// The hook's question: the outermost pausable call yields now.
+pub(super) fn yield_now() -> bool {
+    if MODS_THREAD.get() { PAUSE.load(Ordering::Relaxed) } else { YIELD_AT.get().is_some_and(|t| Instant::now() >= t) }
+}
+
+/// An outermost call starts: on the main thread, it yields when the frame's budget runs out.
+pub(super) fn arm() {
+    YIELD_AT.set(on_main().then(|| Instant::now() + MAIN_BUDGET.saturating_sub(MAIN_SPENT.get())));
+}
+
+/// An outermost call ran `dt`: counted against the main thread's budget.
+pub(super) fn spent(dt: Duration) {
+    if on_main() {
+        MAIN_SPENT.set(MAIN_SPENT.get() + dt);
+    }
+    YIELD_AT.set(None);
 }
 
 /// Tests: this thread as the mods' thread, the main thread waiting or not.
@@ -38,6 +83,21 @@ pub(super) fn pausing() -> bool {
 pub(super) fn pause_here(on: bool) {
     MODS_THREAD.set(true);
     PAUSE.store(on, Ordering::Relaxed);
+}
+
+/// Tests: this thread as the main thread, its budget spent or fresh.
+#[cfg(test)]
+pub(super) fn main_here(spent: bool) {
+    MODS_THREAD.set(false);
+    MAIN.set(true);
+    MAIN_SPENT.set(if spent { MAIN_BUDGET } else { Duration::ZERO });
+}
+
+/// Tests: an ordinary thread again.
+#[cfg(test)]
+pub(super) fn plain_here() {
+    MODS_THREAD.set(false);
+    MAIN.set(false);
 }
 
 /// The thread, started at the first lend, and whether a frame is out on it.

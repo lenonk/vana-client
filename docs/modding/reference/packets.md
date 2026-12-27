@@ -1,6 +1,6 @@
 # `packets`
 
-The `packets` namespace lets a mod watch, change, block and send the packets that travel between the client and the game server. A hook added with `packets.on_in` sees each packet from the server before the client reads it; one added with `packets.on_out` sees each packet the client is about to send. A hook can return new bytes to replace the packet, or `false` to block it. Watching needs the `packets.read` permission; changing, blocking and injecting packets need `packets.write`. Hooks run inside the client's packet handling, not in the mod phase: each call must finish within 20 ms and cannot `sleep`, but it can read game state. Every packet is a Lua string of raw bytes that starts with the 4-byte header; see [Packet bytes](#packet-bytes) for how to read and write one.
+The `packets` namespace lets a mod watch, change, block and send the packets that travel between the client and the game server. A hook added with `packets.on_in` sees each packet from the server before the client reads it; one added with `packets.on_out` sees each packet the client is about to send. A hook can return new bytes to replace the packet, or `false` to block it. Watching needs the `packets.read` permission; changing, blocking and injecting packets need `packets.write`. Hooks run inside the client's packet handling, not in the mod phase: each call must finish within 20 ms and cannot `sleep`, but it can read game state. A slow hook holds back its packet (and the ones after it), never the frame. Every packet is a Lua string of raw bytes that starts with the 4-byte header; see [Packet bytes](#packet-bytes) for how to read and write one.
 
 ```lua
 -- count the packets the server sends, by id
@@ -51,7 +51,7 @@ A returned string shorter than 4 bytes is ignored; one longer than 508 bytes rai
 
 The hooks form a chain. Every running mod's hooks run in the order the mods were loaded, and a mod's hooks in the order it added them. Each hook sees the packet as the hooks before it left it. A hook for one id runs only while the packet still has that id: when an earlier hook changes the id, the hooks for the new id run and those for the old one do not. A blocked packet still goes through the rest of the chain, with `blocked = true`, and stays blocked: a later hook cannot let it through again.
 
-A hook runs inline, inside the client's packet handling: it cannot call `sleep`, `sleep_frames` or `wait_until`, and it stops with the error "ran past its time budget" after 20 ms. It may read game state, and calls that queue work (such as `chat.add`) take effect after the next mod phase.
+A hook runs inside the client's packet handling: it cannot call `sleep`, `sleep_frames` or `wait_until`, and it stops with the error "ran past its time budget" after 20 ms. It runs at once when it can; a slow one is paused where it stands and finishes in a later frame, and its packet and the ones after it wait for it. It may read game state, and calls that queue work (such as `chat.add`) take effect after the next mod phase.
 
 ## `packets.on_in`
 

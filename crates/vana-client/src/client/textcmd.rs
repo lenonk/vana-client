@@ -671,7 +671,7 @@ pub fn run(w: &mut World, line: &str, mode: Mode) {
     }
     // The mods' typed-line filters may rewrite or block it (once: not again when a sub-target prompt completes it).
     let Some(filtered) =
-        (if mode == Mode::SubTarget { Some(line.to_string()) } else { super::lua::filter_typed(w, line) })
+        (if mode == Mode::SubTarget { Some(line.to_string()) } else { super::lua::pipe::typed(w, line, mode) })
     else {
         return;
     };

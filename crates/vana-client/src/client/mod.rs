@@ -4218,7 +4218,7 @@ fn world_hud(
     // lose their mark (FUN_10126a90).
     let print_mode = page_mode(mode);
     if !page_lines.is_empty() {
-        let from = *world.page_from.get_or_insert(world.chat.len());
+        let from = *world.page_from.get_or_insert(world.chat.next_line());
         world.chat.unmark(1, from);
     }
     for l in page_lines {
@@ -4235,7 +4235,7 @@ fn world_hud(
         }
     }
     if world.page_from.is_some() && world.rem_open_at.is_none() {
-        world.rem_open_at = Some(world.chat.len());
+        world.rem_open_at = Some(world.chat.next_line());
     }
     // The message is over (FUN_10126970): rem4line's close FUN_10136ab0 runs FUN_10129290(rem +0x50) on its log, and
     // +0x50 is always 0 (written once from a zero-filled header dword, 0x101367d3): every row of the log loses its
@@ -9228,6 +9228,9 @@ pub struct App {
     /// The mods' frame on its own thread, the world lent to it between frames (lua/worker.rs). Before `phase`: it is
     /// dropped first, once anything lent is back.
     mods_thread: lua::worker::Worker,
+    /// Window events waiting for the mods' filters (lua/pipe.rs), in order, and one of them going on now.
+    held_input: std::collections::VecDeque<WindowEvent>,
+    replaying: bool,
     phase: Phase,
     status: String,
     busy: bool,
@@ -9683,6 +9686,8 @@ impl App {
             xr: None,
             gfx: None,
             mods_thread: Default::default(),
+            held_input: Default::default(),
+            replaying: false,
             phase,
             status: String::new(),
             busy: false,
@@ -12297,12 +12302,10 @@ impl App {
             match ev {
                 // The mods' packet hooks (docs/lua-mods.md 3.3): a batch in or out, through them and back.
                 NetEvent::RawIn(sess, packets) => {
-                    let out = lua::packets_in(world, packets);
-                    let _ = world.net.commands.send(NetCommand::Decode(sess, out));
+                    lua::pipe::packets(world, sess, packets.into_iter().map(|p| (p.sync, p.data)).collect(), false);
                 }
                 NetEvent::RawOut(sess, packets) => {
-                    let out = lua::packets_out(world, packets);
-                    let _ = world.net.commands.send(NetCommand::SendBatch(sess, out));
+                    lua::pipe::packets(world, sess, packets.into_iter().map(|d| (0, d)).collect(), true);
                 }
                 NetEvent::EntityVis(list) => {
                     world.vis_list = list;
@@ -13119,7 +13122,8 @@ impl App {
                 }
                 NetEvent::Logout { state } => {
                     log::info!("logged out of the zone (0x00B state {state})");
-                    world.chat.filter = None;
+                    world.chat.filtered = false;
+                    lua::pipe::give_up(world);
                     if let Some(dir) = world.macros.as_ref().map(|m| m.dir().to_path_buf()) {
                         synth::save_history(world, &dir);
                         partyreq::save(world, &dir);
@@ -20731,6 +20735,29 @@ impl App {
         self.mods_keys();
     }
 
+    /// The window events held for the mods' filters whose verdicts are in, in order: the ones not taken go on.
+    fn replay_input(&mut self, event_loop: &ActiveEventLoop) {
+        let Some(id) = self.gfx.as_ref().map(|g| g.window.id()) else {
+            self.held_input.clear();
+            return;
+        };
+        while !self.held_input.is_empty() {
+            let took = match &mut self.phase {
+                Phase::World(w) if self.opening.is_none() => match lua::input::ready(w) {
+                    Some(t) => t,
+                    None => return,
+                },
+                _ => false,
+            };
+            let Some(ev) = self.held_input.pop_front() else { return };
+            if !took {
+                self.replaying = true;
+                ApplicationHandler::window_event(self, event_loop, id, ev);
+                self.replaying = false;
+            }
+        }
+    }
+
     fn mods_keys(&mut self) {
         let keys = match &mut self.phase {
             Phase::World(w) => std::mem::take(&mut w.lua.synth),
@@ -20741,16 +20768,23 @@ impl App {
         }
     }
 
-    fn redraw(&mut self) {
-        // The wait for the mods' thread counts as this frame's.
+    fn redraw(&mut self, event_loop: &ActiveEventLoop) {
+        // The wait for the mods' thread counts as this frame's. The main thread's Lua budget starts over; what waits for
+        // the mods' filters goes on, and the held input it answers.
         let t0 = Instant::now();
         self.join_mods();
+        lua::worker::main_frame();
+        if let Phase::World(w) = &mut self.phase {
+            lua::pipe::flush(w);
+        }
+        self.replay_input(event_loop);
         self.redraw_frame(t0);
         // A frame that drew nothing, or did not lend the world, runs the mods here.
         if !self.mods_thread.lent()
             && let Phase::World(w) = &mut self.phase
         {
-            lua::frame(w, self.game_ui.as_ref());
+            let gu = self.game_ui.as_ref();
+            lua::worker::unbudgeted(|| lua::frame(w, gu));
             self.mods_keys();
         }
     }
@@ -20758,6 +20792,10 @@ impl App {
     fn redraw_frame(&mut self, t0: Instant) {
         perf::timed(|| "scene loads".into(), || self.scene_loads());
         self.frame_updates();
+        // Chat lines from the updates through the mods' chat filters before the UI shows them.
+        if let Phase::World(w) = &mut self.phase {
+            lua::pipe::flush(w);
+        }
         if !self.frame_shown() {
             return;
         }
@@ -22859,7 +22897,7 @@ impl ApplicationHandler for App {
                 event_loop.set_control_flow(ControlFlow::Wait);
                 // A hidden window gets no redraw events on Windows (no WM_PAINT): drive the frames until it shows.
                 if !self.shown && self.gfx.is_some() {
-                    self.redraw();
+                    self.redraw(event_loop);
                     if self.exit_requested {
                         event_loop.exit();
                     }
@@ -23027,13 +23065,19 @@ impl ApplicationHandler for App {
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
-        // The world back from the mods' thread before anything can touch it (a redraw joins with its timing).
+        // The world back from the mods' thread before anything can touch it (a redraw joins with its timing), and the
+        // held input whose verdicts came with it.
         if !matches!(event, WindowEvent::RedrawRequested) {
             self.join_mods();
+            if !self.replaying {
+                self.replay_input(event_loop);
+            }
         }
         // Voice chat's push-to-talk sees every key and button (and takes none); Ctrl+Alt+Shift+V is its window's,
         // seen by nothing else.
         match &event {
+            // A held event the mods let through: seen here when it came.
+            _ if self.replaying => {}
             WindowEvent::KeyboardInput { event: k, .. } => {
                 if let PhysicalKey::Code(code) = k.physical_key {
                     if !k.repeat {
@@ -23060,10 +23104,18 @@ impl ApplicationHandler for App {
             lua::input::set_over_ui(w, gfx.egui_ctx.is_pointer_over_egui());
         }
         if self.opening.is_none()
+            && !self.replaying
             && let Phase::World(w) = &mut self.phase
-            && lua::input::window_event(w, &event)
         {
-            return;
+            match lua::input::window_event(w, &event) {
+                lua::input::Seen::Taken => return,
+                // It waits for the mods' filters; the ones before it go on first (replay_input).
+                lua::input::Seen::Held => {
+                    self.held_input.push_back(event);
+                    return;
+                }
+                lua::input::Seen::Pass => {}
+            }
         }
         let Some(gfx) = &mut self.gfx else { return };
         let consumed = gfx.egui_state.on_window_event(&gfx.window, &event).consumed;
@@ -23109,7 +23161,7 @@ impl ApplicationHandler for App {
                 resize_surface(gfx, now);
             }
             WindowEvent::RedrawRequested => {
-                self.redraw();
+                self.redraw(event_loop);
                 if self.ui_drawn
                     && self.cfg.tool("0021") != 0
                     && let Some(gfx) = &self.gfx

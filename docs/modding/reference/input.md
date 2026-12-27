@@ -75,7 +75,7 @@ Notes:
 - Every running mod's filters run, in the order the mods were loaded, and a mod's in the order it added them. A key one filter took still reaches the later ones, with `blocked = true`.
 - [Binds](binds.md) are checked after the filters.
 - A filter is the player's input: game actions in it work with the `actions` permission (`automation` is not needed).
-- A filter runs inside the client's input handling, with 20 ms to finish. It is called as a coroutine, but if it sleeps, what it returns afterwards is ignored and the key is not taken.
+- A filter runs inside the client's input handling, with 20 ms to finish. A slow one is paused where it stands and finishes in a later frame; the event waits for it (with the events after it, so the order holds), and the game sees it then if no filter took it. It is called as a coroutine, but if it sleeps, what it returns afterwards is ignored and the key is not taken.
 - Key names are positions on the keyboard, named after a US layout: `"q"` is the key where Q is on a US keyboard, whatever is printed on it.
 - Keys missing from [Key names](#key-names) (media keys, for example) are not reported.
 

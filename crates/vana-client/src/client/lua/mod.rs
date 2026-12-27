@@ -16,6 +16,7 @@ mod manifest;
 mod native;
 mod net;
 mod pattern;
+pub(super) mod pipe;
 mod process;
 pub(super) mod render;
 mod runtime;
@@ -30,7 +31,6 @@ pub(in crate::client) use input::combo_label;
 pub(in crate::client) use state::Placed;
 
 use super::World;
-use crate::dat::battle::Who;
 use std::path::{Path, PathBuf};
 use vm::Vm;
 
@@ -310,6 +310,11 @@ pub struct Host {
     prev: Option<Snap>,
     /// The chat filter must be rebuilt (a mod loaded, unloaded or changed its filters).
     filters_dirty: bool,
+    /// What waits for the mods' filters (lua/pipe.rs): battle messages, typed lines, packets; the window's keys and
+    /// mouse, and the verdicts on them for the app (true: taken), in the order they came.
+    queues: pipe::Queues,
+    input_q: std::collections::VecDeque<input::HeldInput>,
+    input_ready: std::collections::VecDeque<bool>,
     /// `/lua settings`: open Extras on this mod's page (taken by the app).
     pub(super) open_page: Option<String>,
     /// `/lua mods` (and `/lua settings` in the modern UI): the Mods window, on this mod's Settings when one is named.
@@ -879,7 +884,7 @@ impl Host {
         info.shaders.retain(|s| s.0 != vm.manifest.id);
         drop(info);
         self.filters_dirty = true;
-        lend_opt(&vm, w, |vm| vm.emit("unload", ()));
+        lend_opt(&vm, w, |vm| vm.emit_now("unload", ()));
         audio::unloaded(self, &vm.manifest.id);
         save(&vm, w);
         // A parked stand-in may still hold its state: its windows are gone with it.
@@ -1051,9 +1056,9 @@ impl Host {
         for vm in &self.vms {
             lend(vm, w, |vm| {
                 if let Some((id, zone)) = running {
-                    vm.emit("event_end", (id, zone, true));
+                    vm.emit_now("event_end", (id, zone, true));
                 }
-                vm.emit("logout", ());
+                vm.emit_now("logout", ());
             });
         }
         while let Some(k) = self.vms.iter().position(|v| !v.manifest.lobby) {
@@ -1385,6 +1390,7 @@ fn fire_pending_when_done(w: &mut World) {
 }
 
 pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
+    pipe::flush(w);
     if !w.lua.opt_owners.is_empty() {
         release_options(w);
     }
@@ -1592,7 +1598,8 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
                 }
                 vm.timers();
                 vm.wake();
-                if vm.has_handler("frame") {
+                // A mod still behind (a call paused) skips the frame rather than queue it.
+                if vm.has_handler("frame") && !vm.busy() {
                     vm.emit("frame", dt);
                 }
             });
@@ -1664,7 +1671,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     let dirty = std::mem::take(&mut host.filters_dirty)
         | host.vms.iter().fold(false, |d, v| d | std::mem::take(&mut v.st.borrow_mut().filters_dirty));
     if dirty {
-        w.chat.filter = host.chat_filter();
+        w.chat.filtered = host.vms.iter().any(|v| v.suspended.is_none() && !v.st.borrow().chat_filters.is_empty());
         w.chat.mode_colours = w.battle.as_ref().map(|b| std::rc::Rc::new(b.code_tables(&w.game).1));
     }
     host.packet_upkeep(w);
@@ -1702,18 +1709,12 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     for line in bind_lines {
         run_line(w, &line, super::textcmd::Mode::Typed, From::Bind { mods: false });
     }
-    // Injected packets go through the hooks now, not with the next batch (which may be seconds away); while pausing, in
-    // the next frame.
-    if worker::pausing() {
-        return;
-    }
-    if w.lua.vms.iter().any(|v| !v.st.borrow().inject_in.is_empty()) {
-        let out = packets_in(w, Vec::new());
-        let _ = w.net.commands.send(super::net::NetCommand::Decode(0, out));
-    }
-    if w.lua.vms.iter().any(|v| !v.st.borrow().inject_out.is_empty()) {
-        let out = packets_out(w, Vec::new());
-        let _ = w.net.commands.send(super::net::NetCommand::SendBatch(0, out));
+    // What waits for the filters goes on; injected packets go through the hooks now, not with the next batch (which may
+    // be seconds away).
+    pipe::flush(w);
+    if !worker::deferring() {
+        pipe::packets(w, 0, Vec::new(), false);
+        pipe::packets(w, 0, Vec::new(), true);
     }
 }
 
@@ -1794,6 +1795,10 @@ pub(in crate::client) fn lobby_frame(host: &mut Host, view: lobby::View) -> Lobb
     host.last_frame = Some(now);
     let mut lines: Vec<(String, [u8; 4])> = Vec::new();
     host.watch_upkeep(None, &mut lines);
+    // Calls a past frame paused (the main thread budget) go on first.
+    for vm in host.vms.iter().filter(|v| v.busy()) {
+        lend_opt(vm, None, |vm| vm.catch_up());
+    }
     let events = std::mem::take(&mut host.events);
     let emitted = std::mem::take(&mut host.dir.borrow_mut().emitted);
     // The bus works in the lobby too; a message for a named character waits for nobody here.
@@ -1827,7 +1832,8 @@ pub(in crate::client) fn lobby_frame(host: &mut Host, view: lobby::View) -> Lobb
             sock::poll(vm);
             vm.timers();
             vm.wake();
-            if vm.has_handler("frame") {
+            // A mod still behind (a call paused) skips the frame rather than queue it.
+            if vm.has_handler("frame") && !vm.busy() {
                 vm.emit("frame", dt);
             }
         });
@@ -4010,57 +4016,6 @@ pub(super) fn action_json(a: &crate::net::action::Action) -> serde_json::Value {
     json!({"actor": a.actor, "category": a.category, "param": a.arg, "info": a.info, "targets": targets})
 }
 
-impl Host {
-    /// The chat filter over every running mod's `filters.chat` functions, in load order; none when there are none.
-    fn chat_filter(&self) -> Option<std::rc::Rc<dyn Fn(&str, u16) -> super::combat::Filtered>> {
-        type Entry = (String, mlua::Lua, mlua::Function, std::rc::Rc<std::cell::RefCell<vm::ModState>>);
-        let mut list: Vec<Entry> = Vec::new();
-        for vm in self.vms.iter().filter(|v| v.suspended.is_none()) {
-            for (_, k) in &vm.st.borrow().chat_filters {
-                if let Ok(f) = vm.lua.registry_value::<mlua::Function>(k) {
-                    list.push((vm.manifest.name.clone(), vm.lua.clone(), f, vm.st.clone()));
-                }
-            }
-        }
-        if list.is_empty() {
-            return None;
-        }
-        Some(std::rc::Rc::new(move |text: &str, mode: u16| {
-            use super::combat::{Filtered, NO_MODE, is_battle};
-            let (mut text, mut mode, mut changed) = (text.to_string(), mode, false);
-            for (name, lua, f, st) in &list {
-                let game_mode = (mode != NO_MODE && mode != super::combat::BATTLE_MODE).then_some(mode as u8);
-                st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                let r = f.call::<mlua::MultiValue>((text.as_str(), game_mode, is_battle(mode)));
-                st.borrow_mut().deadline = None;
-                let _ = lua;
-                match r {
-                    Err(e) => {
-                        log::warn!("lua mod {name}: chat filter: {e}");
-                        st.borrow_mut().record(name, &e);
-                    }
-                    Ok(v) => match v.front() {
-                        Some(mlua::Value::Boolean(false)) => return Filtered::Block,
-                        Some(mlua::Value::String(t)) => {
-                            text = t.to_string_lossy();
-                            if let Some(m) = v.get(1).and_then(|m| m.as_integer()) {
-                                mode = if is_battle(mode) {
-                                    super::combat::BATTLE | (m as u16 & 0xff)
-                                } else {
-                                    m as u16 & 0xff
-                                };
-                            }
-                            changed = true;
-                        }
-                        _ => {}
-                    },
-                }
-            }
-            if changed { Filtered::Replace(text, mode) } else { Filtered::Keep }
-        }))
-    }
-}
-
 /// A battle message as the mods' battle filters see it (filters.battle).
 pub(in crate::client) struct BattleMsg {
     pub id: u16,
@@ -4083,121 +4038,6 @@ impl Host {
     pub(in crate::client) fn has_battle_filters(&self) -> bool {
         self.vms.iter().any(|v| v.suspended.is_none() && !v.st.borrow().battle_filters.is_empty())
     }
-}
-
-/// The mods' battle filters in load order, with game state: each sees the lines so far and may drop the message,
-/// replace its lines, or set its names' colour codes (written back to `actor` / `target`).
-pub(in crate::client) fn filter_battle(
-    w: &mut World,
-    m: &BattleMsg,
-    actor: &mut Option<Who>,
-    target: &mut Option<Who>,
-    mut lines: Vec<String>,
-) -> Verdict {
-    let host = Host::park(&mut w.lua);
-    let mut verdict = Verdict::Keep;
-    for vm in host.vms.iter().filter(|v| v.suspended.is_none()) {
-        let funcs: Vec<mlua::Function> =
-            vm.st.borrow().battle_filters.iter().filter_map(|(_, k)| vm.lua.registry_value(k).ok()).collect();
-        if funcs.is_empty() {
-            continue;
-        }
-        lend(vm, w, |vm| {
-            for f in funcs {
-                let r = (|| -> mlua::Result<()> {
-                    let lua = &vm.lua;
-                    let t = lua.create_table()?;
-                    t.set("id", m.id)?;
-                    t.set("category", m.category)?;
-                    t.set("value", m.value)?;
-                    t.set("mode", m.mode)?;
-                    t.set("lines", lua.create_sequence_from(lines.iter().map(String::as_str))?)?;
-                    // Each side by id; its name, flags and colour where it is known.
-                    for (key, id, x) in [("actor", m.actor, &*actor), ("target", m.target, &*target)] {
-                        if id == 0 {
-                            continue;
-                        }
-                        let p = lua.create_table()?;
-                        p.set("id", id)?;
-                        if let Some(x) = x {
-                            p.set("name", x.name.as_str())?;
-                            p.set("pc", x.pc)?;
-                            p.set("named", x.named)?;
-                            p.set("colour", x.colour)?;
-                        }
-                        t.set(key, p)?;
-                    }
-                    vm.st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                    let r = f.call::<mlua::Value>(&t);
-                    vm.st.borrow_mut().deadline = None;
-                    let r = r?;
-                    for (key, x) in [("actor", &mut *actor), ("target", &mut *target)] {
-                        if let (Some(x), Some(p)) = (x.as_mut(), t.get::<Option<mlua::Table>>(key)?) {
-                            x.colour = p.get::<Option<u8>>("colour")?.unwrap_or(0);
-                        }
-                    }
-                    match r {
-                        mlua::Value::Boolean(false) => verdict = Verdict::Drop,
-                        mlua::Value::String(s) => lines = vec![s.to_string_lossy()],
-                        mlua::Value::Table(l) => lines = l.sequence_values::<String>().collect::<mlua::Result<_>>()?,
-                        _ => return Ok(()),
-                    }
-                    if !matches!(verdict, Verdict::Drop) {
-                        verdict = Verdict::Replace(lines.clone());
-                    }
-                    Ok(())
-                })();
-                if let Err(e) = r {
-                    vm.error(&e);
-                }
-                if matches!(verdict, Verdict::Drop) {
-                    return;
-                }
-            }
-        });
-        if matches!(verdict, Verdict::Drop) {
-            break;
-        }
-    }
-    w.lua = host;
-    verdict
-}
-
-/// The mods' typed-line filters (docs/lua-mods.md 4.3), before our command parser: the line as they left it, or none
-/// when one blocked it.
-pub(super) fn filter_typed(w: &mut World, line: &str) -> Option<String> {
-    if w.lua.vms.iter().all(|v| v.st.borrow().typed_filters.is_empty()) {
-        return Some(line.to_string());
-    }
-    let host = Host::park(&mut w.lua);
-    let mut line = line.to_string();
-    let mut blocked = false;
-    for vm in host.vms.iter().filter(|v| v.suspended.is_none()) {
-        let funcs: Vec<mlua::Function> =
-            vm.st.borrow().typed_filters.iter().filter_map(|(_, k)| vm.lua.registry_value(k).ok()).collect();
-        lend(vm, w, |vm| {
-            for f in funcs {
-                if blocked {
-                    return;
-                }
-                vm.st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                // The filter reads a typed letter as its letter; what it gives back is as typed again.
-                let r = f.call::<mlua::Value>(crate::dat::font::latin_text(&line));
-                vm.st.borrow_mut().deadline = None;
-                match r {
-                    Err(e) => vm.error(&e),
-                    Ok(mlua::Value::Boolean(false)) => blocked = true,
-                    Ok(mlua::Value::String(t)) => line = crate::dat::font::typed_text(&t.to_string_lossy()),
-                    Ok(_) => {}
-                }
-            }
-        });
-        if blocked {
-            break;
-        }
-    }
-    w.lua = host;
-    (!blocked).then_some(line)
 }
 
 /// The training regime the client kept before the bundled Training Regime mod (its file per server and character)
@@ -5531,107 +5371,6 @@ pub(super) fn fit(mut data: Vec<u8>) -> Vec<u8> {
     let id = packet_id(&data);
     data[..2].copy_from_slice(&(id | ((len / 4) as u16) << 9).to_le_bytes());
     data
-}
-
-/// Every mod's hooks of one direction over one packet, in load order, then the order each mod added them: each sees the
-/// original and the current bytes, whether it was blocked by an earlier hook, and whether it was injected. The
-/// packet's bytes after them, or none when blocked.
-fn chain(host: &Host, w: &World, data: Vec<u8>, injected: bool, outgoing: bool) -> Option<Vec<u8>> {
-    let original = data.clone();
-    // A hook may change the id: the later hooks are matched against the packet as it is then.
-    let mut id = packet_id(&data);
-    let (mut cur, mut blocked) = (data, false);
-    for vm in host.vms.iter().filter(|v| v.suspended.is_none()) {
-        let funcs: Vec<(Option<u16>, mlua::Function)> = {
-            let st = vm.st.borrow();
-            let hooks = if outgoing { &st.hooks_out } else { &st.hooks_in };
-            hooks.iter().filter_map(|h| vm.lua.registry_value(&h.2).ok().map(|f| (h.1, f))).collect()
-        };
-        if funcs.is_empty() {
-            continue;
-        }
-        let write = vm.st.borrow().granted.iter().any(|g| g == "packets.write");
-        lend(vm, w, |vm| {
-            for (want, f) in funcs {
-                if want.is_some_and(|i| i != id) {
-                    continue;
-                }
-                let p = (|| -> mlua::Result<mlua::Table> {
-                    let t = vm.lua.create_table()?;
-                    t.set("id", id)?;
-                    t.set("data", vm.lua.create_string(&cur)?)?;
-                    t.set("original", vm.lua.create_string(&original)?)?;
-                    t.set("injected", injected)?;
-                    t.set("blocked", blocked)?;
-                    t.set("outgoing", outgoing)?;
-                    Ok(t)
-                })();
-                let Ok(p) = p else { continue };
-                vm.st.borrow_mut().deadline = Some(std::time::Instant::now() + vm::FILTER_CAP);
-                let r = f.call::<mlua::Value>(p);
-                vm.st.borrow_mut().deadline = None;
-                match r {
-                    Err(e) => vm.error(&e),
-                    Ok(mlua::Value::Boolean(false)) | Ok(mlua::Value::String(_)) if !write => {
-                        vm.error(&mlua::Error::runtime(
-                            "changing or blocking packets needs packets.write (/lua grant)",
-                        ));
-                    }
-                    Ok(mlua::Value::Boolean(false)) => blocked = true,
-                    Ok(mlua::Value::String(s)) => {
-                        let b = s.as_bytes().to_vec();
-                        if b.len() > 508 {
-                            vm.error(&mlua::Error::runtime(format!(
-                                "a packet is at most 508 bytes ({} returned): kept as it was",
-                                b.len()
-                            )));
-                        } else if b.len() >= 4 {
-                            cur = fit(b);
-                            id = packet_id(&cur);
-                        }
-                    }
-                    Ok(_) => {}
-                }
-            }
-        });
-    }
-    (!blocked).then_some(cur)
-}
-
-/// A received batch through the mods' incoming hooks, then what they injected; what to decode.
-pub(super) fn packets_in(
-    w: &mut World,
-    packets: Vec<crate::net::map::session::SubPacket>,
-) -> Vec<crate::net::map::session::SubPacket> {
-    let host = Host::park(&mut w.lua);
-    let mut out = Vec::new();
-    let injected: Vec<Vec<u8>> =
-        host.vms.iter().flat_map(|v| std::mem::take(&mut v.st.borrow_mut().inject_in)).collect();
-    let all = packets.into_iter().map(|p| (p.sync, p.data, false)).chain(injected.into_iter().map(|d| (0, d, true)));
-    for (sync, data, inj) in all {
-        w.net.stats.keep_last(false, &data);
-        if let Some(d) = chain(&host, w, data, inj, false) {
-            out.push(crate::net::map::session::SubPacket { id: packet_id(&d), sync, data: d });
-        }
-    }
-    w.lua = host;
-    out
-}
-
-/// A batch about to be sent through the mods' outgoing hooks, then what they injected; what to send.
-pub(super) fn packets_out(w: &mut World, packets: Vec<Vec<u8>>) -> Vec<Vec<u8>> {
-    let host = Host::park(&mut w.lua);
-    let injected: Vec<Vec<u8>> =
-        host.vms.iter().flat_map(|v| std::mem::take(&mut v.st.borrow_mut().inject_out)).collect();
-    let mut out = Vec::new();
-    for (data, inj) in packets.into_iter().map(|d| (d, false)).chain(injected.into_iter().map(|d| (d, true))) {
-        w.net.stats.keep_last(true, &data);
-        if let Some(d) = chain(&host, w, data, inj, true) {
-            out.push(d);
-        }
-    }
-    w.lua = host;
-    out
 }
 
 impl Host {

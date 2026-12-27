@@ -3,9 +3,10 @@
 Filters see lines before the client takes them, and keep, change or drop them: `filters.chat` sees every line about to
 go into the chat log, `filters.typed` every line about to run as a command, `filters.battle` every battle message with
 its data before it prints. A filter is a plain function that returns
-its verdict. Filters run inline, inside the client's work, not in the mod phase: they cannot sleep, and each call
-has a budget of about 20 ms. Chat filters cannot read game state; typed and battle filters can. No permission is needed. A
-suspended mod's filters stop until it is reloaded.
+its verdict. Filters run inside the client's work, not in the mod phase: they cannot sleep, and each call has a
+budget of about 20 ms. A filter runs at once when it can; a slow one is paused where it stands and finishes in a later
+frame, and the line waits for it (with the lines after it, so the order holds): a filter can hold its lines back, never
+the frame. Filters can read game state. No permission is needed. A suspended mod's filters stop until it is reloaded.
 
 ```lua
 -- Hide every battle line about a miss.
@@ -79,8 +80,7 @@ Notes:
   mode as the one before left them.
 - A new or removed chat filter takes effect at the end of the mod phase in which `filters.chat` or `filters.off` was
   called.
-- A filter cannot sleep: `sleep` raises "attempt to yield from outside a coroutine". Reading game state (`game.*`,
-  `chat.line` and the like) raises "game state is not available here (in the lobby, or outside the mod phase)".
+- A filter cannot sleep: `sleep` raises "a filter cannot sleep (it runs inside the client's work)".
 - A call that runs past its budget is stopped with "ran past its time budget". An error in a filter leaves the line as
   it was before that filter, is printed in the log (once per distinct message) and counts toward the mod's suspension
   (20 errors within 60 seconds).

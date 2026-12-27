@@ -367,17 +367,17 @@ function commands.is_game(name) end
 ---@param line string e.g. '/ma "Cure" <t>'
 function commands.run(line) end
 
---- Runs `filter` on every chat line before it is kept: return nil to keep it, false to drop it, or new text (and optionally a new mode) to replace it. Runs inline: it cannot sleep or read game state.
+--- Runs `filter` on every chat line before it is kept: return nil to keep it, false to drop it, or new text (and optionally a new mode) to replace it. It cannot sleep; a slow one finishes in a later frame and the line waits for it (it can read game state).
 ---@param filter fun(text: string, mode: integer?, battle: boolean): (string|false|nil, integer?) 
 ---@return integer
 function filters.chat(filter) end
 
---- Runs `filter` on every line typed or run (macros, mods) before the command parser: nil keeps it, false drops it, a string replaces it. Runs inline: it cannot sleep (it can read game state).
+--- Runs `filter` on every line typed or run (macros, mods) before the command parser: nil keeps it, false drops it, a string replaces it. It cannot sleep; a slow one finishes in a later frame and the line waits for it (it can read game state).
 ---@param filter fun(line: string): string|false|nil 
 ---@return integer
 function filters.typed(filter) end
 
---- Runs `filter` on every battle message before it prints, with game state: m = {id (the message), category (the 0x028 action's; nil for 0x029 / 0x02D), value, mode, lines (as printed so far, in-line codes kept), actor and target ({id; name, pc, named, colour where known})}. Set actor.colour / target.colour to a log colour code (text.colour) to draw that name in it; return false to drop the message, a string or a list of strings to replace its lines (not condensed then), nil to keep them. Runs inline: it cannot sleep.
+--- Runs `filter` on every battle message before it prints, with game state: m = {id (the message), category (the 0x028 action's; nil for 0x029 / 0x02D), value, mode, lines (as printed so far, in-line codes kept), actor and target ({id; name, pc, named, colour where known})}. Set actor.colour / target.colour to a log colour code (text.colour) to draw that name in it; return false to drop the message, a string or a list of strings to replace its lines (not condensed then), nil to keep them. It cannot sleep; a slow one finishes in a later frame and the message waits for it.
 ---@param filter fun(m: table): (string|string[]|false|nil) 
 ---@return integer
 function filters.battle(filter) end

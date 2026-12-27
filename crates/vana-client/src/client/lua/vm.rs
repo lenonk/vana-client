@@ -196,9 +196,30 @@ pub(super) struct ModState {
     pub paused: Option<(Thread, Duration, bool)>,
     /// Calls made behind it (or while pausing), run in order once it ends.
     pub queued: VecDeque<(Function, MultiValue, bool)>,
+    /// One of its filters is paused (lua/pipe.rs): its other calls wait for it as for a paused handler.
+    pub held: bool,
     /// The thread resume_for runs that may be paused (its pointer; 0 none), and whether the hook paused it.
     pausable: usize,
     paused_now: bool,
+}
+
+/// A filter call paused where it stood: its coroutine, its time so far and its input flag.
+pub(super) struct Pending {
+    thread: Thread,
+    spent: Duration,
+    input: bool,
+}
+
+/// A filter call's slice: what it gave back (none: an error, or it slept), or paused.
+pub(super) enum Step {
+    Done(Option<MultiValue>),
+    Paused(Pending),
+}
+
+/// How a resume came back.
+enum Out {
+    Ended(Option<MultiValue>),
+    Paused(Thread, Duration),
 }
 
 impl ModState {
@@ -267,8 +288,8 @@ pub(super) fn secs(s: f64) -> Duration {
 pub(super) enum Wake {
     At(Instant),
     Frames(u32),
-    /// A test function, and when to give up.
-    Until(RegistryKey, Option<Instant>),
+    /// A test function, when to give up, and its run a past frame paused.
+    Until(RegistryKey, Option<Instant>, Option<Pending>),
 }
 
 /// Time spent in this mod: this frame, a running average and the peak (ms), calls made.
@@ -334,7 +355,8 @@ impl Vm {
     }
 
     /// The time budget's check (a state borrowed elsewhere just lets the code run on to the next check), and the pause:
-    /// while the main thread waits for the world, the outermost pausable handler yields where it stands.
+    /// while the main thread waits for the world, or its own budget is spent, the outermost pausable call yields where
+    /// it stands.
     fn hook(&self) -> impl Fn(&Lua, &mlua::debug::Debug) -> mlua::Result<VmState> + 'static {
         let st = self.st.clone();
         move |lua, _| {
@@ -343,8 +365,8 @@ impl Vm {
                 return Err(mlua::Error::runtime("ran past its time budget"));
             }
             if s.pausable != 0
-                && super::worker::pausing()
                 && DEPTH.get() == 1
+                && super::worker::yield_now()
                 && lua.current_thread().to_pointer() as usize == s.pausable
             {
                 drop(s);
@@ -394,8 +416,9 @@ impl Vm {
         if self.suspended.is_some() {
             return;
         }
-        // Behind a paused handler, or while the main thread waits for the world: run in the next mods' frame.
-        if self.busy() || super::worker::pausing() {
+        // Behind a paused call, or past this thread's slice (the main thread's budget, or it waits for the world): run
+        // in the mods' frame.
+        if self.busy() || super::worker::deferring() {
             match args.into_lua_multi(&self.lua) {
                 Ok(a) => self.st.borrow_mut().queued.push_back((func, a, input)),
                 Err(e) => self.error(&e),
@@ -416,20 +439,22 @@ impl Vm {
         }
     }
 
-    /// A handler paused, or calls queued behind one.
+    /// A handler or a filter paused, or calls queued behind one.
     pub fn busy(&self) -> bool {
         let st = self.st.borrow();
-        st.paused.is_some() || !st.queued.is_empty()
+        st.paused.is_some() || !st.queued.is_empty() || st.held
     }
 
-    /// The mods' frame: the handler a past frame paused goes on, then the calls queued behind it, until all are done or
-    /// the main thread wants the world back.
+    /// The handler a past slice paused goes on, then the calls queued behind it, until all are done or this thread's
+    /// slice ends. Not while one of its filters is paused (its pipe goes on with it).
     pub fn catch_up(&self) {
-        while self.suspended.is_none() && !super::worker::pausing() {
+        while self.suspended.is_none() && !self.st.borrow().held && !super::worker::deferring() {
             let paused = self.st.borrow_mut().paused.take();
             if let Some((t, spent, input)) = paused {
                 self.st.borrow_mut().input = input;
-                self.resume_for(t, (), HARD_CAP.saturating_sub(spent), Some(spent));
+                if let Out::Paused(t, spent) = self.resume_for(t, (), HARD_CAP.saturating_sub(spent), Some(spent)) {
+                    self.hold(t, spent, input);
+                }
                 self.st.borrow_mut().input = false;
                 continue;
             }
@@ -439,8 +464,8 @@ impl Vm {
         }
     }
 
-    /// Runs `func(args)` as a coroutine inside a game path (FILTER_CAP): what it returned, when it ended in this slice. One
-    /// that sleeps goes on later and its result is lost.
+    /// Runs `func(args)` as a coroutine inside a game path (FILTER_CAP), never paused: what it returned, when it ended in
+    /// this slice. One that sleeps goes on later and its result is lost. Only for paths that cannot wait (scripted input).
     pub fn call_filter(&self, func: Function, args: impl IntoLuaMulti, input: bool) -> Option<MultiValue> {
         if self.suspended.is_some() {
             return None;
@@ -455,64 +480,133 @@ impl Vm {
         self.st.borrow_mut().input = input;
         let r = self.resume_for(t, args, FILTER_CAP, None);
         self.st.borrow_mut().input = false;
-        r
+        match r {
+            Out::Ended(v) => v,
+            Out::Paused(..) => None,
+        }
+    }
+
+    /// Starts `func(args)` as a filter (FILTER_CAP in all its slices) that may pause: its other calls wait until
+    /// [`Vm::filter_resume`] ends it.
+    pub fn filter_start(&self, func: Function, args: impl IntoLuaMulti, input: bool) -> Step {
+        if self.suspended.is_some() {
+            return Step::Done(None);
+        }
+        match self.lua.create_thread(func) {
+            Ok(t) => self.filter_slice(t, args, Duration::ZERO, input),
+            Err(e) => {
+                self.error(&e);
+                Step::Done(None)
+            }
+        }
+    }
+
+    /// A paused filter goes on.
+    pub fn filter_resume(&self, p: Pending) -> Step {
+        self.st.borrow_mut().held = false;
+        if self.suspended.is_some() {
+            return Step::Done(None);
+        }
+        self.filter_slice(p.thread, (), p.spent, p.input)
+    }
+
+    /// One slice of a filter. One of the player's input that sleeps goes on later, its answer ignored; any other may
+    /// not sleep.
+    fn filter_slice(&self, t: Thread, args: impl IntoLuaMulti, spent: Duration, input: bool) -> Step {
+        self.st.borrow_mut().input = input;
+        let (r, dt, paused) = self.resume_raw(&t, args, FILTER_CAP.saturating_sub(spent), true);
+        self.st.borrow_mut().input = false;
+        match r {
+            Err(e) => {
+                self.error(&e);
+                Step::Done(None)
+            }
+            Ok(v) if t.status() == ThreadStatus::Resumable && paused && v.is_empty() => {
+                self.st.borrow_mut().held = true;
+                Step::Paused(Pending { thread: t, spent: spent + dt, input })
+            }
+            Ok(v) if t.status() == ThreadStatus::Resumable => {
+                if input {
+                    self.park(t, v);
+                } else {
+                    self.error(&mlua::Error::runtime("a filter cannot sleep (it runs inside the client's work)"));
+                }
+                Step::Done(None)
+            }
+            Ok(v) => Step::Done(Some(v)),
+        }
     }
 
     /// Resumes `thread`; a yield of ours puts it to sleep, any other waits a frame. It may be paused.
     pub fn resume(&self, thread: Thread, args: impl IntoLuaMulti) {
-        self.resume_for(thread, args, HARD_CAP, Some(Duration::ZERO));
+        let input = self.st.borrow().input;
+        if let Out::Paused(t, spent) = self.resume_for(thread, args, HARD_CAP, Some(Duration::ZERO)) {
+            self.hold(t, spent, input);
+        }
+    }
+
+    /// A paused handler: it goes on first in a later slice.
+    fn hold(&self, t: Thread, spent: Duration, input: bool) {
+        self.st.borrow_mut().paused = Some((t, spent, input));
+        crate::client::perf::note(|| format!("mod {} paused", self.manifest.id));
     }
 
     /// As resume, with a time budget; what the thread returned when it ended. `pause`: it may be paused (the time it
-    /// has had so far); a game path's call (a filter, a hook) never is.
-    fn resume_for(
+    /// has had so far); one that cannot wait for its answer never is.
+    fn resume_for(&self, thread: Thread, args: impl IntoLuaMulti, cap: Duration, pause: Option<Duration>) -> Out {
+        let (r, dt, paused_now) = self.resume_raw(&thread, args, cap, pause.is_some());
+        match r {
+            Err(e) => {
+                self.error(&e);
+                Out::Ended(None)
+            }
+            // Paused by the hook (it yields nothing).
+            Ok(vals) if thread.status() == ThreadStatus::Resumable && paused_now && vals.is_empty() => {
+                Out::Paused(thread, pause.unwrap_or_default() + dt)
+            }
+            Ok(vals) if thread.status() == ThreadStatus::Resumable => {
+                self.park(thread, vals);
+                Out::Ended(None)
+            }
+            Ok(vals) => Out::Ended(Some(vals)),
+        }
+    }
+
+    /// One resume under `cap`, counted as the mod's time: what it gave, how long it ran, and whether the hook paused it.
+    fn resume_raw(
         &self,
-        thread: Thread,
+        thread: &Thread,
         args: impl IntoLuaMulti,
         cap: Duration,
-        pause: Option<Duration>,
-    ) -> Option<MultiValue> {
-        let (deadline, pausable) = {
+        pausable: bool,
+    ) -> (mlua::Result<MultiValue>, Duration, bool) {
+        let outer = DEPTH.get() == 0;
+        let (deadline, was) = {
             let mut st = self.st.borrow_mut();
             st.paused_now = false;
-            let ptr = if pause.is_some() { thread.to_pointer() as usize } else { 0 };
+            let ptr = if pausable { thread.to_pointer() as usize } else { 0 };
             (st.deadline.replace(Instant::now() + cap), std::mem::replace(&mut st.pausable, ptr))
         };
+        if outer {
+            super::worker::arm();
+        }
         let t0 = Instant::now();
         DEPTH.set(DEPTH.get() + 1);
         let r = thread.resume::<MultiValue>(args);
         DEPTH.set(DEPTH.get() - 1);
         let dt = t0.elapsed();
-        let paused_now = {
-            let mut st = self.st.borrow_mut();
-            st.deadline = deadline;
-            st.pausable = pausable;
-            st.stats.frame += dt;
-            st.stats.calls += 1;
-            if dt > SOFT_CAP {
-                st.stats.slow += 1;
-            }
-            std::mem::take(&mut st.paused_now)
-        };
-        match r {
-            Err(e) => {
-                self.error(&e);
-                None
-            }
-            // Paused by the hook (it yields nothing): it goes on first in the next mods' frame.
-            Ok(vals) if thread.status() == ThreadStatus::Resumable && paused_now && vals.is_empty() => {
-                let mut st = self.st.borrow_mut();
-                let input = st.input;
-                st.paused = Some((thread, pause.unwrap_or_default() + dt, input));
-                crate::client::perf::note(|| format!("mod {} paused", self.manifest.id));
-                None
-            }
-            Ok(vals) if thread.status() == ThreadStatus::Resumable => {
-                self.park(thread, vals);
-                None
-            }
-            Ok(vals) => Some(vals),
+        if outer {
+            super::worker::spent(dt);
         }
+        let mut st = self.st.borrow_mut();
+        st.deadline = deadline;
+        st.pausable = was;
+        st.stats.frame += dt;
+        st.stats.calls += 1;
+        if dt > SOFT_CAP {
+            st.stats.slow += 1;
+        }
+        (r, dt, std::mem::take(&mut st.paused_now))
     }
 
     fn park(&self, thread: Thread, vals: MultiValue) {
@@ -540,7 +634,7 @@ impl Vm {
                         .and_then(|v| v.as_number().or(v.as_integer().map(|i| i as f64)))
                         .map(|s| Instant::now() + secs(s));
                     match self.lua.create_registry_value(test) {
-                        Ok(k) => Wake::Until(k, limit),
+                        Ok(k) => Wake::Until(k, limit, None),
                         Err(e) => {
                             self.error(&e);
                             return;
@@ -568,9 +662,9 @@ impl Vm {
         }
     }
 
-    /// Wakes the sleepers whose time has come (not behind a paused handler, nor while pausing).
+    /// Wakes the sleepers whose time has come (not behind a paused call, nor past this thread's slice).
     pub fn wake(&self) {
-        if self.busy() || super::worker::pausing() {
+        if self.busy() || super::worker::deferring() {
             return;
         }
         let now = Instant::now();
@@ -584,36 +678,22 @@ impl Vm {
                 keep.push(s);
                 continue;
             }
+            let input = s.input;
             let ready = match &mut s.wake {
                 Wake::At(t) => now >= *t,
                 Wake::Frames(n) => {
                     *n = n.saturating_sub(1);
                     *n == 0
                 }
-                Wake::Until(test, limit) => {
-                    // The test runs on the game thread: under the filter budget, counted as the mod's time.
-                    let passed = match self.lua.registry_value::<Function>(test) {
-                        Ok(f) => {
-                            let prev = self.st.borrow_mut().deadline.replace(Instant::now() + FILTER_CAP);
-                            let t0 = Instant::now();
-                            let r = f.call::<bool>(());
-                            let mut st = self.st.borrow_mut();
-                            st.deadline = prev;
-                            st.stats.frame += t0.elapsed();
-                            r
-                        }
-                        Err(_) => Ok(true),
-                    };
-                    match passed {
-                        Ok(p) => p || limit.is_some_and(|l| now >= l),
-                        // A test that fails (its budget included) ends the handler.
-                        Err(e) => {
-                            self.error(&e);
-                            ended.push(s);
-                            continue;
-                        }
+                Wake::Until(test, limit, held) => match self.until(test, held, input) {
+                    Ok(p) => p || limit.is_some_and(|l| now >= l),
+                    // A test that fails (its budget included) ends the handler.
+                    Err(e) => {
+                        self.error(&e);
+                        ended.push(s);
+                        continue;
                     }
-                }
+                },
             };
             if ready { due.push(s) } else { keep.push(s) }
         }
@@ -623,8 +703,8 @@ impl Vm {
         }
         let mut due = due.into_iter();
         while let Some(s) = due.next() {
-            // Paused, or pausing: the rest stay due for the next frame.
-            if self.busy() || super::worker::pausing() {
+            // Behind a paused call, or past the slice: the rest stay due for the next frame.
+            if self.busy() || super::worker::deferring() {
                 let mut st = self.st.borrow_mut();
                 st.sleepers.push(s);
                 st.sleepers.extend(due);
@@ -639,8 +719,36 @@ impl Vm {
         }
     }
 
-    /// Fires the timers whose time has come.
+    /// A wait_until test (FILTER_CAP in all its slices): whether it passed. Past the slice, or paused there (kept in
+    /// `held`), it has not.
+    fn until(&self, test: &RegistryKey, held: &mut Option<Pending>, input: bool) -> mlua::Result<bool> {
+        if super::worker::deferring() {
+            return Ok(false);
+        }
+        let (t, spent) = match held.take() {
+            Some(p) => (p.thread, p.spent),
+            None => match self.lua.registry_value::<Function>(test) {
+                Ok(f) => (self.lua.create_thread(f)?, Duration::ZERO),
+                Err(_) => return Ok(true),
+            },
+        };
+        let (r, dt, paused) = self.resume_raw(&t, (), FILTER_CAP.saturating_sub(spent), true);
+        let v = r?;
+        if t.status() != ThreadStatus::Resumable {
+            return Ok(!matches!(v.front(), None | Some(Value::Nil) | Some(Value::Boolean(false))));
+        }
+        if paused && v.is_empty() {
+            *held = Some(Pending { thread: t, spent: spent + dt, input });
+            return Ok(false);
+        }
+        Err(mlua::Error::runtime("wait_until: its test may not yield"))
+    }
+
+    /// Fires the timers whose time has come; behind a paused call they stay due (fired once, not queued each time).
     pub fn timers(&self) {
+        if self.busy() {
+            return;
+        }
         let now = Instant::now();
         let mut fire = Vec::new();
         {
@@ -673,16 +781,32 @@ impl Vm {
 
     /// Calls every handler of `event` with `args` (by priority, then registration order).
     pub fn emit(&self, event: &str, args: impl IntoLuaMulti + Clone) {
-        let funcs: Vec<Function> = {
-            let st = self.st.borrow();
-            let mut hs: Vec<&Handler> = st.handlers.iter().filter(|h| h.event == event).collect();
-            // Highest first (a negation would wrap for i32::MIN); stable for equal priorities.
-            hs.sort_by_key(|h| std::cmp::Reverse(h.priority));
-            hs.iter().filter_map(|h| self.lua.registry_value::<Function>(&h.func).ok()).collect()
-        };
-        for f in funcs {
+        for f in self.handlers(event) {
             self.call(f, args.clone());
         }
+    }
+
+    /// As emit, each handler at once and never paused: for a mod about to go (unload, logout).
+    pub fn emit_now(&self, event: &str, args: impl IntoLuaMulti + Clone) {
+        for f in self.handlers(event) {
+            if self.suspended.is_some() {
+                return;
+            }
+            match self.lua.create_thread(f) {
+                Ok(t) => {
+                    self.resume_for(t, args.clone(), HARD_CAP, None);
+                }
+                Err(e) => self.error(&e),
+            }
+        }
+    }
+
+    fn handlers(&self, event: &str) -> Vec<Function> {
+        let st = self.st.borrow();
+        let mut hs: Vec<&Handler> = st.handlers.iter().filter(|h| h.event == event).collect();
+        // Highest first (a negation would wrap for i32::MIN); stable for equal priorities.
+        hs.sort_by_key(|h| std::cmp::Reverse(h.priority));
+        hs.iter().filter_map(|h| self.lua.registry_value::<Function>(&h.func).ok()).collect()
     }
 
     pub fn has_handler(&self, event: &str) -> bool {
