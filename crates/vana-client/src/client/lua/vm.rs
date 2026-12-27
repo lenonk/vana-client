@@ -395,7 +395,7 @@ impl Vm {
 
     /// One hook for every thread: ours and the coroutines a mod makes itself, which a per-thread hook missed.
     fn set_hook(&self) -> mlua::Result<()> {
-        self.lua.set_global_hook(HookTriggers::new().every_nth_instruction(10_000), self.hook())
+        self.lua.set_global_hook(HookTriggers::new().every_nth_instruction(1_000), self.hook())
     }
 
     /// Runs the entry file.
