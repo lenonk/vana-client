@@ -9272,6 +9272,8 @@ pub struct App {
     /// VR: the modern layer's shapes this frame by layer and piece (client/vrui.rs), where the pointer's sprite was
     /// drawn (layout pixels), the pieces shown with their atlas rects, and the windows' pieces last logged.
     vr_shapes: Vec<vrui::Layer>,
+    /// Those shapes in their cells and tessellated, on the helper thread beside the world's drawing.
+    vr_tess: Option<offload::Pending<(Vec<egui::ClippedPrimitive>, Vec<vrui::Box>)>>,
     vr_cursor: Option<(f32, f32)>,
     vr_pieces: Vec<crate::render::vrui::Part>,
     vr_names_logged: Vec<(String, crate::render::vrui::Piece)>,
@@ -9714,6 +9716,7 @@ impl App {
             vr_confined: false,
             vr_ptr_logged: None,
             vr_shapes: Vec::new(),
+            vr_tess: None,
             vr_cursor: None,
             vr_pieces: Vec::new(),
             vr_names_logged: Vec::new(),
@@ -16012,7 +16015,8 @@ impl App {
     /// VR: the UI's pieces into the headset's atlas (render/vrui.rs): the retail windows' runs, the modern layer's
     /// shapes, then the pointer's sprite into the piece it is over. Returns egui-wgpu's command buffers.
     fn draw_vr_ui(&mut self, gfx: &mut Gfx, g: &mut FrameGpu, size: [u32; 2], ppp: f32) -> Vec<wgpu::CommandBuffer> {
-        let (cursor, shapes) = (self.vr_cursor.take(), std::mem::take(&mut self.vr_shapes));
+        let cursor = self.vr_cursor.take();
+        let (jobs, modern) = self.vr_tess.take().map_or_else(Default::default, |p| p.wait());
         let Some(t) = self.stereo.as_mut() else { return Vec::new() };
         let view = t.ui_atlas(&gfx.gpu, &mut g.encoder, size);
         let layout = self.cfg.ui_size(size);
@@ -16024,16 +16028,15 @@ impl App {
             retail = lu.vr_boxes().to_vec();
             lu.render_atlas(&mut g.encoder, &view, layout, size, None);
         }
-        let (shapes, modern) = vrui::into_cells(shapes, ppp, size);
         let mut extra = Vec::new();
         if let Some(r) = gfx.vr_egui.as_mut()
-            && !shapes.is_empty()
+            && !jobs.is_empty()
         {
             let screen = egui_wgpu::ScreenDescriptor {
                 size_in_pixels: crate::render::vrui::atlas_size(size),
                 pixels_per_point: ppp,
             };
-            let mut jobs = gfx.egui_ctx.tessellate(shapes, ppp);
+            let mut jobs = jobs;
             // A native texture only the window's renderer has (the portrait) is left out.
             jobs.retain(|j| match &j.primitive {
                 egui::epaint::Primitive::Mesh(m) => r.texture(&m.texture_id).is_some(),
@@ -19680,6 +19683,15 @@ impl App {
         gfx.egui_state.handle_platform_output(&gfx.window, platform);
         // Tessellated beside the world's drawing (nothing uses the context until draw_egui waits for it).
         let ppp = output.pixels_per_point;
+        let vr = std::mem::take(&mut self.vr_shapes);
+        self.vr_tess = (!vr.is_empty()).then(|| {
+            let ctx = ctx.clone();
+            self.helper.run(move || {
+                let (shapes, modern) = vrui::into_cells(vr, ppp, size);
+                let jobs = if shapes.is_empty() { Vec::new() } else { ctx.tessellate(shapes, ppp) };
+                (jobs, modern)
+            })
+        });
         let jobs = self.helper.run(move || {
             let jobs = ctx.tessellate(output.shapes, ppp);
             // egui-wgpu writes its meshes too (update_buffers): counted with ours.
