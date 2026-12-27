@@ -14,7 +14,9 @@ Built (client/lua/, modern/modwin.rs), each checked live:
   - a 100 ms budget per call (a runaway loop is stopped; string patterns count their steps against it too)
   - the mods' frame on a thread of its own, and the main thread never waits for a mod: a call that runs on when the
     main thread wants the world back, or past its 1 ms of Lua a frame, is paused where it stands and finishes in a
-    later frame; filters too, the line, packet or key they filter waiting for them in order (lua/worker.rs, pipe.rs)
+    later frame; filters too, the line, packet or key they filter waiting for them in order (lua/worker.rs, pipe.rs);
+    the garbage collector runs only in small steps at the start of the mods' frame (up to 1 ms between the mods),
+    never inside a call
   - coroutine handlers (`sleep`, `sleep_frames`, `wait_until`)
   - errors reported once with file:line; 20 in a minute suspend the mod
   - `require` from the mod's folder (no links out of it)
