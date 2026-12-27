@@ -2919,6 +2919,27 @@ mod tests {
         assert!(vm.st.borrow().errors.is_empty());
     }
 
+    /// A handler's garbage is never collected inside it, only by the frame's collector steps, which get it back.
+    #[test]
+    fn garbage_collected_in_steps() {
+        let vm =
+            Vm::new(manifest::Manifest::default(), PathBuf::from("."), vm::Source::Dir(PathBuf::from("."))).unwrap();
+        worker::plain_here();
+        let churn: mlua::Function =
+            vm.lua.load("return function() for i = 1, 20000 do local t = { i, tostring(i) } end end").eval().unwrap();
+        assert!(!vm.gc_slice(std::time::Instant::now()), "nothing to collect yet");
+        let before = vm.lua.used_memory();
+        vm.call(churn, ());
+        let grown = vm.lua.used_memory();
+        assert!(grown > before + (1 << 20), "{before} -> {grown}: collected inside the handler");
+        let mut slices = 0;
+        while vm.gc_slice(std::time::Instant::now() + std::time::Duration::from_millis(1)) {
+            slices += 1;
+            assert!(slices < 1000);
+        }
+        assert!(vm.lua.used_memory() < before + (256 << 10), "{grown} -> {}", vm.lua.used_memory());
+    }
+
     /// A coroutine the mod makes itself is under the time budget too (a per-thread hook missed it: the frame hung).
     #[test]
     fn own_coroutine_has_a_budget() {
