@@ -460,6 +460,11 @@ impl Vm {
         }
     }
 
+    /// One of its filters is paused: its other filters wait for it.
+    pub fn filter_held(&self) -> bool {
+        self.st.borrow().held
+    }
+
     /// A handler or a filter paused, or calls queued behind one.
     pub fn busy(&self) -> bool {
         let st = self.st.borrow();

@@ -73,8 +73,9 @@ impl Pipe {
                 None => (self.at, self.k) = (self.at + 1, 0),
                 Some(None) => self.k += 1,
                 Some(Some((f, args))) => {
-                    // Its mod is busy (a paused call of its own), or the slice is over: in a later one.
-                    if vm.busy() || super::worker::deferring() {
+                    // Another of its mod's filters is paused, or the slice is over: in a later one. A paused handler or
+                    // calls queued behind it never hold a filter back (an action packet waited seconds behind them).
+                    if vm.filter_held() || super::worker::deferring() {
                         return false;
                     }
                     self.id.clone_from(&vm.manifest.id);
@@ -647,6 +648,25 @@ mod tests {
         vms[0].catch_up();
         assert_eq!(vms[0].lua.load("return calls").eval::<i64>().unwrap(), 1);
         assert!(vms.iter().all(|v| v.st.borrow().errors.is_empty()));
+    }
+
+    /// A filter runs at once while its mod has a paused handler and calls queued behind it.
+    #[test]
+    fn filter_runs_past_a_paused_handler() {
+        let a = vm("a");
+        typed_filter(&a, "return function(l) return l .. ' a' end");
+        a.lua.load("order = {}").exec().unwrap();
+        worker::main_here(false);
+        a.call(func(&a, &format!("return function() {SLOW} order[#order + 1] = 'long' end")), ());
+        a.call(func(&a, "return function() order[#order + 1] = 'next' end"), ());
+        assert!(a.st.borrow().paused.is_some() && a.busy());
+        worker::plain_here();
+        let vms = [a];
+        let mut item = TypedItem { line: "x".into(), blocked: false };
+        assert!(Pipe::default().run(&mut item, &vms, None));
+        assert_eq!(item.line, "x a");
+        vms[0].catch_up();
+        assert_eq!(vms[0].lua.load("return table.concat(order, ',')").eval::<String>().unwrap(), "long,next");
     }
 
     /// A blocking filter ends the pipe; the ones after it never run.
