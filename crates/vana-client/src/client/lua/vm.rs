@@ -359,16 +359,30 @@ impl Vm {
     /// it stands.
     fn hook(&self) -> impl Fn(&Lua, &mlua::debug::Debug) -> mlua::Result<VmState> + 'static {
         let st = self.st.clone();
-        move |lua, _| {
+        move |lua, d| {
             let Ok(s) = st.try_borrow() else { return Ok(VmState::Continue) };
             if s.deadline.is_some_and(|d| Instant::now() > d) {
                 return Err(mlua::Error::runtime("ran past its time budget"));
             }
-            if s.pausable != 0
-                && DEPTH.get() == 1
-                && super::worker::yield_now()
-                && lua.current_thread().to_pointer() as usize == s.pausable
-            {
+            if !super::worker::yield_now() {
+                return Ok(VmState::Continue);
+            }
+            let why = if s.pausable == 0 {
+                Some("not a pausable call")
+            } else if DEPTH.get() != 1 {
+                Some("a nested call")
+            } else if lua.current_thread().to_pointer() as usize != s.pausable {
+                Some("in a coroutine of the mod")
+            } else if s.paused_now {
+                Some("the last yield refused (not yieldable here)")
+            } else {
+                None
+            };
+            super::worker::hook_after_ask(why, || {
+                let src = d.source();
+                format!("{}:{}", src.short_src.unwrap_or_default(), d.current_line().unwrap_or(0))
+            });
+            if why.is_none() {
                 drop(s);
                 if let Ok(mut s) = st.try_borrow_mut() {
                     s.paused_now = true;

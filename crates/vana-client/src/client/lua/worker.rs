@@ -42,6 +42,7 @@ thread_local! {
     static STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("start") };
     static STAGE_MOD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
     static ASKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static HOOK_TOLD: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
 }
 
 /// When the main thread asked for the world back (set by `join`).
@@ -72,10 +73,31 @@ pub(super) fn stage(next: &'static str, id: &str) {
         });
     }
     STAGE.set(next);
+    HOOK_TOLD.set(0);
     STAGE_MOD.with_borrow_mut(|m| {
         m.clear();
         m.push_str(id);
     });
+}
+
+/// The hook ran while the main thread waits: logs once a stage where it stands and why it cannot pause, if so.
+pub(super) fn hook_after_ask(why: Option<&str>, place: impl FnOnce() -> String) {
+    if !MODS_THREAD.get() {
+        return;
+    }
+    // 1: the first hook seen, 2: a reason told.
+    let told = HOOK_TOLD.get();
+    let first = told & 1 == 0;
+    let reason = why.is_some() && told & 2 == 0;
+    HOOK_TOLD.set(told | 1 | if why.is_some() { 2 } else { 0 });
+    let since = asked_at().map_or(0.0, |t| t.elapsed().as_secs_f32() * 1000.0);
+    if reason || (first && since >= 0.5) {
+        let at = STAGE.get();
+        let what = why.unwrap_or("pausing");
+        STAGE_MOD.with_borrow(|m| {
+            log::info!("mods: {at} {m}: first hook {since:.2} ms after the ask, {} ({what})", place())
+        });
+    }
 }
 
 /// The end of the mods' frame on the thread: how long it went on after the first mark that saw the ask.
