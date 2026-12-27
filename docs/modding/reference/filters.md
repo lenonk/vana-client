@@ -6,7 +6,8 @@ its data before it prints. A filter is a plain function that returns
 its verdict. Filters run inside the client's work, not in the mod phase: they cannot sleep, and each call has a
 budget of about 20 ms. A filter runs at once when it can; a slow one is paused where it stands and finishes in a later
 frame, and the line waits for it (with the lines after it, so the order holds): a filter can hold its lines back, never
-the frame. Filters can read game state. No permission is needed. A suspended mod's filters stop until it is reloaded.
+the frame. A filter runs even while one of its mod's handlers is paused, between two of its instructions: what that
+handler builds over several steps may be half built when the filter reads it. Filters can read game state. No permission is needed. A suspended mod's filters stop until it is reloaded.
 
 ```lua
 -- Hide every battle line about a miss.
