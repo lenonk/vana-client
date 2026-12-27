@@ -9093,6 +9093,9 @@ pub struct App {
     /// The chat line's history between logins (FSTEXTINPUT lives for the whole run).
     line_hist: linehist::LineHistory,
     gfx: Option<Gfx>,
+    /// The mods' frame on its own thread, the world lent to it between frames (lua/worker.rs). Before `phase`: it is
+    /// dropped first, once anything lent is back.
+    mods_thread: lua::worker::Worker,
     phase: Phase,
     status: String,
     busy: bool,
@@ -9520,6 +9523,7 @@ impl App {
             drive,
             line_hist: linehist::LineHistory::default(),
             gfx: None,
+            mods_thread: Default::default(),
             phase,
             status: String::new(),
             busy: false,
@@ -18805,7 +18809,7 @@ impl App {
     }
 
     /// The frame's work before any drawing: finished loader tasks, the network, area switches, then the world's
-    /// (or the lobby's) per-frame updates and the mods' frame.
+    /// per-frame updates (the mods' frame comes after the drawing), or the lobby's with its mods' frame.
     fn frame_updates(&mut self) {
         // Material Maps: the pack follows the setting before any load starts, so the first zone's textures get maps.
         crate::material::set_enabled(self.cfg.material_maps != 0);
@@ -18834,11 +18838,7 @@ impl App {
             if let Some(n) = crate::net::tls::take_notice() {
                 w.chat.push_colour(n, lua::ERROR);
             }
-            lua::frame(w, self.game_ui.as_ref());
-            // Keys the mods pressed: the key functions now, egui with this frame's input.
-            for k in std::mem::take(&mut w.lua.synth) {
-                self.synth_key(&k);
-            }
+            // The mods' frame runs as the drawing ends (finish_frame).
         } else {
             self.lobby_mods_frame();
         }
@@ -19932,6 +19932,10 @@ impl App {
         if let Some(t) = gpu_time.as_mut() {
             t.finish(&mut encoder);
         }
+        // A game screenshot writes to the world once saved: no lending that frame (the mods run after it, in redraw).
+        if !game_shot {
+            self.lend_mods();
+        }
         perf::timed(|| "submit".into(), || gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()])));
         if let Some(t) = gpu_time.as_mut() {
             t.after_submit();
@@ -19943,8 +19947,8 @@ impl App {
             u.after_submit(&gfx.gpu);
         }
         self.gpu_time = gpu_time;
-        if let (Some(eg), Phase::World(w)) = (&mut self.effects_gpu, &mut self.phase) {
-            eg.after_submit(&gfx.gpu, &mut w.effects);
+        if !self.mods_thread.lent() {
+            self.world_after_submit(&gfx.gpu);
         }
         if let Some(fx) = self.select.as_mut().and_then(|s| s.effects()) {
             fx.after_submit(&gfx.gpu);
@@ -19957,12 +19961,6 @@ impl App {
         }
         if let Some((_, f)) = self.nation.fly.as_mut() {
             f.after_submit(&gfx.gpu);
-        }
-        if let Phase::World(w) = &mut self.phase
-            && let Some(r) = &mut w.renderer
-        {
-            r.points.after_submit(&gfx.gpu);
-            r.occl.after_submit(&gfx.gpu);
         }
         if let (Some(buf), Some(path)) = (capture, script_shot.or_else(|| self.drive.screenshot.clone())) {
             // FUN_101d0ea0: a Print Screen shot is always 512 x 382; with 0043 the next state adds one at the screen size
@@ -20010,8 +20008,65 @@ impl App {
         self.gfx = Some(gfx);
     }
 
+    /// The world's steps after a submit (its effects' and renderer's read-backs).
+    fn world_after_submit(&mut self, gpu: &crate::render::Gpu) {
+        if let Phase::World(w) = &mut self.phase {
+            if let Some(eg) = &mut self.effects_gpu {
+                eg.after_submit(gpu, &mut w.effects);
+            }
+            if let Some(r) = &mut w.renderer {
+                r.points.after_submit(gpu);
+                r.occl.after_submit(gpu);
+            }
+        }
+    }
+
+    /// Lends the world to the mods' thread for their frame (lua/worker.rs), until `join_mods`.
+    fn lend_mods(&mut self) {
+        if let Phase::World(w) = &mut self.phase {
+            // Safety: everything up to the next join_mods (the rest of finish_frame, the event loop's wait, and every
+            // handler, which joins first) leaves the world and the game UI alone.
+            unsafe { self.mods_thread.lend(w, self.game_ui.as_ref()) };
+        }
+    }
+
+    /// The world back from the mods' thread: the steps put off while it was lent, then the keys the mods pressed (the
+    /// key functions at once, egui with the next frame's input).
+    fn join_mods(&mut self) {
+        let Some((ran, waited)) = self.mods_thread.join() else { return };
+        self.perf.mods(ran, waited);
+        if let Some(gfx) = self.gfx.take() {
+            self.world_after_submit(&gfx.gpu);
+            self.gfx = Some(gfx);
+        }
+        self.mods_keys();
+    }
+
+    fn mods_keys(&mut self) {
+        let keys = match &mut self.phase {
+            Phase::World(w) => std::mem::take(&mut w.lua.synth),
+            _ => return,
+        };
+        for k in keys {
+            self.synth_key(&k);
+        }
+    }
+
     fn redraw(&mut self) {
+        // The wait for the mods' thread counts as this frame's.
         let t0 = Instant::now();
+        self.join_mods();
+        self.redraw_frame(t0);
+        // A frame that drew nothing, or did not lend the world, runs the mods here.
+        if !self.mods_thread.lent()
+            && let Phase::World(w) = &mut self.phase
+        {
+            lua::frame(w, self.game_ui.as_ref());
+            self.mods_keys();
+        }
+    }
+
+    fn redraw_frame(&mut self, t0: Instant) {
         self.scene_loads();
         self.frame_updates();
         if !self.frame_shown() {
@@ -21873,6 +21928,7 @@ impl ApplicationHandler for App {
     }
 
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        self.join_mods();
         if self.gfx.is_some() {
             return;
         }
@@ -21988,11 +22044,16 @@ impl ApplicationHandler for App {
     /// The raw motion while a look drag holds the pointer locked.
     fn device_event(&mut self, _: &ActiveEventLoop, _: winit::event::DeviceId, event: winit::event::DeviceEvent) {
         if let (Some(true), winit::event::DeviceEvent::MouseMotion { delta }) = (self.look_grab, event) {
+            self.join_mods();
             self.look(delta.0, delta.1);
         }
     }
 
     fn window_event(&mut self, event_loop: &ActiveEventLoop, _: WindowId, event: WindowEvent) {
+        // The world back from the mods' thread before anything can touch it (a redraw joins with its timing).
+        if !matches!(event, WindowEvent::RedrawRequested) {
+            self.join_mods();
+        }
         // Voice chat's push-to-talk sees every key and button (and takes none); Ctrl+Alt+Shift+V is its window's,
         // seen by nothing else.
         match &event {

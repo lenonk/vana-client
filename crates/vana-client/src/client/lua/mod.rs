@@ -24,6 +24,7 @@ mod sock;
 mod state;
 mod vm;
 pub(super) mod window;
+pub(super) mod worker;
 
 pub(in crate::client) use input::combo_label;
 pub(in crate::client) use state::Placed;
