@@ -44,6 +44,15 @@ thread_local! {
     static ASKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
+/// When the main thread asked for the world back (set by `join`).
+static ASKED_AT: std::sync::Mutex<Option<Instant>> = std::sync::Mutex::new(None);
+/// A stage holding the main thread this long is logged.
+const SLOW_STAGE: Duration = Duration::from_millis(1);
+
+fn asked_at() -> Option<Instant> {
+    ASKED_AT.lock().ok().and_then(|t| *t)
+}
+
 /// The mods' frame moves on to `next` (`id`: the mod it runs for). The first mark after the main thread asks for the
 /// world back notes the stage that held it (perf log).
 pub(super) fn stage(next: &'static str, id: &str) {
@@ -51,9 +60,16 @@ pub(super) fn stage(next: &'static str, id: &str) {
         return;
     }
     if ASKED.get().is_none() && PAUSE.load(Ordering::Relaxed) {
-        ASKED.set(Some(Instant::now()));
+        let now = Instant::now();
+        ASKED.set(Some(now));
         let at = STAGE.get();
-        STAGE_MOD.with_borrow(|m| super::super::perf::note(|| format!("mods asked back in {at} {m}")));
+        let held = asked_at().map_or(Duration::ZERO, |t| now.saturating_duration_since(t));
+        STAGE_MOD.with_borrow(|m| {
+            super::super::perf::note(|| format!("mods asked back in {at} {m}"));
+            if held >= SLOW_STAGE {
+                log::info!("mods: {at} {m} held the main thread {:.2} ms", held.as_secs_f32() * 1000.0);
+            }
+        });
     }
     STAGE.set(next);
     STAGE_MOD.with_borrow_mut(|m| {
@@ -66,7 +82,11 @@ pub(super) fn stage(next: &'static str, id: &str) {
 fn stage_end() {
     stage("end", "");
     if let Some(t) = ASKED.take() {
-        super::super::perf::note(|| format!("mods frame ended {:.2} ms after", t.elapsed().as_secs_f32() * 1000.0));
+        let after = t.elapsed();
+        super::super::perf::note(|| format!("mods frame ended {:.2} ms after", after.as_secs_f32() * 1000.0));
+        if after >= SLOW_STAGE {
+            log::info!("mods: the frame went on {:.2} ms after the main thread asked", after.as_secs_f32() * 1000.0);
+        }
     }
     STAGE.set("start");
 }
@@ -168,11 +188,23 @@ impl Worker {
             return None;
         }
         let t = Instant::now();
+        if let Ok(mut a) = ASKED_AT.lock() {
+            *a = Some(t);
+        }
         PAUSE.store(true, Ordering::Relaxed);
         let done = self.chan.as_ref().map(|(_, rx)| rx.recv());
         PAUSE.store(false, Ordering::Relaxed);
         match done {
-            Some(Ok(Ok(ran))) => Some((ran, t.elapsed())),
+            Some(Ok(Ok(ran))) => {
+                let waited = t.elapsed();
+                if waited >= SLOW_STAGE {
+                    log::info!(
+                        "mods: the main thread waited {:.2} ms for the mods' frame",
+                        waited.as_secs_f32() * 1000.0
+                    );
+                }
+                Some((ran, waited))
+            }
             Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
             _ => panic!("the mods' thread ended with a frame lent"),
         }
