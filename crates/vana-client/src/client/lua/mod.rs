@@ -315,6 +315,8 @@ pub struct Host {
     queues: pipe::Queues,
     input_q: std::collections::VecDeque<input::HeldInput>,
     input_ready: std::collections::VecDeque<bool>,
+    /// The mod whose collector goes first in the next frame (lua::gc).
+    gc_next: std::cell::Cell<usize>,
     /// `/lua settings`: open Extras on this mod's page (taken by the app).
     pub(super) open_page: Option<String>,
     /// `/lua mods` (and `/lua settings` in the modern UI): the Mods window, on this mod's Settings when one is named.
@@ -1275,6 +1277,8 @@ impl Host {
 /// An error line's colour (BGRA, 0x80 = 1.0: the log's red).
 pub(in crate::client) const ERROR: [u8; 4] = [0x30, 0x30, 0x80, 0x80];
 /// A mod's print line (dim).
+/// The mods' collectors' time a frame, in the mods' frame.
+const GC_SLICE: std::time::Duration = std::time::Duration::from_millis(1);
 const DIM: [u8; 4] = [0x60, 0x60, 0x60, 0x80];
 
 /// Lends the world to `vm` for `f`.
@@ -1291,6 +1295,26 @@ fn lend_opt(vm: &Vm, w: Option<&World>, f: impl FnOnce(&Vm)) {
     f(vm);
     worker::stage("host after", &vm.manifest.id);
     vm.lua.remove_app_data::<api::WorldRef>();
+}
+
+/// The mods' collectors, GC_SLICE a frame between them, starting each frame where the last stopped.
+fn gc(host: &Host) {
+    let until = std::time::Instant::now() + GC_SLICE;
+    let n = host.vms.len();
+    if n == 0 {
+        return;
+    }
+    let first = host.gc_next.get() % n;
+    for k in 0..n {
+        let i = (first + k) % n;
+        let vm = &host.vms[i];
+        worker::stage("gc", &vm.manifest.id);
+        if vm.gc_slice(until) && (std::time::Instant::now() >= until || worker::deferring()) {
+            host.gc_next.set(i);
+            return;
+        }
+    }
+    host.gc_next.set(first + 1);
 }
 
 /// Writes a mod's storage tables.
@@ -1447,6 +1471,8 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     let mut out: Vec<(String, [u8; 4])> = Vec::new();
     worker::stage("load", "");
     let bind_lines;
+    worker::stage("gc", "");
+    gc(&host);
     {
         let w: &World = w;
         // Handlers a past frame paused go on first, then the calls queued behind them.
@@ -1820,6 +1846,7 @@ pub(in crate::client) fn lobby_frame(host: &mut Host, view: lobby::View) -> Lobb
     host.last_frame = Some(now);
     let mut lines: Vec<(String, [u8; 4])> = Vec::new();
     host.watch_upkeep(None, &mut lines);
+    gc(host);
     // Calls a past frame paused (the main thread budget) go on first.
     for vm in host.vms.iter().filter(|v| v.busy()) {
         lend_opt(vm, None, |vm| vm.catch_up());
