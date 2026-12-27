@@ -1,9 +1,13 @@
 //! The mods' frame ([`super::frame`]) on a thread of its own. The main thread lends it the world and the game UI at
 //! the end of a frame's drawing, and takes them back when it next needs them. The GPU submit, the present and the
 //! wait for the next frame run meanwhile; nothing on the main thread touches either while they are lent.
+//!
+//! The main thread never waits for a slow mod: taking the world back pauses the running handler at its next hook
+//! (vm.rs), and the mod's other calls wait behind it for the next frame.
 
 use super::super::World;
 use super::super::game_ui::GameUi;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, channel};
 use std::time::{Duration, Instant};
 
@@ -16,6 +20,25 @@ struct Job {
 unsafe impl Send for Job {}
 
 type Done = std::thread::Result<Duration>;
+
+static PAUSE: AtomicBool = AtomicBool::new(false);
+
+thread_local! {
+    /// This is the mods' thread (only its handlers pause).
+    static MODS_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// The main thread wants the world back: handlers pause at their next hook and calls wait for the next frame.
+pub(super) fn pausing() -> bool {
+    MODS_THREAD.get() && PAUSE.load(Ordering::Relaxed)
+}
+
+/// Tests: this thread as the mods' thread, the main thread waiting or not.
+#[cfg(test)]
+pub(super) fn pause_here(on: bool) {
+    MODS_THREAD.set(true);
+    PAUSE.store(on, Ordering::Relaxed);
+}
 
 /// The thread, started at the first lend, and whether a frame is out on it.
 #[derive(Default)]
@@ -51,7 +74,10 @@ impl Worker {
             return None;
         }
         let t = Instant::now();
-        match self.chan.as_ref().map(|(_, rx)| rx.recv()) {
+        PAUSE.store(true, Ordering::Relaxed);
+        let done = self.chan.as_ref().map(|(_, rx)| rx.recv());
+        PAUSE.store(false, Ordering::Relaxed);
+        match done {
             Some(Ok(Ok(ran))) => Some((ran, t.elapsed())),
             Some(Ok(Err(panic))) => std::panic::resume_unwind(panic),
             _ => panic!("the mods' thread ended with a frame lent"),
@@ -74,6 +100,7 @@ fn spawn() -> Option<(Sender<Job>, Receiver<Done>)> {
     let (tx, jobs) = channel::<Job>();
     let (done, rx) = channel();
     let started = std::thread::Builder::new().name("mods".into()).stack_size(16 << 20).spawn(move || {
+        MODS_THREAD.set(true);
         for job in jobs {
             let r = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let t = Instant::now();

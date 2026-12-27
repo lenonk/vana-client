@@ -1437,6 +1437,10 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     let bind_lines;
     {
         let w: &World = w;
+        // Handlers a past frame paused go on first, then the calls queued behind them.
+        for vm in host.vms.iter().filter(|v| v.busy()) {
+            lend(vm, w, |vm| vm.catch_up());
+        }
         // The mods turned on since the last mod phase.
         host.load_pending(Some(w), &mut out);
         host.watch_upkeep(Some(w), &mut out);
@@ -1619,6 +1623,10 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
             // Its chat filters stop with it.
             vm.st.borrow_mut().filters_dirty = true;
         }
+        // A paused mod's output waits for its handler to end: the screen keeps what it showed.
+        if vm.busy() {
+            continue;
+        }
         let (notices, vm_ops, save_now) = {
             let mut st = vm.st.borrow_mut();
             (std::mem::take(&mut st.notices), std::mem::take(&mut st.ops), std::mem::take(&mut st.save))
@@ -1694,7 +1702,11 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     for line in bind_lines {
         run_line(w, &line, super::textcmd::Mode::Typed, From::Bind { mods: false });
     }
-    // Injected packets go through the hooks now, not with the next batch (which may be seconds away).
+    // Injected packets go through the hooks now, not with the next batch (which may be seconds away); while pausing, in
+    // the next frame.
+    if worker::pausing() {
+        return;
+    }
     if w.lua.vms.iter().any(|v| !v.st.borrow().inject_in.is_empty()) {
         let out = packets_in(w, Vec::new());
         let _ = w.net.commands.send(super::net::NetCommand::Decode(0, out));
@@ -2814,6 +2826,39 @@ mod tests {
         assert!(t0.elapsed() < std::time::Duration::from_secs(2), "the test ran {:?}", t0.elapsed());
         assert!(vm.st.borrow().sleepers.is_empty());
         assert_eq!(vm.st.borrow().errors.len(), 1);
+    }
+
+    /// The main thread wanting the world back pauses a long handler where it stands; the mod's next calls wait behind
+    /// it, and the next frame goes on in order.
+    #[test]
+    fn long_handler_pauses_and_goes_on() {
+        let vm =
+            Vm::new(manifest::Manifest::default(), PathBuf::from("."), vm::Source::Dir(PathBuf::from("."))).unwrap();
+        api::install(&vm.lua, &vm, (serde_json::Value::Null, serde_json::Value::Null)).unwrap();
+        vm.lua
+            .globals()
+            .set("pause_now", vm.lua.create_function(|_, ()| Ok(worker::pause_here(true))).unwrap())
+            .unwrap();
+        let long: mlua::Function = vm
+            .lua
+            .load("order = {} return function() pause_now() local x = 0 for i = 1, 200000 do x = x + i end order[#order + 1] = 'long' end")
+            .eval()
+            .unwrap();
+        let next: mlua::Function = vm.lua.load("return function(a) order[#order + 1] = a end").eval().unwrap();
+        worker::pause_here(false);
+        vm.call(long, ());
+        assert!(vm.st.borrow().paused.is_some(), "paused where it stood");
+        // While pausing, and then behind the paused handler, calls wait.
+        vm.call(next.clone(), "a");
+        worker::pause_here(false);
+        vm.call(next, "b");
+        assert_eq!(vm.st.borrow().queued.len(), 2);
+        let order = || vm.lua.load("return table.concat(order, ',')").eval::<String>().unwrap();
+        assert_eq!(order(), "");
+        vm.catch_up();
+        assert_eq!(order(), "long,a,b");
+        assert!(!vm.busy());
+        assert!(vm.st.borrow().errors.is_empty());
     }
 
     /// A coroutine the mod makes itself is under the time budget too (a per-thread hook missed it: the frame hung).
