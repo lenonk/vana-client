@@ -220,9 +220,13 @@ impl Worker {
             Some(Ok(Ok(ran))) => {
                 let waited = t.elapsed();
                 if waited >= SLOW_STAGE {
+                    let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
+                    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
+                    let end = ts.tv_sec as f64 + ts.tv_nsec as f64 * 1e-9;
                     log::info!(
-                        "mods: the main thread waited {:.2} ms for the mods' frame",
-                        waited.as_secs_f32() * 1000.0
+                        "mods: the main thread waited {:.2} ms for the mods' frame (TMP mono {:.6})",
+                        waited.as_secs_f32() * 1000.0,
+                        end - waited.as_secs_f64()
                     );
                 }
                 Some((ran, waited))

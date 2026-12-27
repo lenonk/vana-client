@@ -1299,6 +1299,15 @@ fn lend_opt(vm: &Vm, w: Option<&World>, f: impl FnOnce(&Vm)) {
 
 /// The mods' collectors, GC_SLICE a frame between them, starting each frame where the last stopped.
 fn gc(host: &Host) {
+    thread_local! { static TMP_LAST: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) }; }
+    if TMP_LAST.get().is_none_or(|t| t.elapsed().as_secs() >= 5) {
+        TMP_LAST.set(Some(std::time::Instant::now()));
+        let mut v: Vec<(usize, String)> = host.vms.iter().map(|m| (m.lua.used_memory(), m.manifest.id.clone())).collect();
+        v.sort_by(|a, b| b.0.cmp(&a.0));
+        let total: usize = v.iter().map(|x| x.0).sum();
+        let top: Vec<String> = v.iter().take(5).map(|(b, id)| format!("{id} {:.1}", *b as f64 / 1048576.0)).collect();
+        log::info!("TMP mods memory {:.1} MB: {}", total as f64 / 1048576.0, top.join(", "));
+    }
     let until = std::time::Instant::now() + GC_SLICE;
     let n = host.vms.len();
     if n == 0 {

@@ -370,6 +370,9 @@ impl Batch {
 
     fn send(self, w: &World) {
         use super::super::net::NetCommand;
+        if self.outgoing && self.out.iter().any(|p| p.0 == 0x01A || super::packet_id(&p.1) == 0x01A) {
+            log::info!("TMP out 0x01A left the pipe");
+        }
         let cmd = if self.outgoing {
             NetCommand::SendBatch(self.sess, self.out.into_iter().map(|p| p.1).collect())
         } else {
