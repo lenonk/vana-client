@@ -201,6 +201,9 @@ pub(super) struct ModState {
     /// The thread resume_for runs that may be paused (its pointer; 0 none), and whether the hook paused it.
     pausable: usize,
     paused_now: bool,
+    /// The memory after the last finished collection, and whether one is under way (Vm::gc_slice).
+    gc_base: usize,
+    gc_cycle: bool,
 }
 
 /// A filter call paused where it stood: its coroutine, its time so far and its input flag.
@@ -310,6 +313,10 @@ impl Vm {
             LuaOptions::default(),
         )?;
         lua.set_memory_limit(MEMORY)?;
+        // The collector runs only in steps from the mods' frame (Vm::gc_slice), never inside a handler; small steps
+        // (1 KB of debt each, not 8) so that one is a few tens of microseconds.
+        lua.gc_set_mode(mlua::state::GcMode::Incremental(mlua::state::GcIncParams::default().step_size(10)));
+        lua.gc_stop();
         let g = lua.globals();
         // os: the clock and the date only.
         let os: mlua::Table = g.get("os")?;
@@ -840,6 +847,35 @@ impl Vm {
     }
 
     /// Ends the frame's accounting: the running average and peak (ms).
+    /// Collector steps until `until`, or the main thread wants the world back: a collection starts once memory has
+    /// doubled since the last (Lua's pause of 200%). True when it has more to do.
+    pub fn gc_slice(&self, until: Instant) -> bool {
+        let used = self.lua.used_memory();
+        let mut st = self.st.borrow_mut();
+        if st.gc_base == 0 {
+            st.gc_base = used;
+        }
+        if !st.gc_cycle && (used >= st.gc_base * 2 || used >= MEMORY / 2) {
+            st.gc_cycle = true;
+        }
+        if !st.gc_cycle {
+            return false;
+        }
+        drop(st);
+        let t0 = Instant::now();
+        let mut done = false;
+        while !done && Instant::now() < until && !super::worker::deferring() {
+            done = self.lua.gc_step().unwrap_or(true);
+        }
+        let mut st = self.st.borrow_mut();
+        st.stats.frame += t0.elapsed();
+        if done {
+            st.gc_cycle = false;
+            st.gc_base = self.lua.used_memory().max(256 << 10);
+        }
+        !done
+    }
+
     pub fn end_frame(&self) {
         let mut st = self.st.borrow_mut();
         st.frame_no += 1;
