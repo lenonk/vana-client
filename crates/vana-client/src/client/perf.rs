@@ -58,11 +58,17 @@ pub struct Perf {
     spike: Duration,
     spikes: u32,
     worst_gap: Duration,
+    /// The mods' thread in this window: its time on their frames, and the main thread's wait for it.
+    mods_ran: Duration,
+    mods_waited: Duration,
     /// Last finished window: fps, mean / worst CPU ms per frame, mean ms per span.
     pub fps: f32,
     pub cpu_ms: f32,
     pub worst_ms: f32,
     pub span_ms: [f32; SPANS.len()],
+    /// The mods' thread, mean ms per frame: their frame, and the main thread's wait for it (within cpu_ms).
+    pub mods_ms: f32,
+    pub mods_wait_ms: f32,
     /// Buffer bytes written to the GPU (render::WRITTEN) in this window, and their mean KB per frame in the last.
     written: u64,
     pub upload_kb: f32,
@@ -89,10 +95,14 @@ impl Default for Perf {
             spike: Duration::from_secs_f32(spike / 1000.0),
             spikes: 0,
             worst_gap: Duration::ZERO,
+            mods_ran: Duration::ZERO,
+            mods_waited: Duration::ZERO,
             fps: 0.0,
             cpu_ms: 0.0,
             worst_ms: 0.0,
             span_ms: [0.0; SPANS.len()],
+            mods_ms: 0.0,
+            mods_wait_ms: 0.0,
             written: 0,
             upload_kb: 0.0,
             counts: Counts::default(),
@@ -104,6 +114,15 @@ impl Default for Perf {
 }
 
 impl Perf {
+    /// A mods' frame back from their thread: how long it ran there, how long the main thread waited for it.
+    pub fn mods(&mut self, ran: Duration, waited: Duration) {
+        self.mods_ran += ran;
+        self.mods_waited += waited;
+        if waited.as_secs_f32() >= 0.0005 {
+            note(|| format!("waited {:.1} ms for the mods' frame", waited.as_secs_f32() * 1000.0));
+        }
+    }
+
     /// One redraw: its span end times from `start`; the CPU time excludes the acquire wait.
     pub fn frame(&mut self, start: Instant, marks: [Instant; SPANS.len()]) {
         let mut prev = start;
@@ -156,11 +175,13 @@ impl Perf {
             self.worst_ms = self.worst.as_secs_f32() * 1000.0;
             self.span_ms = self.spans.map(|d| d.as_secs_f32() * 1000.0 / n);
             self.upload_kb = self.written as f32 / 1024.0 / n;
+            self.mods_ms = self.mods_ran.as_secs_f32() * 1000.0 / n;
+            self.mods_wait_ms = self.mods_waited.as_secs_f32() * 1000.0 / n;
             if self.log {
                 let spans: Vec<String> = SPANS.iter().zip(self.span_ms).map(|(s, v)| format!("{s} {v:.2}")).collect();
                 let c = self.counts;
                 log::warn!(
-                    "perf: {:.1} fps ({}), cpu {:.2} ms (worst {:.2}), worst gap {:.1} ms, spikes {}; {}; entities {} actors {} posed {} drawn {} zone draws {} ui verts {}, upload {:.0} KB/frame",
+                    "perf: {:.1} fps ({}), cpu {:.2} ms (worst {:.2}), worst gap {:.1} ms, spikes {}; {}; mods thread {:.2} ms (waited {:.2}); entities {} actors {} posed {} drawn {} zone draws {} ui verts {}, upload {:.0} KB/frame",
                     self.fps,
                     self.limit,
                     self.cpu_ms,
@@ -168,6 +189,8 @@ impl Perf {
                     self.worst_gap.as_secs_f32() * 1000.0,
                     self.spikes,
                     spans.join(", "),
+                    self.mods_ms,
+                    self.mods_wait_ms,
                     c.entities,
                     c.actors,
                     c.posed,
@@ -185,6 +208,8 @@ impl Perf {
             self.spans = [Duration::ZERO; SPANS.len()];
             self.spikes = 0;
             self.worst_gap = Duration::ZERO;
+            self.mods_ran = Duration::ZERO;
+            self.mods_waited = Duration::ZERO;
         }
     }
 
@@ -208,6 +233,7 @@ impl Perf {
                 self.fps, self.limit, self.cpu_ms, self.worst_ms
             ),
             spans.join("  "),
+            format!("mods thread {:.2} ms/frame (waited {:.2})", self.mods_ms, self.mods_wait_ms),
             format!(
                 "entities {}  actors {} (posed {}, drawn {})  zone draws {}  ui vertices {}",
                 c.entities, c.actors, c.posed, c.drawn, c.zone_draws, c.ui_vertices
