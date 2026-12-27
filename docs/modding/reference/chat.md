@@ -107,7 +107,7 @@ The chat line the player types in: whether it is open, and what is typed in it s
 | `open` | `boolean` | Whether the chat line is open. |
 | `text` | `string` | Its text; `""` when it is closed. |
 
-**Errors** "game state is not available here (in the lobby, or outside the mod phase)" in the lobby or a chat filter.
+**Errors** "game state is not available here (in the lobby, or outside the mod phase)" in the lobby.
 
 **Example**
 

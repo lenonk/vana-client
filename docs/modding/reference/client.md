@@ -117,7 +117,7 @@ whether your mod, another mod or nobody set it.
 `clear_colour` and `ambient` it is a table `{r, g, b}` (0..255) while one is set, else `false`.
 
 **Errors** `no option "<name>" (<every switch name>)` for an unknown name; `game state is not available here ...` in
-the lobby or inside a chat filter.
+the lobby.
 
 **Example**
 

@@ -298,7 +298,7 @@ battle, 5 mounted, 6 K.O., 7 and 8 set by events. 0 is an unset slot. The game p
 
 **Returns** `integer[]`: eight track ids.
 
-**Errors** "game state is not available here" in the lobby or a chat filter.
+**Errors** "game state is not available here" in the lobby.
 
 **Example**
 

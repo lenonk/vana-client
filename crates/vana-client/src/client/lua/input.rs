@@ -337,6 +337,8 @@ pub(super) struct State {
     /// and menu slots (client/gamepad.rs Frame::mapped, slots).
     pad: u32,
     pad_taken: u32,
+    /// Buttons pressed whose filters have not answered yet (lua/pipe.rs): held from the game until they do.
+    pad_wait: u32,
     pad_axes: [f32; 6],
     pad_on: bool,
     pad_mapped: [f32; 4],
@@ -381,16 +383,31 @@ pub(in crate::client) fn set_over_ui(w: &mut World, over: bool) {
     w.lua.set_over_ui(over);
 }
 
-/// A window event before egui and the game see it: true when a mod took it (a filter with input.capture, or a bind).
-pub(in crate::client) fn window_event(w: &mut World, event: &WindowEvent) -> bool {
+/// What became of a window event the mods saw.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(in crate::client) enum Seen {
+    Pass,
+    /// A mod took it (a filter with input.capture, or a bind).
+    Taken,
+    /// It waits for the mods' filters (one paused, or ones before it did): the app holds it and gets the verdict, in
+    /// order, from `ready`.
+    Held,
+}
+
+fn seen(took: bool) -> Seen {
+    if took { Seen::Taken } else { Seen::Pass }
+}
+
+/// A window event before egui and the game see it.
+pub(in crate::client) fn window_event(w: &mut World, event: &WindowEvent) -> Seen {
     if !w.lua.started {
-        return false;
+        return Seen::Pass;
     }
     let st = w.lua.input.clone();
     match event {
         WindowEvent::ModifiersChanged(m) => {
             st.borrow_mut().mods = m.state();
-            false
+            quick(w, false)
         }
         WindowEvent::Focused(false) => {
             let mut s = st.borrow_mut();
@@ -398,28 +415,39 @@ pub(in crate::client) fn window_event(w: &mut World, event: &WindowEvent) -> boo
             s.buttons = [false; 3];
             s.taken_keys.clear();
             s.taken_buttons.clear();
-            false
+            drop(s);
+            quick(w, false)
         }
         WindowEvent::KeyboardInput { event: k, .. } => {
-            let PhysicalKey::Code(code) = k.physical_key else { return false };
-            key_edge(w, code, k.state == ElementState::Pressed, k.repeat, None)
+            let PhysicalKey::Code(code) = k.physical_key else { return quick(w, false) };
+            key_edge(w, code, k.state == ElementState::Pressed, k.repeat, None, false)
         }
-        WindowEvent::CursorMoved { position, .. } => moved(w, position.x, position.y),
-        WindowEvent::MouseInput { state, button, .. } => button_edge(w, *button, *state == ElementState::Pressed),
+        WindowEvent::CursorMoved { position, .. } => moved(w, position.x, position.y, false),
+        WindowEvent::MouseInput { state, button, .. } => {
+            button_edge(w, *button, *state == ElementState::Pressed, false)
+        }
         WindowEvent::MouseWheel { delta, .. } => wheel(
             w,
             match delta {
                 MouseScrollDelta::LineDelta(_, y) => *y as f64,
                 MouseScrollDelta::PixelDelta(p) => p.y / 40.0,
             },
+            false,
         ),
-        _ => false,
+        // Input the mods do not filter keeps its place behind what waits.
+        WindowEvent::Ime(_) | WindowEvent::CursorLeft { .. } | WindowEvent::CursorEntered { .. } => quick(w, false),
+        _ => Seen::Pass,
     }
+}
+
+/// The verdicts on held window events, oldest first (true: taken).
+pub(in crate::client) fn ready(w: &mut World) -> Option<bool> {
+    w.lua.input_ready.pop_front()
 }
 
 /// A test drive's wheel notches through the mods' mouse filters, as the window's wheel goes: true when one took it.
 pub(in crate::client) fn drive_wheel(w: &mut World, notches: f32) -> bool {
-    w.lua.started && wheel(w, notches as f64)
+    w.lua.started && wheel(w, notches as f64, true) == Seen::Taken
 }
 
 /// A test drive's egui events through the mods, as the window's go: the ones no mod took. `ppp` is egui's pixels per
@@ -437,18 +465,18 @@ pub(in crate::client) fn drive_events(w: &mut World, events: Vec<egui::Event>, p
                 m.set(ModifiersState::CONTROL, modifiers.ctrl);
                 m.set(ModifiersState::ALT, modifiers.alt);
                 m.set(ModifiersState::SHIFT, modifiers.shift);
-                code.is_some_and(|c| key_edge(w, c, *pressed, *repeat, Some(m)))
+                code.is_some_and(|c| key_edge(w, c, *pressed, *repeat, Some(m), true) == Seen::Taken)
             }
-            egui::Event::PointerMoved(p) => moved(w, p.x as f64 * ppp, p.y as f64 * ppp),
+            egui::Event::PointerMoved(p) => moved(w, p.x as f64 * ppp, p.y as f64 * ppp, true) == Seen::Taken,
             egui::Event::PointerButton { button, pressed, .. } => {
                 let b = match button {
                     egui::PointerButton::Secondary => MouseButton::Right,
                     egui::PointerButton::Middle => MouseButton::Middle,
                     _ => MouseButton::Left,
                 };
-                button_edge(w, b, *pressed)
+                button_edge(w, b, *pressed, true) == Seen::Taken
             }
-            egui::Event::MouseWheel { delta, .. } => wheel(w, delta.y as f64),
+            egui::Event::MouseWheel { delta, .. } => wheel(w, delta.y as f64, true) == Seen::Taken,
             _ => false,
         };
         if !took {
@@ -459,8 +487,8 @@ pub(in crate::client) fn drive_events(w: &mut World, events: Vec<egui::Event>, p
 }
 
 /// A key going down, repeating or up: the mods' filters, then their binds. `mods` overrides the window's modifiers
-/// (a drive's events carry theirs).
-fn key_edge(w: &mut World, code: K, down: bool, repeat: bool, mods: Option<ModifiersState>) -> bool {
+/// (a drive's events carry theirs); `sync`: a drive's, answered at once.
+fn key_edge(w: &mut World, code: K, down: bool, repeat: bool, mods: Option<ModifiersState>, sync: bool) -> Seen {
     let st = w.lua.input.clone();
     let taken = {
         let mut s = st.borrow_mut();
@@ -475,26 +503,20 @@ fn key_edge(w: &mut World, code: K, down: bool, repeat: bool, mods: Option<Modif
         if down { repeat && s.taken_keys.contains(&code) } else { s.taken_keys.remove(&code) }
     };
     if taken && down {
-        return true;
+        return if sync { Seen::Taken } else { quick(w, true) };
     }
-    let Some(name) = name_of(code) else { return taken };
+    let Some(name) = name_of(code) else { return if sync { seen(taken) } else { quick(w, taken) } };
     let mods = mods.unwrap_or(st.borrow().mods);
     let typing = super::super::text_field_open(w);
     let e = serde_json::json!({"key": name, "down": down, "repeated": repeat, "ctrl": mods.control_key(), "alt": mods.alt_key(), "shift": mods.shift_key(), "typing": typing});
-    let mut took = filter(w, false, e) || taken;
-    if !repeat && bind(w, code, mods, down, typing) {
-        took = true;
-    }
-    if took && down {
-        st.borrow_mut().taken_keys.insert(code);
-    }
-    took
+    through(w, Filters::Key, e, false, Post::Key { code, down, repeat, mods, typing, taken }, sync)
 }
 
-fn moved(w: &mut World, x: f64, y: f64) -> bool {
+fn moved(w: &mut World, x: f64, y: f64, sync: bool) -> Seen {
     w.lua.input.borrow_mut().cursor = (x, y);
     hud_drag(&mut w.lua, x, y);
-    filter(w, true, serde_json::json!({"kind": "move", "x": x.round() as i64, "y": y.round() as i64}))
+    let e = serde_json::json!({"kind": "move", "x": x.round() as i64, "y": y.round() as i64});
+    through(w, Filters::Mouse, e, false, Post::Plain, sync)
 }
 
 /// A HUD element's event: kind, button, window pixels, and the drag's offset from where it went down.
@@ -574,15 +596,14 @@ pub(super) fn hud_release(host: &mut super::Host, button: MouseButton) {
     }
 }
 
-fn button_edge(w: &mut World, button: MouseButton, down: bool) -> bool {
+fn button_edge(w: &mut World, button: MouseButton, down: bool, sync: bool) -> Seen {
     let st = w.lua.input.clone();
     // A press on a HUD element with a handler is its (and its release): a click, or a drag once it moves.
     if down && hud_press(&mut w.lua, button) {
         let (x, y) = st.borrow().cursor;
         // The filters still see the press, already taken, as they see its release.
         let e = serde_json::json!({"kind": "down", "button": button_name(button), "x": x.round() as i64, "y": y.round() as i64});
-        filter_from(w, true, e, true);
-        return true;
+        return through(w, Filters::Mouse, e, true, Post::Is(true), sync);
     }
     if !down {
         hud_release(&mut w.lua, button);
@@ -597,31 +618,176 @@ fn button_edge(w: &mut World, button: MouseButton, down: bool) -> bool {
             !down && s.taken_buttons.iter().position(|b| *b == button).map(|k| s.taken_buttons.remove(k)).is_some();
         (taken, s.cursor)
     };
-    let took = filter(
-        w,
-        true,
-        serde_json::json!({"kind": if down { "down" } else { "up" }, "button": button_name(button), "x": x.round() as i64, "y": y.round() as i64}),
-    ) || taken;
-    if took && down {
-        st.borrow_mut().taken_buttons.push(button);
-    }
-    took
+    let e = serde_json::json!({"kind": if down { "down" } else { "up" }, "button": button_name(button), "x": x.round() as i64, "y": y.round() as i64});
+    through(w, Filters::Mouse, e, false, Post::Button { button, down, taken }, sync)
 }
 
-fn wheel(w: &mut World, d: f64) -> bool {
+fn wheel(w: &mut World, d: f64, sync: bool) -> Seen {
     let (x, y) = w.lua.input.borrow().cursor;
-    filter(w, true, serde_json::json!({"kind": "wheel", "delta": d, "x": x.round() as i64, "y": y.round() as i64}))
+    let e = serde_json::json!({"kind": "wheel", "delta": d, "x": x.round() as i64, "y": y.round() as i64});
+    through(w, Filters::Mouse, e, false, Post::Plain, sync)
 }
 
-/// Every running mod's key (or mouse) filters, in load order: a blocked event still reaches later ones (blocked =
-/// true). True when one with input.capture returned true.
-fn filter(w: &mut World, mouse: bool, e: serde_json::Value) -> bool {
-    filter_from(w, mouse, e, false)
+/// What an event's verdict does once its filters have answered.
+pub(super) enum Post {
+    /// Its verdict is this (no filter decides it).
+    Is(bool),
+    /// Taken when a filter took it.
+    Plain,
+    /// A key: its binds after the filters, and a press taken keeps its release and repeats.
+    Key { code: K, down: bool, repeat: bool, mods: ModifiersState, typing: bool, taken: bool },
+    /// A mouse button: a press taken keeps its release.
+    Button { button: MouseButton, down: bool, taken: bool },
+    /// A game controller button (its bit): a press taken is the mod's until it comes up.
+    Pad { bit: u32, down: bool },
 }
 
-/// As `filter`, the event already taken (`blocked` from the first filter on) when `taken`.
-fn filter_from(w: &mut World, mouse: bool, e: serde_json::Value, taken: bool) -> bool {
-    filter_list(w, if mouse { Filters::Mouse } else { Filters::Key }, e, taken)
+/// An event waiting for the mods' filters.
+pub(in crate::client) struct HeldInput {
+    pipe: super::pipe::Pipe,
+    item: Option<InputItem>,
+    post: Post,
+}
+
+impl HeldInput {
+    /// Given up before its filters answered.
+    pub(super) fn abandon(self, vms: &[super::vm::Vm]) {
+        self.pipe.abandon(vms);
+    }
+}
+
+/// An event through one kind of the mods' filters: a blocked one still reaches later ones (blocked = true), and one
+/// with input.capture that returns true takes it.
+struct InputItem {
+    e: serde_json::Value,
+    blocked: bool,
+    kind: Filters,
+}
+
+impl super::pipe::Item for InputItem {
+    fn next(&mut self, vm: &super::vm::Vm, k: usize) -> Option<Option<(Function, mlua::MultiValue)>> {
+        let f = {
+            let st = vm.st.borrow();
+            let key = &filters_of(&st, self.kind).get(k)?.1;
+            vm.lua.registry_value::<Function>(key).ok()
+        };
+        self.e["blocked"] = self.blocked.into();
+        let t = super::api::to_lua(&vm.lua, &self.e).unwrap_or(Value::Nil);
+        Some(f.and_then(|f| mlua::IntoLuaMulti::into_lua_multi(t, &vm.lua).ok().map(|a| (f, a))))
+    }
+
+    fn took(&mut self, vm: &super::vm::Vm, r: mlua::MultiValue) -> bool {
+        if matches!(r.front(), Some(Value::Boolean(true))) {
+            if vm.st.borrow().granted.iter().any(|g| g == "input.capture") {
+                self.blocked = true;
+            } else {
+                vm.error(&mlua::Error::runtime("taking a key, the mouse or a pad button needs input.capture"));
+            }
+        }
+        true
+    }
+
+    fn input(&self) -> bool {
+        true
+    }
+}
+
+/// An event with nothing to filter: its verdict now, or in line behind what waits.
+fn quick(w: &mut World, took: bool) -> Seen {
+    if w.lua.input_q.is_empty() {
+        return seen(took);
+    }
+    w.lua.input_q.push_back(HeldInput { pipe: Default::default(), item: None, post: Post::Is(took) });
+    Seen::Held
+}
+
+/// An event through every running mod's filters of its kind, from `blocked`: its verdict now when they answer at once
+/// (and nothing waits before it), else it waits (lua/pipe.rs). `sync`: answered at once, never paused (a drive's).
+fn through(w: &mut World, kind: Filters, e: serde_json::Value, blocked: bool, post: Post, sync: bool) -> Seen {
+    if sync {
+        let blocked = filter_list(w, kind, e, blocked);
+        return seen(finish(w, post, blocked));
+    }
+    let queued = !w.lua.input_q.is_empty();
+    if !queued && w.lua.vms.iter().all(|v| filters_of(&v.st.borrow(), kind).is_empty()) {
+        return seen(finish(w, post, blocked));
+    }
+    let mut item = InputItem { e, blocked, kind };
+    let mut pipe = super::pipe::Pipe::default();
+    if !queued {
+        let host = super::Host::park(&mut w.lua);
+        let done = pipe.run(&mut item, &host.vms, Some(&*w));
+        w.lua = host;
+        if done {
+            return seen(finish(w, post, item.blocked));
+        }
+    }
+    w.lua.input_q.push_back(HeldInput { pipe, item: Some(item), post });
+    Seen::Held
+}
+
+/// An event's verdict once its filters have answered: taken or not.
+fn finish(w: &mut World, post: Post, blocked: bool) -> bool {
+    let st = w.lua.input.clone();
+    match post {
+        Post::Is(v) => v,
+        Post::Plain => blocked,
+        Post::Key { code, down, repeat, mods, typing, taken } => {
+            let mut took = blocked || taken;
+            if !repeat && bind(w, code, mods, down, typing) {
+                took = true;
+            }
+            if took && down {
+                st.borrow_mut().taken_keys.insert(code);
+            }
+            took
+        }
+        Post::Button { button, down, taken } => {
+            let took = blocked || taken;
+            if took && down {
+                st.borrow_mut().taken_buttons.push(button);
+            }
+            took
+        }
+        Post::Pad { bit, down } => {
+            let mut s = st.borrow_mut();
+            s.pad_wait &= !bit;
+            if down && blocked {
+                s.pad_taken |= bit;
+            }
+            if !down {
+                s.pad_taken &= !bit;
+            }
+            blocked
+        }
+    }
+}
+
+/// The held events whose filters have answered, in order (the host parked): each with its verdict so far.
+pub(super) fn flush_input(host: &mut super::Host, w: &World) -> Vec<(Post, bool)> {
+    let mut out = Vec::new();
+    while let Some(h) = host.input_q.front_mut() {
+        if let Some(item) = h.item.as_mut()
+            && !h.pipe.run(item, &host.vms, Some(w))
+        {
+            break;
+        }
+        let Some(h) = host.input_q.pop_front() else { break };
+        let blocked = h.item.map_or(false, |i| i.blocked);
+        out.push((h.post, blocked));
+    }
+    out
+}
+
+/// Their verdicts: binds, taken keys and buttons, and the answers the app waits for (not the pad's: it reads them).
+pub(super) fn finish_input(w: &mut World, done: Vec<(Post, bool)>) {
+    for (post, blocked) in done {
+        let pad = matches!(post, Post::Pad { .. });
+        let took = finish(w, post, blocked);
+        if !pad {
+            w.lua.input_ready.push_back(took);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -689,11 +855,11 @@ pub(in crate::client) fn pad_filter(
 ) -> super::super::gamepad::Taken {
     let st = w.lua.input.clone();
     let now = buttons.iter().filter(|&&b| (b as usize) < PAD_BUTTONS.len()).fold(0u32, |m, &b| m | 1 << b);
-    let (prev, mut taken) = {
+    let prev = {
         let mut s = st.borrow_mut();
         let prev = s.pad;
         (s.pad, s.pad_axes, s.pad_on) = (now, axes, on);
-        (prev, s.pad_taken)
+        prev
     };
     let changed = now ^ prev;
     if changed != 0 && w.lua.started {
@@ -704,18 +870,19 @@ pub(in crate::client) fn pad_filter(
             }
             let down = now & bit != 0;
             let e = serde_json::json!({"button": name, "down": down});
-            let was = taken & bit != 0;
-            let took = filter_list(w, Filters::Pad, e, was && !down);
-            if down && took {
-                taken |= bit;
-            }
-            if !down {
-                taken &= !bit;
+            let was = st.borrow().pad_taken & bit != 0;
+            // A press whose filters cannot answer now is held from the game until they do.
+            if through(w, Filters::Pad, e, was && !down, Post::Pad { bit, down }, false) == Seen::Held && down {
+                st.borrow_mut().pad_wait |= bit;
             }
         }
     }
-    taken &= now;
-    st.borrow_mut().pad_taken = taken;
+    let taken = {
+        let mut s = st.borrow_mut();
+        s.pad_taken &= now;
+        s.pad_wait &= now;
+        s.pad_taken | s.pad_wait
+    };
     let mut sticks = [false; 2];
     if on {
         for vm in w.lua.vms.iter().filter(|v| v.suspended.is_none()) {
