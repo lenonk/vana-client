@@ -1939,6 +1939,76 @@ pub(super) fn entity(lua: &Lua, w: &World, id: u32, e: &super::super::Entity) ->
     entity_in(lua, w, id, e, &w.party.slots())
 }
 
+/// The entity tables' field names as Lua strings, made once per state: a set with a `&str` key makes the string
+/// again each time (game.entities builds 40 fields for every entity, every frame for the minimap).
+macro_rules! entity_keys {
+    ($($f:ident),* $(,)?) => {
+        struct EntityKeys {
+            $($f: mlua::LuaString,)*
+        }
+
+        impl EntityKeys {
+            fn new(lua: &Lua) -> mlua::Result<Self> {
+                Ok(Self { $($f: lua.create_string(stringify!($f))?,)* })
+            }
+        }
+    };
+}
+
+entity_keys!(
+    id,
+    index,
+    name,
+    kind,
+    pos,
+    x,
+    y,
+    z,
+    heading,
+    distance,
+    hpp,
+    gauge,
+    status,
+    speed,
+    claim,
+    targetable,
+    master,
+    trust,
+    radar,
+    hidden,
+    race,
+    model,
+    height,
+    bones,
+    walks,
+    look,
+    face,
+    head,
+    body,
+    hands,
+    legs,
+    feet,
+    main,
+    sub,
+    range,
+    in_party,
+    in_alliance,
+    hitbox,
+    target_index,
+    target_id,
+    mpp,
+    tp,
+    pet,
+    pet_target,
+);
+
+fn entity_keys(lua: &Lua) -> mlua::Result<mlua::AppDataRef<'_, EntityKeys>> {
+    if lua.app_data_ref::<EntityKeys>().is_none() {
+        lua.set_app_data(EntityKeys::new(lua)?);
+    }
+    lua.app_data_ref::<EntityKeys>().ok_or_else(|| mlua::Error::runtime("entity keys"))
+}
+
 /// `entity` with the party's slots worked out once (game.entities: not again for every entity).
 fn entity_in(
     lua: &Lua,
@@ -1947,75 +2017,76 @@ fn entity_in(
     e: &super::super::Entity,
     slots: &super::super::party::Slots,
 ) -> mlua::Result<Table> {
-    let t = lua.create_table()?;
-    t.set("id", id)?;
-    t.set("index", e.index)?;
-    t.set("name", e.name.as_str())?;
-    t.set("kind", kind_name(e))?;
-    let pos = lua.create_table()?;
-    pos.set("x", e.pos.x)?;
-    pos.set("y", e.pos.y)?;
-    pos.set("z", e.pos.z)?;
-    t.set("pos", pos)?;
-    t.set("heading", e.yaw)?;
-    t.set("distance", e.pos.distance(w.pos))?;
-    t.set("hpp", e.hpp)?;
+    let k = entity_keys(lua)?;
+    let t = lua.create_table_with_capacity(0, 40)?;
+    t.raw_set(&k.id, id)?;
+    t.raw_set(&k.index, e.index)?;
+    t.raw_set(&k.name, e.name.as_str())?;
+    t.raw_set(&k.kind, kind_name(e))?;
+    let pos = lua.create_table_with_capacity(0, 3)?;
+    pos.raw_set(&k.x, e.pos.x)?;
+    pos.raw_set(&k.y, e.pos.y)?;
+    pos.raw_set(&k.z, e.pos.z)?;
+    t.raw_set(&k.pos, pos)?;
+    t.raw_set(&k.heading, e.yaw)?;
+    t.raw_set(&k.distance, e.pos.distance(w.pos))?;
+    t.raw_set(&k.hpp, e.hpp)?;
     // It has an HP gauge (the target window shows one).
-    t.set("gauge", !e.no_gauge)?;
-    t.set("status", e.motion.status)?;
-    t.set("speed", f32::from(e.motion.speed) / 10.0)?;
-    t.set("claim", e.claim)?;
-    t.set("targetable", e.flags & 6 == 0 && !e.untargetable && !e.target_off)?;
-    t.set("master", e.master)?;
+    t.raw_set(&k.gauge, !e.no_gauge)?;
+    t.raw_set(&k.status, e.motion.status)?;
+    t.raw_set(&k.speed, f32::from(e.motion.speed) / 10.0)?;
+    t.raw_set(&k.claim, e.claim)?;
+    t.raw_set(&k.targetable, e.flags & 6 == 0 && !e.untargetable && !e.target_off)?;
+    t.raw_set(&k.master, e.master)?;
     // A trust (the server marks it so).
-    t.set("trust", e.marks.trust)?;
+    t.raw_set(&k.trust, e.marks.trust)?;
     // The compass radar's colour for it (0xRRGGBB, monsters included), while the radar shows it.
     if id != w.my_id && super::super::radar::shown(e) {
         let bits = super::super::radar::kind_bits(w, id, e);
-        t.set("radar", super::super::radar::colour(bits, e.monstrosity, e.motion.status, true))?;
+        t.raw_set(&k.radar, super::super::radar::colour(bits, e.monstrosity, e.motion.status, true))?;
     }
     // Not drawn: hidden or asleep by the server, the event's filter, /hidetrust.
-    t.set("hidden", super::super::event::hides(w, id))?;
-    t.set("race", e.race.or(e.appearance.map(|l| l.race)))?;
-    t.set("model", e.model)?;
-    t.set("height", model_height(w, id))?;
+    t.raw_set(&k.hidden, super::super::event::hides(w, id))?;
+    t.raw_set(&k.race, e.race.or(e.appearance.map(|l| l.race)))?;
+    t.raw_set(&k.model, e.model)?;
+    t.raw_set(&k.height, model_height(w, id))?;
     // The model's skeleton bones: a handful for an object (a casket's box and lid), dozens for a creature; 0 for none.
-    t.set("bones", w.actors.get(&id).and_then(|a| a.character.as_ref()).map_or(0, |c| c.skeleton.bones.len()))?;
-    t.set("walks", w.actors.get(&id).and_then(|a| a.character.as_ref()).is_some_and(|c| walks(c)))?;
+    t.raw_set(&k.bones, w.actors.get(&id).and_then(|a| a.character.as_ref()).map_or(0, |c| c.skeleton.bones.len()))?;
+    t.raw_set(&k.walks, w.actors.get(&id).and_then(|a| a.character.as_ref()).is_some_and(|c| walks(c)))?;
     if let Some(l) = e.appearance {
-        let look = lua.create_table()?;
-        for (k, v) in [
-            ("face", l.face),
-            ("head", l.head),
-            ("body", l.body),
-            ("hands", l.hands),
-            ("legs", l.legs),
-            ("feet", l.feet),
-            ("main", l.main),
-            ("sub", l.sub),
-            ("range", l.range),
+        let look = lua.create_table_with_capacity(0, 9)?;
+        for (key, v) in [
+            (&k.face, l.face),
+            (&k.head, l.head),
+            (&k.body, l.body),
+            (&k.hands, l.hands),
+            (&k.legs, l.legs),
+            (&k.feet, l.feet),
+            (&k.main, l.main),
+            (&k.sub, l.sub),
+            (&k.range, l.range),
         ] {
-            look.set(k, v)?;
+            look.raw_set(key, v)?;
         }
-        t.set("look", look)?;
+        t.raw_set(&k.look, look)?;
     }
     let slot = slots.slots.iter().position(|m| m.as_ref().is_some_and(|m| m.id == id));
-    t.set("in_party", slot.is_some_and(|k| k < 6))?;
-    t.set("in_alliance", slot.is_some())?;
-    t.set("hitbox", e.hitbox)?;
+    t.raw_set(&k.in_party, slot.is_some_and(|k| k < 6))?;
+    t.raw_set(&k.in_alliance, slot.is_some())?;
+    t.raw_set(&k.hitbox, e.hitbox)?;
     // Its target: the face target (0x00D / 0x00E facetarget), and that entity's server id when known.
     if e.face != 0 {
-        t.set("target_index", e.face)?;
+        t.raw_set(&k.target_index, e.face)?;
         let tid = if e.face == w.my_index { Some(w.my_id) } else { w.entity_at(e.face).map(|(k, _)| k) };
-        t.set("target_id", tid)?;
+        t.raw_set(&k.target_id, tid)?;
     }
     // Our pet: its MP% and TP (s2c 0x068).
     if let Some(p) = w.pet_sync.filter(|p| p.index == e.index) {
-        t.set("mpp", p.mpp)?;
-        t.set("tp", p.tp)?;
-        t.set("pet", true)?;
+        t.raw_set(&k.mpp, p.mpp)?;
+        t.raw_set(&k.tp, p.tp)?;
+        t.raw_set(&k.pet, true)?;
         if p.target != 0 {
-            t.set("pet_target", p.target)?;
+            t.raw_set(&k.pet_target, p.target)?;
         }
     }
     Ok(t)
