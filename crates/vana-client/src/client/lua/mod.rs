@@ -1287,7 +1287,9 @@ fn lend_opt(vm: &Vm, w: Option<&World>, f: impl FnOnce(&Vm)) {
     if let Some(w) = w {
         vm.lua.set_app_data(api::WorldRef(w as *const World));
     }
+    worker::stage("lua", &vm.manifest.id);
     f(vm);
+    worker::stage("host after", &vm.manifest.id);
     vm.lua.remove_app_data::<api::WorldRef>();
 }
 
@@ -1390,7 +1392,9 @@ fn fire_pending_when_done(w: &mut World) {
 }
 
 pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
+    worker::stage("flush", "");
     pipe::flush(w);
+    worker::stage("pre", "");
     if !w.lua.opt_owners.is_empty() {
         release_options(w);
     }
@@ -1423,6 +1427,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         host.start(w);
     }
     // The derived change events (items only while someone listens: the bags are big).
+    worker::stage("snap", "");
     let items = host.vms.iter().any(|v| ["item_add", "item_remove", "item_change"].iter().any(|e| v.has_handler(e)));
     let snap = Snap::of(w, items);
     if let Some(prev) = &host.prev {
@@ -1440,6 +1445,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     let dt = host.last_frame.map_or(0.0, |t| now.duration_since(t).as_secs_f64());
     host.last_frame = Some(now);
     let mut out: Vec<(String, [u8; 4])> = Vec::new();
+    worker::stage("load", "");
     let bind_lines;
     {
         let w: &World = w;
@@ -1614,6 +1620,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         vm.lua.remove_app_data::<api::GuRef>();
     }
     host.gu = None;
+    worker::stage("accounting", "");
     // Accounting, failures, saves and the mods' ops.
     let mut ops = Vec::new();
     for vm in host.vms.iter_mut() {
@@ -1651,9 +1658,12 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         out.extend(notices.into_iter().map(|n| (n, ERROR)));
         ops.extend(vm_ops);
         if save_now {
+            worker::stage("save", &vm.manifest.id);
             save(vm, Some(w));
+            worker::stage("accounting", "");
         }
     }
+    worker::stage("focus", "");
     host.return_focus();
     // A window opened this phase takes the focus from every other (not from an open modal one, unless modal itself).
     let wanted: Option<(usize, String)> =
@@ -1674,6 +1684,7 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         w.chat.filtered = host.vms.iter().any(|v| v.suspended.is_none() && !v.st.borrow().chat_filters.is_empty());
         w.chat.mode_colours = w.battle.as_ref().map(|b| std::rc::Rc::new(b.code_tables(&w.game).1));
     }
+    worker::stage("upkeep", "");
     host.packet_upkeep(w);
     // `/lua settings` (classic): Extras on the mod's page, at once when its state is up, else once the app has made it
     // (it takes open_page then). The modern UI's is the Mods window.
@@ -1691,12 +1702,14 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
         super::modern::open_mods(w, id);
     }
     w.lua = host;
+    worker::stage("ops", "");
     for (line, colour) in out {
         w.chat.push_colour(line, colour);
     }
     for op in ops {
         apply(w, gu, op);
     }
+    worker::stage("after ops", "");
     for (mod_id, key) in std::mem::take(&mut w.lua.pending_deferred_when_done) {
         if let Some(serial) = w.pending_action.waiting_gen() {
             w.lua.pending_waiters.push((mod_id, key, serial));
@@ -1711,7 +1724,9 @@ pub(super) fn frame(w: &mut World, gu: Option<&super::game_ui::GameUi>) {
     }
     // What waits for the filters goes on; injected packets go through the hooks now, not with the next batch (which may
     // be seconds away).
+    worker::stage("flush end", "");
     pipe::flush(w);
+    worker::stage("packets", "");
     if !worker::deferring() {
         pipe::packets(w, 0, Vec::new(), false);
         pipe::packets(w, 0, Vec::new(), true);

@@ -37,6 +37,40 @@ thread_local! {
     static YIELD_AT: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
+thread_local! {
+    /// The mods' frame: the stage running, the mod in it, and whether the main thread's wait was noted.
+    static STAGE: std::cell::Cell<&'static str> = const { std::cell::Cell::new("start") };
+    static STAGE_MOD: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    static ASKED: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
+/// The mods' frame moves on to `next` (`id`: the mod it runs for). The first mark after the main thread asks for the
+/// world back notes the stage that held it (perf log).
+pub(super) fn stage(next: &'static str, id: &str) {
+    if !MODS_THREAD.get() {
+        return;
+    }
+    if ASKED.get().is_none() && PAUSE.load(Ordering::Relaxed) {
+        ASKED.set(Some(Instant::now()));
+        let at = STAGE.get();
+        STAGE_MOD.with_borrow(|m| super::super::perf::note(|| format!("mods asked back in {at} {m}")));
+    }
+    STAGE.set(next);
+    STAGE_MOD.with_borrow_mut(|m| {
+        m.clear();
+        m.push_str(id);
+    });
+}
+
+/// The end of the mods' frame on the thread: how long it went on after the first mark that saw the ask.
+fn stage_end() {
+    stage("end", "");
+    if let Some(t) = ASKED.take() {
+        super::super::perf::note(|| format!("mods frame ended {:.2} ms after", t.elapsed().as_secs_f32() * 1000.0));
+    }
+    STAGE.set("start");
+}
+
 fn on_main() -> bool {
     MAIN.get() && !MODS_THREAD.get()
 }
@@ -167,6 +201,7 @@ fn spawn() -> Option<(Sender<Job>, Receiver<Done>)> {
                 // Safety: lent by `Worker::lend` until `join` has this answer.
                 let (w, gu) = unsafe { (&mut *job.w, job.gu.as_ref()) };
                 super::frame(w, gu);
+                stage_end();
                 t.elapsed()
             }));
             if done.send(r).is_err() {
