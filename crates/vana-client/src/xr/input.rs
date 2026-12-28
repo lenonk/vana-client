@@ -21,6 +21,8 @@ pub struct Hand {
     pub aim: Option<xr::Posef>,
     /// Whether the aim's position is tracked, not the runtime's stand-in (orientation-only tracking).
     pub tracked: bool,
+    /// The trigger is a pinch: the simple profile, which hand tracking gives (hands on a keyboard pinch).
+    pub pinch: bool,
 }
 
 /// Both hands: left, right.
@@ -58,6 +60,9 @@ fn eye_gaze(instance: &xr::Instance, set: &xr::ActionSet) -> Result<xr::Action<x
 
 /// The PS VR2 Sense controllers' profile needs this extension (Monado's driver).
 pub const PSVR2_EXT: &[u8] = b"XR_MNDX_psvr2_interaction\0";
+
+/// The simple profile: hand tracking (a pinch is its select) or a basic controller.
+const SIMPLE: &str = "/interaction_profiles/khr/simple_controller";
 
 /// Per controller type: the profile and, per action, its paths (L / R mark one hand's).
 const PROFILES: &[(&str, &[(&str, &[&str])])] = &[
@@ -99,10 +104,7 @@ const PROFILES: &[(&str, &[(&str, &[&str])])] = &[
             ("aim", &["/input/aim/pose"]),
         ],
     ),
-    (
-        "/interaction_profiles/khr/simple_controller",
-        &[("trigger", &["/input/select/click"]), ("menu", &["/input/menu/click"]), ("aim", &["/input/aim/pose"])],
-    ),
+    (SIMPLE, &[("trigger", &["/input/select/click"]), ("menu", &["/input/menu/click"]), ("aim", &["/input/aim/pose"])]),
 ];
 
 impl Controllers {
@@ -236,6 +238,11 @@ impl Controllers {
                 })
                 .map(|l| l.pose);
             let tracked = located.is_some_and(|l| l.location_flags.contains(xr::SpaceLocationFlags::POSITION_TRACKED));
+            let profile = session
+                .current_interaction_profile(hand)
+                .ok()
+                .filter(|p| *p != xr::Path::NULL)
+                .and_then(|p| session.instance().path_to_string(p).ok());
             out[i] = Hand {
                 active: posed || stick.is_some(),
                 stick: stick.map_or([0.0; 2], |v| [v.x, v.y]),
@@ -247,12 +254,8 @@ impl Controllers {
                 menu: b(&self.menu),
                 aim,
                 tracked,
+                pinch: profile.as_deref() == Some(SIMPLE),
             };
-            let profile = session
-                .current_interaction_profile(hand)
-                .ok()
-                .filter(|p| *p != xr::Path::NULL)
-                .and_then(|p| session.instance().path_to_string(p).ok());
             if profile != self.profiles[i] {
                 log::info!("VR: {} hand: {}", ["left", "right"][i], profile.as_deref().unwrap_or("no controller"));
                 self.profiles[i] = profile;
@@ -267,5 +270,30 @@ impl Controllers {
             log::info!("VR: aims: left {}, right {}", p(located_log[0]), p(located_log[1]));
         }
         out
+    }
+}
+
+/// The hands as the pad gets them: a trigger the laser holds (pointing at the UI) is its click, and a pinch is never
+/// the pad's (it would open a macro palette, L2 / R2, that takes the arrows).
+pub fn for_pad(mut hands: State, laser: [bool; 2]) -> State {
+    for (h, taken) in hands.iter_mut().zip(laser) {
+        if taken || h.pinch {
+            h.trigger = 0.0;
+        }
+    }
+    hands
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pinch_never_reaches_the_pad() {
+        let h = |trigger, pinch| Hand { active: true, trigger, pinch, ..Default::default() };
+        let out = for_pad([h(1.0, true), h(1.0, false)], [false, false]);
+        assert_eq!(out.map(|h| h.trigger), [0.0, 1.0]);
+        // The laser on the UI takes a controller's trigger too.
+        assert_eq!(for_pad([h(1.0, false), h(0.8, false)], [true, false]).map(|h| h.trigger), [0.0, 0.8]);
     }
 }

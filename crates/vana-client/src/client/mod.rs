@@ -19308,13 +19308,7 @@ impl App {
         self.gamepad.set_window(&gfx.window);
         #[cfg(any(target_os = "linux", windows))]
         self.gamepad.set_vr(self.xr.as_ref().and_then(|x| {
-            // A trigger pointing at the UI clicks there (xr/laser.rs), never the pad's.
-            let mut hands = *x.hands();
-            for (h, taken) in hands.iter_mut().zip(x.laser_triggers()) {
-                if taken {
-                    h.trigger = 0.0;
-                }
-            }
+            let hands = crate::xr::input::for_pad(*x.hands(), x.laser_triggers());
             gamepad::vr_pad(hands.map(|h| (h.active, h.stick, h.trigger, h.squeeze, h.click, h.lower, h.upper, h.menu)))
         }));
         let pad = self.gamepad.poll(&self.cfg, gfx.window.has_focus(), ctx, dt, &mut to_mods);
