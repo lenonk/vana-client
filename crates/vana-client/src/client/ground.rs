@@ -70,7 +70,8 @@ impl Body {
 /// surface type (client/lifts.rs).
 pub type Ride<'a> = &'a dyn Fn(Vec3, Vec3) -> Option<(f32, i8)>;
 
-pub struct Ground {
+/// Static collision is shared with the route worker. Body, doors and furniture are independent snapshots.
+struct Geometry {
     tris: Vec<[Vec3; 3]>,
     normals: Vec<Vec3>,
     /// The object's y range (+0xb4 / +0xb8), tested before its triangles in the sweep.
@@ -80,8 +81,6 @@ pub struct Ground {
     cells: HashMap<(i32, i32), Vec<u32>>,
     /// The MZB's grid, which sets the sweep's face order.
     grid: Option<Grid>,
-    /// The player's body for walk_player().
-    body: Cell<Body>,
     /// Per triangle: its object is covered (+0xa4 bit 2), and its surface type (the four bit-15s).
     covers: Vec<bool>,
     /// Per triangle: its object's map sub-key (map_key_of).
@@ -97,13 +96,19 @@ pub struct Ground {
     obj_vis: Vec<u32>,
     /// Per triangle: the door whose box it is (0 none), and the doors open now (their boxes are skipped).
     doors: Vec<u32>,
-    open: std::cell::RefCell<std::collections::HashSet<u32>>,
     /// Per triangle: the camera's rays pass it (cam_ray).
     cam_pass: Vec<bool>,
     /// Per triangle: effect ground projections paint it (Collision::decal); its geometry word is 0 (the silhouette
     /// shadow's faces: the decal rule without the normal test).
     decal: Vec<bool>,
     plain: Vec<bool>,
+}
+
+#[derive(Clone)]
+pub struct Ground {
+    geometry: std::sync::Arc<Geometry>,
+    body: Cell<Body>,
+    open: std::cell::RefCell<std::collections::HashSet<u32>>,
     /// Mog House furniture boxes (FUN_1016d580): each piece's position and its 12 triangles with normals.
     furniture: Vec<(Vec3, Vec<([Vec3; 3], Vec3)>)>,
     /// The furniture meshes the camera ray tests (FUN_1016b1d0), each with its bounds; while `furcc` (config 0x99 bit 6
@@ -287,6 +292,11 @@ pub fn map_key_of(flags: u32) -> u8 {
 }
 
 impl Ground {
+    /// Identity of the underlying zone/sub-area geometry, so callers can detect ground swaps.
+    pub(crate) fn geometry_key(&self) -> usize {
+        std::sync::Arc::as_ptr(&self.geometry) as usize
+    }
+
     /// The furniture boxes of the pieces standing on the floor (FUN_1016e930: pos.y >= -0.1), and every piece's mesh
     /// triangles (world space) for the camera.
     pub fn set_furniture(&mut self, boxes: Vec<(glam::Mat4, Vec3)>, meshes: Vec<Vec<[Vec3; 3]>>) {
@@ -318,26 +328,28 @@ impl Ground {
         match scene.collision.as_ref() {
             Some(c) => Self::from_collision(c, &scene.light_keys),
             None => Self {
-                tris: Vec::new(),
-                normals: Vec::new(),
-                y_range: Vec::new(),
-                degenerate: Vec::new(),
-                cells: HashMap::new(),
-                grid: None,
+                geometry: std::sync::Arc::new(Geometry {
+                    tris: Vec::new(),
+                    normals: Vec::new(),
+                    y_range: Vec::new(),
+                    degenerate: Vec::new(),
+                    cells: HashMap::new(),
+                    grid: None,
+                    covers: Vec::new(),
+                    map_keys: Vec::new(),
+                    kinds: Vec::new(),
+                    areas: Vec::new(),
+                    objs: Vec::new(),
+                    obj_lights: Vec::new(),
+                    obj_water: Vec::new(),
+                    obj_vis: Vec::new(),
+                    doors: Vec::new(),
+                    cam_pass: Vec::new(),
+                    decal: Vec::new(),
+                    plain: Vec::new(),
+                }),
                 body: Cell::new(Body::NEW),
-                covers: Vec::new(),
-                map_keys: Vec::new(),
-                kinds: Vec::new(),
-                areas: Vec::new(),
-                objs: Vec::new(),
-                obj_lights: Vec::new(),
-                obj_water: Vec::new(),
-                obj_vis: Vec::new(),
-                doors: Vec::new(),
                 open: Default::default(),
-                cam_pass: Vec::new(),
-                decal: Vec::new(),
-                plain: Vec::new(),
                 furniture: Vec::new(),
                 furn_mesh: Vec::new(),
                 furcc: true,
@@ -392,26 +404,33 @@ impl Ground {
         let grid = Some(Grid { w: c.grid.0, h: c.grid.1, cells: c.cells.clone(), entries, bounds });
         let doors = c.object.iter().map(|&o| c.objects[o as usize].door).collect();
         Self {
-            tris,
-            normals: c.normals.clone(),
-            y_range,
-            degenerate,
-            cells,
-            grid,
+            geometry: std::sync::Arc::new(Geometry {
+                tris,
+                normals: c.normals.clone(),
+                y_range,
+                degenerate,
+                cells,
+                grid,
+                covers,
+                map_keys,
+                kinds: c.kinds.clone(),
+                areas,
+                objs: c.object.clone(),
+                obj_lights,
+                obj_water,
+                obj_vis,
+                doors,
+                cam_pass: c.cam_pass.clone(),
+                decal: c.decal.clone(),
+                plain: c
+                    .flags
+                    .iter()
+                    .zip(&c.object)
+                    .map(|(&f, &o)| f == 0 && c.objects[o as usize].door == 0)
+                    .collect(),
+            }),
             body: Cell::new(Body::NEW),
-            covers,
-            map_keys,
-            kinds: c.kinds.clone(),
-            areas,
-            objs: c.object.clone(),
-            obj_lights,
-            obj_water,
-            obj_vis,
-            doors,
             open: Default::default(),
-            cam_pass: c.cam_pass.clone(),
-            decal: c.decal.clone(),
-            plain: c.flags.iter().zip(&c.object).map(|(&f, &o)| f == 0 && c.objects[o as usize].door == 0).collect(),
             furniture: Vec::new(),
             furn_mesh: Vec::new(),
             furcc: true,
@@ -420,7 +439,7 @@ impl Ground {
 
     /// FUN_10182700's cells: the MZB cell of `c` (truncated) and its neighbours clamped to the grid; None without one.
     pub fn decal_range(&self, c: Vec3) -> Option<(usize, usize, usize, usize)> {
-        let g = self.grid.as_ref()?;
+        let g = self.geometry.grid.as_ref()?;
         let (cx, cz) = (((c.x + g.w as f32 * 2.0) * 0.25) as i32, ((c.z + g.h as f32 * 2.0) * 0.25) as i32);
         let clamp = |v: i32, n: usize| if v < 0 { 0 } else { (v as usize).min(n.saturating_sub(1)) };
         Some((clamp(cx - 1, g.w), clamp(cx + 1, g.w), clamp(cz - 1, g.h), clamp(cz + 1, g.h)))
@@ -435,8 +454,8 @@ impl Ground {
     /// at most 1501 per listing; the decal faces, or with `any` every face of geometry word 0 (no normal test). World
     /// vertices, three a triangle.
     pub fn cell_tris(&self, x: usize, z: usize, any: bool) -> Vec<Vec3> {
-        let Some(g) = self.grid.as_ref() else { return Vec::new() };
-        let flags = if any { &self.plain } else { &self.decal };
+        let Some(g) = self.geometry.grid.as_ref() else { return Vec::new() };
+        let flags = if any { &self.geometry.plain } else { &self.geometry.decal };
         let mut out = Vec::new();
         for &k in g.cells.get(z * g.w + x).map_or(&[][..], |v| &v[..]) {
             let Some(&(first, count, _)) = g.entries.get(k as usize) else { continue };
@@ -445,7 +464,7 @@ impl Ground {
                 if flags.get(t) != Some(&true) {
                     continue;
                 }
-                out.extend_from_slice(&self.tris[t]);
+                out.extend_from_slice(&self.geometry.tris[t]);
                 n += 1;
                 if n > 1500 {
                     break;
@@ -458,7 +477,9 @@ impl Ground {
     /// FUN_10182700's faces around `c`: z outer, x inner, each cell's listed runs in order (repeats kept), the
     /// eligible triangles of each, at most 1501 per listing; world vertices, three a triangle.
     pub fn decal_tris(&self, c: Vec3) -> Vec<Vec3> {
-        let (Some(g), Some((x0, x1, z0, z1))) = (self.grid.as_ref(), self.decal_range(c)) else { return Vec::new() };
+        let (Some(g), Some((x0, x1, z0, z1))) = (self.geometry.grid.as_ref(), self.decal_range(c)) else {
+            return Vec::new();
+        };
         let mut out = Vec::new();
         for z in z0..=z1 {
             for x in x0..=x1 {
@@ -466,10 +487,10 @@ impl Ground {
                     let Some(&(first, count, _)) = g.entries.get(k as usize) else { continue };
                     let mut n = 0;
                     for t in first as usize..(first + count) as usize {
-                        if self.decal.get(t) != Some(&true) {
+                        if self.geometry.decal.get(t) != Some(&true) {
                             continue;
                         }
-                        out.extend_from_slice(&self.tris[t]);
+                        out.extend_from_slice(&self.geometry.tris[t]);
                         n += 1;
                         if n > 1500 {
                             break;
@@ -501,28 +522,28 @@ impl Ground {
             .map(|(d, _)| d)
             .collect();
         let mut open = self.open.borrow_mut();
-        open.extend(self.doors.iter().copied().filter(|d| *d != 0 && !kept.contains(d)));
+        open.extend(self.geometry.doors.iter().copied().filter(|d| *d != 0 && !kept.contains(d)));
         kept.into_iter().collect()
     }
 
     /// Where floor of sub-map key `a` meets floor of key `b` (a corner of one within 0.6 of a corner of the other),
     /// clustered within 8: each meeting's centre and how many corners touch (map-borders). Also the keys present.
     pub fn key_borders(&self, a: u8, b: u8) -> (Vec<(Vec3, usize)>, Vec<(u8, usize)>) {
-        let floor = |i: usize| self.normals.get(i).is_some_and(|n| n.y.abs() > 0.6);
+        let floor = |i: usize| self.geometry.normals.get(i).is_some_and(|n| n.y.abs() > 0.6);
         let mut keys: std::collections::BTreeMap<u8, usize> = Default::default();
-        for (_, k) in self.map_keys.iter().enumerate().filter(|(i, _)| floor(*i)) {
+        for (_, k) in self.geometry.map_keys.iter().enumerate().filter(|(i, _)| floor(*i)) {
             *keys.entry(*k).or_default() += 1;
         }
         let cell = |p: Vec3| (p.x.floor() as i32, p.z.floor() as i32);
         let mut grid: HashMap<(i32, i32), Vec<Vec3>> = HashMap::new();
-        for i in (0..self.tris.len()).filter(|&i| self.map_keys[i] == b && floor(i)) {
-            for p in self.tris[i] {
+        for i in (0..self.geometry.tris.len()).filter(|&i| self.geometry.map_keys[i] == b && floor(i)) {
+            for p in self.geometry.tris[i] {
                 grid.entry(cell(p)).or_default().push(p);
             }
         }
         let mut hits: Vec<Vec3> = Vec::new();
-        for i in (0..self.tris.len()).filter(|&i| self.map_keys[i] == a && floor(i)) {
-            for p in self.tris[i] {
+        for i in (0..self.geometry.tris.len()).filter(|&i| self.geometry.map_keys[i] == a && floor(i)) {
+            for p in self.geometry.tris[i] {
                 let (cx, cz) = cell(p);
                 let near = (-1..=1).any(|dx| {
                     (-1..=1)
@@ -549,7 +570,7 @@ impl Ground {
     /// Each door's id and the centre of its box (zone-path's listing).
     pub fn door_boxes(&self) -> Vec<(u32, Vec3)> {
         let mut sum: std::collections::BTreeMap<u32, (Vec3, f32)> = Default::default();
-        for (d, t) in self.doors.iter().zip(&self.tris).filter(|(d, _)| **d != 0) {
+        for (d, t) in self.geometry.doors.iter().zip(&self.geometry.tris).filter(|(d, _)| **d != 0) {
             let e = sum.entry(*d).or_insert((Vec3::ZERO, 0.0));
             e.0 += t[0] + t[1] + t[2];
             e.1 += 3.0;
@@ -570,15 +591,15 @@ impl Ground {
         let mut out = Vec::new();
         for cx in lo.0..=hi.0 {
             for cz in lo.1..=hi.1 {
-                for &i in self.cells.get(&(cx, cz)).into_iter().flatten() {
+                for &i in self.geometry.cells.get(&(cx, cz)).into_iter().flatten() {
                     let i = i as usize;
-                    let t = self.tris[i];
+                    let t = self.geometry.tris[i];
                     if self.live(i)
-                        && !self.degenerate[i]
+                        && !self.geometry.degenerate[i]
                         && seen.insert(i)
                         && t.iter().any(|v| (v.x - x).powi(2) + (v.z - z).powi(2) <= r * r)
                     {
-                        out.push((t, self.normals[i], self.kinds[i]));
+                        out.push((t, self.geometry.normals[i], self.geometry.kinds[i]));
                     }
                 }
             }
@@ -588,26 +609,31 @@ impl Ground {
 
     /// Every live triangle (mods: game.collision_mesh).
     pub fn all_tris(&self) -> impl Iterator<Item = &[Vec3; 3]> + '_ {
-        self.tris.iter().enumerate().filter(|&(i, _)| self.live(i) && !self.degenerate[i]).map(|(_, t)| t)
+        self.geometry
+            .tris
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| self.live(i) && !self.geometry.degenerate[i])
+            .map(|(_, t)| t)
     }
 
     /// Triangle `i` counts: not the box of an open door.
     fn live(&self, i: usize) -> bool {
-        match self.doors.get(i) {
+        match self.geometry.doors.get(i) {
             Some(&d) if d != 0 => !self.open.borrow().contains(&d),
             _ => true,
         }
     }
 
     pub fn is_empty(&self) -> bool {
-        self.tris.is_empty()
+        self.geometry.tris.is_empty()
     }
 
     /// The normal of the floor face under feet at `p` (as `surface` finds it), turned to +y (into the floor;
     /// -vt+0x210 *(inf: the sign, from flat ground giving FUN_100d3750 the identity)*).
     pub fn floor_normal(&self, p: Vec3) -> Option<Vec3> {
         let (_, i) = self.floor_face(p)?;
-        let n = *self.normals.get(i)?;
+        let n = *self.geometry.normals.get(i)?;
         Some(if n.y < 0.0 { -n } else { n })
     }
 
@@ -619,8 +645,8 @@ impl Ground {
     /// The point lights of the floor under `p` (ground info +0x20..+0x23, FUN_1017aba0).
     pub fn lights(&self, p: Vec3) -> [u8; 4] {
         self.floor_face(p)
-            .and_then(|(_, i)| self.objs.get(i))
-            .and_then(|&o| self.obj_lights.get(o as usize))
+            .and_then(|(_, i)| self.geometry.objs.get(i))
+            .and_then(|&o| self.geometry.obj_lights.get(o as usize))
             .copied()
             .unwrap_or([0; 4])
     }
@@ -628,25 +654,27 @@ impl Ground {
     /// The area 4cc of the floor under `p` (FUN_100a3560: the ground info +0x34), None without a floor.
     pub fn area(&self, p: Vec3) -> Option<u32> {
         let (_, i) = self.floor_face(p)?;
-        self.areas.get(i).copied()
+        self.geometry.areas.get(i).copied()
     }
 
     /// The wade height under `p` (FUN_100d4bc0: the floor's type 9 and its object's water, actor +0x174 / +0x178);
     /// None off a type-9 floor (the face `surface` takes).
     pub fn wade(&self, p: Vec3) -> Option<f32> {
         let (h, i) = self.floor_face(p)?;
-        (h - p.y <= 0.4 && self.kinds.get(i) == Some(&9))
-            .then(|| self.objs.get(i).and_then(|&o| self.obj_water.get(o as usize)).copied().unwrap_or(0.0))
+        (h - p.y <= 0.4 && self.geometry.kinds.get(i) == Some(&9)).then(|| {
+            self.geometry.objs.get(i).and_then(|&o| self.geometry.obj_water.get(o as usize)).copied().unwrap_or(0.0)
+        })
     }
 
     /// The floor under feet at `p` (FUN_10162120): its surface type (0 when the face is more than 0.4 below the
     /// feet, FUN_10162470) and whether its object is covered (actor+0x17c).
     pub fn surface(&self, p: Vec3) -> (u8, bool) {
         match self.floor_face(p) {
-            Some((h, i)) if h - p.y <= 0.4 => {
-                (self.kinds.get(i).copied().unwrap_or(0), self.covers.get(i).copied().unwrap_or(false))
-            }
-            Some((_, i)) => (0, self.covers.get(i).copied().unwrap_or(false)),
+            Some((h, i)) if h - p.y <= 0.4 => (
+                self.geometry.kinds.get(i).copied().unwrap_or(0),
+                self.geometry.covers.get(i).copied().unwrap_or(false),
+            ),
+            Some((_, i)) => (0, self.geometry.covers.get(i).copied().unwrap_or(false)),
             None => (0, false),
         }
     }
@@ -657,7 +685,7 @@ impl Ground {
         let hits = || self.hits(eye.x, eye.z);
         let down = hits().filter(|h| h.0 >= eye.y - 0.51 && h.0 <= eye.y + 100.0).min_by(|a, b| a.0.total_cmp(&b.0));
         let up = || hits().filter(|h| h.0 <= eye.y + 0.51 && h.0 >= eye.y - 15.0).max_by(|a, b| a.0.total_cmp(&b.0));
-        down.or_else(up).is_some_and(|h| self.covers.get(h.1).copied().unwrap_or(false))
+        down.or_else(up).is_some_and(|h| self.geometry.covers.get(h.1).copied().unwrap_or(false))
     }
 
     /// FUN_101813f0 / FUN_1016a2d0 for the camera lists (FUN_10179390): a ray from 0.51 above the eye 100 down, else
@@ -668,8 +696,8 @@ impl Ground {
         let down = hits().filter(|h| h.0 >= eye.y - 0.51 && h.0 <= eye.y + 100.0).min_by(|a, b| a.0.total_cmp(&b.0));
         let up = || hits().filter(|h| h.0 <= eye.y + 0.51 && h.0 >= eye.y - 15.0).max_by(|a, b| a.0.total_cmp(&b.0));
         down.or_else(up)
-            .and_then(|h| self.objs.get(h.1))
-            .and_then(|&o| self.obj_vis.get(o as usize))
+            .and_then(|h| self.geometry.objs.get(h.1))
+            .and_then(|&o| self.geometry.obj_vis.get(o as usize))
             .copied()
             .unwrap_or(0)
     }
@@ -680,11 +708,11 @@ impl Ground {
         let hits = || self.hits(p.x, p.z);
         let down = hits().filter(|h| h.0 >= p.y - 0.51 && h.0 <= p.y - 0.51 + 10.0).min_by(|a, b| a.0.total_cmp(&b.0));
         let up = || hits().filter(|h| h.0 <= p.y + 0.51 && h.0 >= p.y + 0.51 - 15.0).max_by(|a, b| a.0.total_cmp(&b.0));
-        down.or_else(up).and_then(|h| self.map_keys.get(h.1).copied()).unwrap_or(0)
+        down.or_else(up).and_then(|h| self.geometry.map_keys.get(h.1).copied()).unwrap_or(0)
     }
 
     fn near(&self, x: f32, z: f32) -> impl Iterator<Item = usize> + '_ {
-        self.cells.get(&cell(x, z)).into_iter().flatten().map(|&i| i as usize).filter(|&i| self.live(i))
+        self.geometry.cells.get(&cell(x, z)).into_iter().flatten().map(|&i| i as usize).filter(|&i| self.live(i))
     }
 
     /// Highest face at (x, z) no more than `step` above `feet_y`, i.e. y >= feet_y - step.
@@ -735,10 +763,10 @@ impl Ground {
     pub fn water_ahead(&self, pos: Vec3, forward: Vec3) -> bool {
         let start = pos - Vec3::Y;
         let p = start + forward * 4.0;
-        if self.grid.as_ref().is_some_and(|g| self.cam_piece(g, start, p).is_some()) {
+        if self.geometry.grid.as_ref().is_some_and(|g| self.cam_piece(g, start, p).is_some()) {
             return false;
         }
-        self.ray_down(p.x, p.z, p.y - 1.0, p.y + 99.0).is_some_and(|(_, i)| self.kinds.get(i) == Some(&9))
+        self.ray_down(p.x, p.z, p.y - 1.0, p.y + 99.0).is_some_and(|(_, i)| self.geometry.kinds.get(i) == Some(&9))
     }
 
     /// FUN_10162d20 as a vertical ray: the first face below `from_y` down to `to_y` (all faces, both sides).
@@ -749,7 +777,7 @@ impl Ground {
     /// Heights of the faces over (x, z), with their triangle (worked out as read: nothing is collected).
     fn hits(&self, x: f32, z: f32) -> impl Iterator<Item = (f32, usize)> + '_ {
         self.near(x, z).filter_map(move |i| {
-            let [a, b, c] = self.tris[i];
+            let [a, b, c] = self.geometry.tris[i];
             let d = (b.x - a.x) * (c.z - a.z) - (c.x - a.x) * (b.z - a.z);
             if d.abs() < 1e-8 {
                 return None;
@@ -763,7 +791,7 @@ impl Ground {
     /// FUN_10169140: the camera's segment test. A segment of 4 or more goes in 1 + trunc(len / 4) equal pieces, tested
     /// in order; the first piece with a hit gives its point.
     pub fn cam_ray(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
-        let g = self.grid.as_ref()?;
+        let g = self.geometry.grid.as_ref()?;
         let n = 1 + ((to - from).length() * 0.25) as usize;
         (0..n).find_map(|k| {
             self.cam_piece(g, from.lerp(to, k as f32 / n as f32), from.lerp(to, (k + 1) as f32 / n as f32))
@@ -797,12 +825,12 @@ impl Ground {
                     }
                     let (first, count, _) = g.entries[en as usize];
                     for i in first as usize..(first + count) as usize {
-                        let (ylo, yhi) = self.y_range[i];
-                        if self.cam_pass[i] || yhi < lo.y || ylo > hi.y || !self.live(i) {
+                        let (ylo, yhi) = self.geometry.y_range[i];
+                        if self.geometry.cam_pass[i] || yhi < lo.y || ylo > hi.y || !self.live(i) {
                             continue;
                         }
-                        let [a, b, c] = self.tris[i];
-                        let n = self.normals[i];
+                        let [a, b, c] = self.geometry.tris[i];
+                        let n = self.geometry.normals[i];
                         let d = n.dot(e - s);
                         if d == 0.0 {
                             continue;
@@ -863,7 +891,7 @@ impl Ground {
                 if !checked.insert(i) {
                     continue;
                 }
-                let [a, b, c] = self.tris[i];
+                let [a, b, c] = self.geometry.tris[i];
                 // Moller-Trumbore
                 let (e1, e2) = (b - a, c - a);
                 let h = d.cross(e2);
@@ -889,6 +917,26 @@ impl Ground {
             }
         }
         best
+    }
+
+    /// Cheap test for speculative route edges only. The full walk still checks the proposed path.
+    pub(super) fn route_probe(&self, from: Vec3, to: Vec3) -> Option<Vec3> {
+        let steps = (xz(to - from).length() / 0.9).ceil() as usize;
+        let mut pos = from;
+        for i in 1..=steps {
+            let q = from.lerp(to, i as f32 / steps as f32);
+            let y = self.settle(q.x, q.z, pos.y)?;
+            if (y - pos.y).abs() > 0.9 {
+                return None;
+            }
+            let end = q.with_y(y);
+            let (got, _) = self.sweep(pos, end);
+            if xz(got - end).length() > 0.055 {
+                return None;
+            }
+            pos = end;
+        }
+        (pos.distance(to) < 0.12).then_some(pos)
     }
 
     /// FUN_101679c0: sweeps the feet from `from` to `to`; true when a floor face was touched. Moves of 4 or more
@@ -929,14 +977,14 @@ impl Ground {
         };
         let (y_lo, y_hi) = (s.y.min(e.y) - R, s.y.max(e.y) + R);
         // FUN_101671b0: faces whose bounds in the move's frame meet the swept box, at most 0x3fc.
-        let ids = match &self.grid {
+        let ids = match &self.geometry.grid {
             Some(g) => g.faces(s),
             None => {
                 let (lo, hi) = (s.min(e) - Vec3::splat(R * 1.75), s.max(e) + Vec3::splat(R * 1.75));
                 let (c0, c1) = (cell(lo.x, lo.z), cell(hi.x, hi.z));
                 let mut ids: Vec<u32> = (c0.0..=c1.0)
                     .flat_map(|cx| (c0.1..=c1.1).map(move |cz| (cx, cz)))
-                    .flat_map(|k| self.cells.get(&k).into_iter().flatten().copied())
+                    .flat_map(|k| self.geometry.cells.get(&k).into_iter().flatten().copied())
                     .collect();
                 ids.sort_unstable();
                 ids.dedup();
@@ -949,11 +997,11 @@ impl Ground {
                 break;
             }
             let i = i as usize;
-            let (ymin, ymax) = self.y_range[i];
-            if self.degenerate[i] || ymin > y_hi || ymax < y_lo || !self.live(i) {
+            let (ymin, ymax) = self.geometry.y_range[i];
+            if self.geometry.degenerate[i] || ymin > y_hi || ymax < y_lo || !self.live(i) {
                 continue;
             }
-            let v = self.tris[i];
+            let v = self.geometry.tris[i];
             let l = v.map(local);
             let (bmin, bmax) = (l[0].min(l[1]).min(l[2]), l[0].max(l[1]).max(l[2]));
             let (mid, half) = ((bmin + bmax) * 0.5, (bmax - bmin) * 0.5);
@@ -965,7 +1013,7 @@ impl Ground {
                 && hy - mid.y > 0.0
                 && half.z + len + R - mid.z > 0.0
             {
-                let n = self.normals[i];
+                let n = self.geometry.normals[i];
                 cands.push(Cand { v, n, nz: n.dot(fz) });
             }
         }
@@ -1082,7 +1130,7 @@ impl Ground {
         // FUN_1017a5d0 mode 0: no face from 0.5 above the feet to 40 below, and the frame is undone.
         let floor = self.ray_down(pos.x, pos.z, pos.y - 0.5, pos.y + 40.0);
         if let Some((_, i)) = floor {
-            let n = self.normals[i];
+            let n = self.geometry.normals[i];
             if n.y > 0.7 || n.y < -0.7 {
                 body.normal = n;
             }
@@ -1183,26 +1231,28 @@ pub(super) mod tests {
         let grid =
             Some(Grid { w: 64, h: 64, cells: vec![vec![0]; 64 * 64], entries: vec![(0, n as u32, false)], bounds });
         Ground {
-            tris,
-            normals,
-            y_range: vec![(f32::MIN, f32::MAX); n],
-            degenerate: vec![false; n],
-            cells,
-            grid,
+            geometry: std::sync::Arc::new(Geometry {
+                tris,
+                normals,
+                y_range: vec![(f32::MIN, f32::MAX); n],
+                degenerate: vec![false; n],
+                cells,
+                grid,
+                covers: vec![false; n],
+                map_keys: vec![0; n],
+                kinds: vec![0; n],
+                areas: vec![0; n],
+                objs: vec![0; n],
+                obj_lights: vec![[0; 4]],
+                obj_water: vec![0.0],
+                obj_vis: vec![0],
+                doors: vec![0; n],
+                cam_pass: vec![false; n],
+                decal: vec![true; n],
+                plain: vec![true; n],
+            }),
             body: Cell::new(Body::NEW),
-            covers: vec![false; n],
-            map_keys: vec![0; n],
-            kinds: vec![0; n],
-            areas: vec![0; n],
-            objs: vec![0; n],
-            obj_lights: vec![[0; 4]],
-            obj_water: vec![0.0],
-            obj_vis: vec![0],
-            doors: vec![0; n],
             open: Default::default(),
-            cam_pass: vec![false; n],
-            decal: vec![true; n],
-            plain: vec![true; n],
             furniture: Vec::new(),
             furn_mesh: Vec::new(),
             furcc: true,
@@ -1217,9 +1267,9 @@ pub(super) mod tests {
     #[test]
     fn wade_on_type9() {
         let mut g = ground(&[(quad(-10.0, 10.0, -6.5, -6.5), Vec3::NEG_Y)]);
-        g.obj_water = vec![-7.0];
+        std::sync::Arc::get_mut(&mut g.geometry).unwrap().obj_water = vec![-7.0];
         assert_eq!(g.wade(Vec3::new(0.0, -6.5, 0.0)), None);
-        g.kinds = vec![9; g.kinds.len()];
+        std::sync::Arc::get_mut(&mut g.geometry).unwrap().kinds = vec![9; g.geometry.kinds.len()];
         assert_eq!(g.wade(Vec3::new(0.0, -6.5, 0.0)), Some(-7.0));
         assert_eq!(g.wade(Vec3::new(0.0, -7.0, 0.0)), None);
     }
@@ -1376,7 +1426,7 @@ pub(super) mod tests {
             let hs: Vec<String> = g
                 .hits(p.x, p.z)
                 .filter(|h| (h.0 - s.y).abs() < 12.0)
-                .map(|(h, t)| format!("{h:.2}({:.2})", g.normals[t].y))
+                .map(|(h, t)| format!("{h:.2}({:.2})", g.geometry.normals[t].y))
                 .collect();
             println!("p {:.2},{:.2}: {}", p.x, p.z, hs.join(" "));
         }

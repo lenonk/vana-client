@@ -2282,6 +2282,39 @@ pub const FUNCS: &[Func] = &[
         params: &[("key", "string", "")],
         ret: "any",
     },
+    Func {
+        ns: "nav",
+        name: "travel_speeds",
+        doc: "Current walking and mounted (chocobo) speeds in world units per second.",
+        params: &[],
+        ret: "number, number",
+    },
+    Func { ns: "nav", name: "cancel", doc: "Cancels any in-progress background route search.", params: &[], ret: "" },
+    Func {
+        ns: "nav",
+        name: "step",
+        doc: "Starts or polls the background terrain route search to one or more goal tables; points are {x, y, z, remaining}.",
+        params: &[
+            ("start", "table?", "{x, y, z}"),
+            ("goals", "table?", "array of {x, y, z, tolerance?}"),
+            ("rejoin", "boolean?", "start a new search for the shortest way back to any of the goals"),
+        ],
+        ret: "boolean, table?",
+    },
+    Func {
+        ns: "nav",
+        name: "sub_area",
+        doc: "Current sub-area id in the active zone scene, if any.",
+        params: &[],
+        ret: "integer?",
+    },
+    Func {
+        ns: "nav",
+        name: "reaches",
+        doc: "Whether a straight walking check between two {x, y, z} points succeeds on the zone ground.",
+        params: &[("a", "table", "{x, y, z}"), ("b", "table", "{x, y, z}")],
+        ret: "boolean",
+    },
 ];
 
 pub const EVENTS: &[Event] = &[

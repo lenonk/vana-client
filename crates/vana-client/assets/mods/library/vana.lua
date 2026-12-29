@@ -294,6 +294,7 @@ devices = {}
 lobby = {}
 --- The settings declared in mod.toml.
 settings = {}
+nav = {}
 
 --- Writes its arguments to the chat log (dim) and vana-client.log.
 ---@param ... any values, tab-separated
@@ -1850,6 +1851,30 @@ function lobby.play(character) end
 ---@param key string 
 ---@return any
 function settings.get(key) end
+
+--- Current walking and mounted (chocobo) speeds in world units per second.
+---@return number, number
+function nav.travel_speeds() end
+
+--- Cancels any in-progress background route search.
+function nav.cancel() end
+
+--- Starts or polls the background terrain route search to one or more goal tables; points are {x, y, z, remaining}.
+---@param start table? {x, y, z}
+---@param goals table? array of {x, y, z, tolerance?}
+---@param rejoin boolean? start a new search for the shortest way back to any of the goals
+---@return boolean, table?
+function nav.step(start, goals, rejoin) end
+
+--- Current sub-area id in the active zone scene, if any.
+---@return integer?
+function nav.sub_area() end
+
+--- Whether a straight walking check between two {x, y, z} points succeeds on the zone ground.
+---@param a table {x, y, z}
+---@param b table {x, y, z}
+---@return boolean
+function nav.reaches(a, b) end
 
 -- Events (events.on):
 --   load(): The mod's entry file has run.

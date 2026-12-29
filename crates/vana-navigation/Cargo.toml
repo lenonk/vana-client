@@ -1,0 +1,10 @@
+[package]
+name = "vana-navigation"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+
+[dependencies]
+glam = "0.34.1"
+strsim = "0.11.1"

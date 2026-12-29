@@ -39,6 +39,7 @@ actions.cast(spell, target?) -> nil
 | [game](game.md) | Your character, the zone, entities, party, bags, equipment, buffs, recasts, jobs, the clock, maps, collision. |
 | [res](res.md) | The game's fixed data: items, spells, abilities, status effects, zones, titles, key items, augments, messages, auto-translate entries, jobs, weather, game files. |
 | [text](text.md) | The game's text: Shift-JIS bytes, text without its control codes, auto-translate phrases. |
+| [nav](nav.md) | Terrain route search, ground reachability, and travel speeds. |
 
 ## Acting in the game
 

@@ -4657,12 +4657,21 @@ dependencies = [
  "toml 0.9.12+spec-1.1.0",
  "unrar",
  "ureq",
+ "vana-navigation",
  "webpki-roots",
  "wgpu",
  "windows-sys 0.61.2",
  "winit",
  "zbus",
  "zip",
+]
+
+[[package]]
+name = "vana-navigation"
+version = "0.1.0"
+dependencies = [
+ "glam",
+ "strsim",
 ]
 
 [[package]]
