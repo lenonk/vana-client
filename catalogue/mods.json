@@ -2281,6 +2281,173 @@
       "version": "1.0.3"
     },
     {
+      "authors": [
+        "LoTekkie (Sjshovan)"
+      ],
+      "commands": {
+        "gps": {
+          "forms": [
+            {
+              "args": "",
+              "help": "Open or close the map and saved pins."
+            },
+            {
+              "args": "zones",
+              "help": "Browse the walking destinations."
+            },
+            {
+              "args": "pins",
+              "help": "Browse or remove saved pins."
+            },
+            {
+              "args": "zone <name or id>",
+              "help": "Route to a zone by name or number."
+            },
+            {
+              "args": "save <name>",
+              "help": "Remember where you are standing."
+            },
+            {
+              "args": "go <name>",
+              "help": "Route to a saved pin."
+            },
+            {
+              "args": "clear",
+              "help": "End guidance without deleting pins."
+            }
+          ],
+          "help": "Open the route map or choose a walking destination."
+        }
+      },
+      "description": "Find zones, NPCs, nearby players and journal objectives. Preview a walking route and follow an arrow, ground trail or both.",
+      "files": [
+        {
+          "path": "accent.png",
+          "sha256": "f7cad6a9ef23e8679577b39b50e7b15e0befcfe5bb00423d999990f70708aad3",
+          "size": 3534,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/accent.png"
+        },
+        {
+          "path": "chocobo.png",
+          "sha256": "9d627f87edd98de389958712e591dd515e211552d15ce197658bf3fa3b06b91d",
+          "size": 3128,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/chocobo.png"
+        },
+        {
+          "path": "crystal.png",
+          "sha256": "6ca01bd0f643d0e5134f405448b4c576191a1be6c54cd4772b659a415e96d287",
+          "size": 2256,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/crystal.png"
+        },
+        {
+          "path": "estimate.lua",
+          "sha256": "348a44a2410eabaf55ecd6327b11b0d3c5137567c21483e0109f0d27c17ea031",
+          "size": 2832,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/estimate.lua"
+        },
+        {
+          "path": "guide.lua",
+          "sha256": "14fe761c6eb7b237d23a3f3028327ef7b8489a8df3a4e3686e8b5a3376a42fce",
+          "size": 16188,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/guide.lua"
+        },
+        {
+          "path": "init.lua",
+          "sha256": "bbb00de69ba96eb182482ccb906cc799dd2ff6b327240f8fe2f39be942631f9f",
+          "size": 17349,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/init.lua"
+        },
+        {
+          "path": "links.lua",
+          "sha256": "3731b0bf683c8ab27c8b59ce87c809bbb36acab85e4b44ece163662b78b30ee2",
+          "size": 12700,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/links.lua"
+        },
+        {
+          "path": "lucide-license.txt",
+          "sha256": "b495047bd93a9b06913511076f504daba17d5bbeb3e0650f3bb53a4220329c57",
+          "size": 3208,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/lucide-license.txt"
+        },
+        {
+          "path": "map.png",
+          "sha256": "52abab89fe3fba98a3ac506074ca5b51d902652d22fc60764c85cce500baa77b",
+          "size": 1504,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/map.png"
+        },
+        {
+          "path": "mod.toml",
+          "sha256": "01dbd6e2f3ce01ba67f55601f6c3555af4609eb9cee3d2b27ad09b2c9aeeab19",
+          "size": 766,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/mod.toml"
+        },
+        {
+          "path": "panel.lua",
+          "sha256": "9c4e7952ec659a09d17b23bdd5135ea64bb6dc536b80a2e4fb57c50654ae8551",
+          "size": 37392,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/panel.lua"
+        },
+        {
+          "path": "panel.png",
+          "sha256": "c4e0ad11c6f0882533dd9fdcfa3412570ae3b75a379aeb48f88402053366cc8a",
+          "size": 2686,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/panel.png"
+        },
+        {
+          "path": "pointer.lua",
+          "sha256": "a19c32b85f00d3067117f436b1d4499def09c4c07787599a62329c33f5eb5fea",
+          "size": 5399,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/pointer.lua"
+        },
+        {
+          "path": "routes.lua",
+          "sha256": "b0661017ad5dd87ea219ccbc5a85084ef74ed5b4442eafbbce656d696e90424d",
+          "size": 2770,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/routes.lua"
+        },
+        {
+          "path": "ship.png",
+          "sha256": "c337fd8c1e04d70ee87447b11d5e7a60c3f81b609f518ee394bcea5d899a84b2",
+          "size": 1704,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/ship.png"
+        },
+        {
+          "path": "transit.lua",
+          "sha256": "d1a1b0f888fcdb09ab4a72cb999636466a4e25c348cfab308300d67bb5750639",
+          "size": 8868,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/transit.lua"
+        },
+        {
+          "path": "transport-icons.txt",
+          "sha256": "506994604ef2221a43c3a48008110a3322958751d76723341330338fc016b5e8",
+          "size": 12515,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/transport-icons.txt"
+        },
+        {
+          "path": "travel_data.lua",
+          "sha256": "1601dbc99d69d2113988e7e56f776a2246c0d2fae4ce67a85fadc330ca9d48fd",
+          "size": 19240,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/travel_data.lua"
+        },
+        {
+          "path": "walk.lua",
+          "sha256": "2f9fe06941f72a3bdedf44d95f818a4d032e9e4de59ce0c3611795405cddcef2",
+          "size": 4217,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/walk.lua"
+        },
+        {
+          "path": "walk.png",
+          "sha256": "d78d3a8dccd1eb5dacb5bfaf6661ad13550177fd67714b13a6f6173ccfa5b853",
+          "size": 1634,
+          "url": "https://raw.githubusercontent.com/lenonk/vana-client/master/crates/vana-client/assets/mods/navigator/walk.png"
+        }
+      ],
+      "id": "navigator",
+      "kind": "lua",
+      "name": "Navigator",
+      "version": "0.8.5"
+    },
+    {
       "authors": [],
       "commands": {
         "errand": {

@@ -1,0 +1,16 @@
+name = "Navigator"
+version = "0.8.5"
+authors = ["LoTekkie (Sjshovan)"]
+description = "Find zones, NPCs, nearby players and journal objectives. Preview a walking route and follow an arrow, ground trail or both."
+
+[commands.gps]
+help = "Open the route map or choose a walking destination."
+forms = [
+  { args = "", help = "Open or close the map and saved pins." },
+  { args = "zones", help = "Browse the walking destinations." },
+  { args = "pins", help = "Browse or remove saved pins." },
+  { args = "zone <name or id>", help = "Route to a zone by name or number." },
+  { args = "save <name>", help = "Remember where you are standing." },
+  { args = "go <name>", help = "Route to a saved pin." },
+  { args = "clear", help = "End guidance without deleting pins." },
+]
