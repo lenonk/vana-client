@@ -34,7 +34,7 @@ fn u32_at(r: &[u8], o: usize) -> u32 {
 /// FUN_1015b190: a loaded record has its id at +0 and 0xff as its last byte.
 fn record(items: &Items, id: u16) -> Option<Vec<u8>> {
     let (_, r) = items.record(id as u32)?;
-    (r.len() == 0x1400 && u32_at(&r, 0) == id as u32 && r[0x13ff] == 0xff).then_some(r)
+    (matches!(r.len(), 0xc00 | 0x1400) && u32_at(&r, 0) == id as u32 && r.last() == Some(&0xff)).then_some(r)
 }
 
 /// FUN_1015be00: field 0 is the name, the `n` descriptions follow the language's extra fields (ja 1, en 4, de 8, fr

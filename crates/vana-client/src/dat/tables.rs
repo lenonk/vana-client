@@ -214,8 +214,42 @@ pub struct Tables {
     pub errors: u32,
     pub count_fmt: [u32; 4],
     pub regions: u32,
-    /// The 2019 base's language slot numbering (identity there; SE inserted slots since).
-    base_slots: bool,
+    slots: LanguageSlots,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LanguageSlots {
+    Base,
+    OneInsertion,
+    Current,
+}
+
+impl LanguageSlots {
+    fn detect(english: &[u8], base: bool) -> Self {
+        // 30251101_2 adds a slot before 55739. The English emote file (7025) moved one place, not three.
+        let is = |slot: usize, id: u32| english.get(slot * 4..slot * 4 + 4) == Some(id.to_le_bytes().as_slice());
+        if base {
+            Self::Base
+        } else if is(0x55, 55742) && is(0x56, 55739) && is(0x63, 7025) && is(0x64, 7027) {
+            Self::OneInsertion
+        } else {
+            Self::Current
+        }
+    }
+
+    fn slot(self, base: usize) -> usize {
+        match self {
+            Self::Base => base,
+            Self::OneInsertion => base + usize::from(base >= 0x55),
+            Self::Current => match base {
+                0..0x20 => base,
+                0x20..0x29 => base + 1,
+                0x29..0x55 => base + 2,
+                0x55..0x97 => base + 3,
+                _ => base + 4,
+            },
+        }
+    }
 }
 
 /// File offset of the first place `sig` matches.
@@ -517,12 +551,13 @@ impl Tables {
         let mode_tables = [low + 0x400, low, low + 0x800, low + 0xc00, low + 0x1000, low + 0x1400, low + 0x1800];
         let filter_kinds = va(&FILTER_KINDS)?;
         let count = va(&COUNT_FMT)?;
+        let english = find(dll, &LANGS[1])?;
         Ok(Self {
             key1_at,
             key2_at,
             widths_at: find(dll, &WIDTHS)?,
             png_fonts_at: find(dll, &PNG_FONTS)?,
-            lang_at: [find(dll, &LANGS[0])?, find(dll, &LANGS[1])?, find(dll, &LANGS[2])?, find(dll, &LANGS[3])?],
+            lang_at: [find(dll, &LANGS[0])?, english, find(dll, &LANGS[2])?, find(dll, &LANGS[3])?],
             mode_tables,
             filter_kinds,
             // Eleven 49-word filter tables follow the kinds 0x400 on (the pointer array at 0x10351bbc lists them).
@@ -542,7 +577,7 @@ impl Tables {
             errors: va(&ERRORS)?,
             count_fmt: [count, count - 0x24, count - 0x48, count - 0x6c],
             regions: va(&REGIONS)?,
-            base_slots: dll.len() == 2_869_840,
+            slots: LanguageSlots::detect(&dll[english..], dll.len() == 2_869_840),
         })
     }
 
@@ -550,16 +585,12 @@ impl Tables {
     /// slots: from the file ids of both tables, checked against retail FUN_1025b580's callers (0x3b -> 0x3d,
     /// 0x57 -> 0x5a, 0x5a -> 0x5d, 0x5c -> 0x5f).
     pub fn slot(&self, base: usize) -> usize {
-        if self.base_slots {
-            return base;
-        }
-        match base {
-            0..0x20 => base,
-            0x20..0x29 => base + 1,
-            0x29..0x55 => base + 2,
-            0x55..0x97 => base + 3,
-            _ => base + 4,
-        }
+        self.slots.slot(base)
+    }
+
+    /// True when this DLL uses the current retail slot layout (has slots added since 2019, e.g. 0x20).
+    pub fn has_current_slots(&self) -> bool {
+        self.slots == LanguageSlots::Current
     }
 }
 
@@ -667,6 +698,23 @@ pub fn conquest(dll: &[u8]) -> Result<CnqTables> {
 #[cfg(test)]
 mod tests {
     use super::Tables;
+
+    #[test]
+    fn language_slot_layouts() {
+        use super::LanguageSlots;
+        let mut english = [0u8; 0x68 * 4];
+        let base = LanguageSlots::detect(&english, true);
+        assert_eq!(base.slot(0x62), 0x62);
+        let current = LanguageSlots::detect(&english, false);
+        assert_eq!((current.slot(0x20), current.slot(0x29), current.slot(0x62)), (0x21, 0x2b, 0x65));
+        for (slot, id) in [(0x55, 55742u32), (0x56, 55739), (0x63, 7025), (0x64, 7027)] {
+            english[slot * 4..slot * 4 + 4].copy_from_slice(&id.to_le_bytes());
+        }
+        let layout = LanguageSlots::detect(&english, false);
+        assert_eq!(layout, LanguageSlots::OneInsertion);
+        assert_eq!((layout.slot(0x54), layout.slot(0x55), layout.slot(0x62)), (0x54, 0x56, 0x63));
+        assert_eq!(LanguageSlots::detect(&english[..0x64 * 4], false), LanguageSlots::Current);
+    }
 
     /// The installed build's tables are found, and model key 1 is the copy next to key 2.
     #[test]

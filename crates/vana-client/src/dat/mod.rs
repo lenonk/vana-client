@@ -169,7 +169,7 @@ impl DatIndex {
 /// absent. ROM1's are VTABLE.DAT / FTABLE.DAT at the root, ROMn's VTABLEn.DAT / FTABLEn.DAT in ROMn.
 fn tables(root: &Path) -> Result<Vec<(u8, u16)>> {
     let mut entries: Vec<(u8, u16)> = Vec::new();
-    for rom in 1..=9u8 {
+    for rom in 1..=10u8 {
         let (dir, suffix) = if rom == 1 {
             (Some(root.to_path_buf()), String::new())
         } else {
@@ -368,6 +368,27 @@ mod tests {
         assert_eq!(idx.path(11), None);
         assert_eq!(DatIndex::open_with(&install, Vec::new()).unwrap().path(10), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rom10_extends_and_overrides_the_index() {
+        let root = std::env::temp_dir().join(format!("vana-rom10-{}", std::process::id()));
+        let rom = root.join("ROM10");
+        std::fs::create_dir(&root).unwrap();
+        std::fs::create_dir(&rom).unwrap();
+        std::fs::write(root.join("VTABLE.DAT"), [1, 1]).unwrap();
+        std::fs::write(root.join("FTABLE.DAT"), [1, 0, 2, 0]).unwrap();
+        let base = DatIndex::open_stock(&root).unwrap();
+        assert_eq!(base.path(1), Some(root.join("ROM/0/2.DAT")));
+        assert_eq!(base.path(2), None);
+
+        std::fs::write(rom.join("VTABLE10.DAT"), [0, 10, 10]).unwrap();
+        std::fs::write(rom.join("FTABLE10.DAT"), [0, 0, 128, 0, 129, 0]).unwrap();
+        let index = DatIndex::open_stock(&root).unwrap();
+        std::fs::remove_dir_all(&root).unwrap();
+        assert_eq!(index.path(0), Some(root.join("ROM/0/1.DAT")));
+        assert_eq!(index.path(1), Some(rom.join("1/0.DAT")));
+        assert_eq!(index.path(2), Some(rom.join("1/1.DAT")));
     }
 
     /// A DLL table is built once for each game folder, from that folder's FFXiMain.

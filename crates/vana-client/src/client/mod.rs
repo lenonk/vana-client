@@ -10279,13 +10279,21 @@ impl App {
             self.knock_table = crate::dat::tables::knockback(&dll).ok();
             self.search_words =
                 crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            let blu_desc = crate::dat::msg::current_slot_file(&dll, 1, 0x1a);
+            let blu_desc = crate::dat::msg::slot_file(&dll, 1, 0x1a);
             self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
             self.cnq_tables = crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
-                .map(|slot| crate::dat::msg::current_slot_file(&dll, 1, slot));
-            self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
-                .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, 1, slot)).flatten());
+            self.point_files = [
+                crate::dat::msg::slot_file(&dll, 1, 0x1d),
+                crate::dat::msg::slot_file(&dll, 1, 0x1e),
+                crate::dat::msg::slot_file(&dll, 1, 0x1f),
+                crate::dat::msg::has_current_slots(&dll)
+                    .then(|| crate::dat::msg::current_slot_file(&dll, 1, 0x20))
+                    .flatten(),
+                crate::dat::msg::slot_file(&dll, 1, 0x20),
+                crate::dat::msg::slot_file(&dll, 1, maze::TEXT_SLOT),
+            ];
+            self.msg_files = [0, 0, 0x60, 0x61, 0x62, 0x63, 0x65, 0x66, 0, 0, 0x67]
+                .map(|slot| (slot != 0).then(|| crate::dat::msg::slot_file(&dll, 1, slot)).flatten());
             self.input.load(&dll);
             // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
             crate::dat::use_ffxi_dir(&dir);

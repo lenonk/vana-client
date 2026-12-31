@@ -185,8 +185,8 @@ impl GameUiData {
             .filter_map(|k| parse(WINDOW_STYLE_BASE + k).map_err(|e| log::warn!("window style {k}: {e:#}")).ok())
             .collect();
         let (registry, groups) = menu_registry(ffximain);
-        let status = [0x3a, 0x3b].map(|slot| {
-            crate::dat::msg::current_slot_file(ffximain, 1, slot)
+        let status = [0x38, 0x39].map(|slot| {
+            crate::dat::msg::slot_file(ffximain, 1, slot)
                 .and_then(|f| index.read(f).map_err(|e| log::warn!("status info {f}: {e:#}")).ok())
                 .map(std::sync::Arc::new)
         });

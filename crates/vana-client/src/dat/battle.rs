@@ -264,7 +264,8 @@ impl BattleText {
             days: super::msg::group_file(ffximain, 1, 0x10).and_then(msgs),
             moons: super::msg::group_file(ffximain, 1, 0x11).and_then(msgs),
             compass: super::msg::group_file(ffximain, 1, 0xf).and_then(msgs),
-            tables: [0x1c, 0x22, 0x1b].map(|slot| super::msg::current_slot_file(ffximain, 1, slot).and_then(msgs)),
+            // Trust dialogue (55693) is base slot 0x21. The current layout inserts a slot before it.
+            tables: [0x1c, 0x21, 0x1b].map(|slot| slot_file(ffximain, 1, slot).and_then(msgs)),
             phrases: super::autotrans::Dictionary::load(index, ffximain)
                 .map_err(|e| log::warn!("auto-translate: {e:#}"))
                 .ok(),

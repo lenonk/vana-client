@@ -764,6 +764,14 @@ mod tests {
             seal(seq, body, bits)
         };
         let to = s.sock.local_addr().unwrap();
+        // Establish the loopback flow before the burst. Some Windows hosts drop
+        // unsolicited replies until the client has sent its first datagram.
+        let t = Duration::from_secs(1);
+        server.set_read_timeout(Some(t)).unwrap();
+        s.sock.send(b"ready").unwrap();
+        let mut ready = [0; 5];
+        assert_eq!(server.recv_from(&mut ready).unwrap(), (ready.len(), to));
+        assert_eq!(&ready, b"ready");
         let mut corrupt = good(5);
         corrupt[HEADER + 3] ^= 0x40;
         // Passes its checksum but its size field is under the leading byte's 8 bits.
@@ -771,7 +779,6 @@ mod tests {
         for d in [&corrupt, &undecodable, &good(5)] {
             server.send_to(d, to).unwrap();
         }
-        let t = Duration::from_secs(1);
         assert!(s.recv(t).unwrap().is_none());
         assert!(s.recv(t).unwrap().is_none());
         assert_eq!(s.recv(t).unwrap().unwrap().len(), 1);
