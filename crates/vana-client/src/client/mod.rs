@@ -4122,7 +4122,14 @@ fn world_hud(
         }
     }
 
-    let page_w = logwin::text_width(sw, world.log.cfg.pct);
+    // The classic log's every-line stamps take their column from the pages' width (theirs are log lines too), so a page's
+    // rows do not wrap again there.
+    let stamps = logwin::Stamps {
+        mode: world.game.get(0xb5),
+        all: world.stamp_all_lines && !world.modern,
+        ..Default::default()
+    };
+    let page_w = logwin::text_width(sw, world.log.cfg.pct) - stamps.column(|t| gu.text_width(t));
     paginate(gu, world, page_w);
     if let Some((tier, flat)) = world.arealist_req.take() {
         arealist::open_event(world, gu, tier, flat);
