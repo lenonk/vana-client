@@ -578,6 +578,35 @@ pub fn vr_pad(hands: [(bool, [f32; 2], f32, f32, bool, bool, bool, bool); 2]) ->
     Some(Pad { buttons, axes: [l.1[0], l.1[1], r.1[0], r.1[1], l.2, r.2], di: None })
 }
 
+/// Combines the VR controllers' pad with the physical pad so both work at once: VR's `stick_dpad` runs only on the
+/// VR stick before merging, buttons are the union, and each axis takes whichever has the larger magnitude.
+fn merge_vr_pad(
+    vr: Option<Pad>,
+    phys: Option<Pad>,
+    focused: bool,
+    background: bool,
+    stick_to_dpad: bool,
+) -> Option<Pad> {
+    let vr = vr.map(|mut v| {
+        if stick_to_dpad {
+            stick_dpad(&mut v.buttons, &mut v.axes);
+        }
+        v
+    });
+    let phys = phys.filter(|_| focused || background);
+    match (vr, phys) {
+        (Some(v), Some(p)) if p.di.is_some() => Some(v),
+        (Some(mut v), Some(p)) => {
+            v.buttons.extend(p.buttons);
+            v.buttons.sort_unstable();
+            v.buttons.dedup();
+            let axes = std::array::from_fn(|i| if v.axes[i].abs() >= p.axes[i].abs() { v.axes[i] } else { p.axes[i] });
+            Some(Pad { buttons: v.buttons, axes, di: None })
+        }
+        (v, p) => v.or(p),
+    }
+}
+
 /// macOS: the pad sends only reports gilrs cannot read (gamepad_mute.rs).
 #[cfg(target_os = "macos")]
 fn mute(pad: &gilrs::Gamepad) -> bool {
@@ -719,19 +748,24 @@ impl Gamepad {
             }
             self.retail = r;
         }
-        let set = settings(cfg, self.retail.as_ref()).for_dinput(self.plays_dinput());
+        let set = settings(cfg, self.retail.as_ref());
         let vr = self.vr.take();
-        if !set.on && !capture && vr.is_none() {
-            mods(&[], [0.0; 6], false);
+        if !set.on && !capture {
             // The pad turned off lets the DirectInput device go (a changed padmode000, DAT_10456df0), so a background
             // exclusive acquisition does not hold it from other programs; turned on again it is picked anew.
             #[cfg(windows)]
-            if self.di_key.take().is_some()
-                && let Some(d) = &mut self.dinput
             {
-                d.reset();
+                if self.di_key.take().is_some()
+                    && let Some(d) = &mut self.dinput
+                {
+                    d.reset();
+                }
+                self.di_plays = false;
             }
-            return self.release_all();
+            if vr.is_none() {
+                mods(&[], [0.0; 6], false);
+                return self.release_all();
+            }
         }
         self.connect();
         #[cfg(windows)]
@@ -744,24 +778,19 @@ impl Gamepad {
         if let (true, Some(x)) = (self.xinput_plays, &mut self.xinput) {
             x.enable(focused || set.background);
         }
+        let phys = (set.on || capture).then(|| self.read_pad(&set, dt)).flatten();
+        let Some(pad) = merge_vr_pad(vr, phys, focused, set.background, menu || palette || party_cursor || !field)
+        else {
+            mods(&[], [0.0; 6], false);
+            return self.release_all();
+        };
+        let set = set.for_dinput(pad.di.is_some());
         let (padsin, padexsin) = (set.padsin.as_str(), set.padexsin.as_str());
         if self.maps.as_ref().is_none_or(|m| m.0 != padsin || m.1 != padexsin) {
             self.maps =
                 Some((padsin.to_string(), padexsin.to_string(), PadMap::parse(padsin), PadMap::parse(padexsin)));
         }
-        let (is_vr, phys) = (vr.is_some(), self.read_pad(&set, dt));
-        let pad = match vr.or(phys) {
-            Some(p) if focused || set.background || is_vr => p,
-            _ => {
-                mods(&[], [0.0; 6], false);
-                return self.release_all();
-            }
-        };
-        let Pad { mut buttons, mut axes, di } = pad;
-        // VR: the controllers have no d-pad; in a menu the left stick stands in for it.
-        if is_vr && (menu || palette || party_cursor || !field) {
-            stick_dpad(&mut buttons, &mut axes);
-        }
+        let Pad { mut buttons, axes, di } = pad;
         if capture {
             // Buttons already down when it starts (the A that asked) are not presses.
             if !self.capturing {
@@ -1689,5 +1718,37 @@ mod tests {
                 .unwrap()
         };
         assert!(ctrl(egui::Key::ArrowDown) && !ctrl(egui::Key::Enter));
+    }
+
+    #[test]
+    fn merges_vr_and_physical_pads() {
+        let idle_vr = Pad { buttons: Vec::new(), axes: [0.0; 6], di: None };
+        let phys_axes = [0.8, -0.2, 0.0, 0.4, 0.9, 0.0];
+        let mk_phys = || Pad { buttons: vec![1, 5], axes: phys_axes, di: None };
+        // Idle VR controllers leave the physical pad's buttons and sticks untouched, even in menus.
+        let merged = merge_vr_pad(Some(idle_vr), Some(mk_phys()), true, false, true).unwrap();
+        assert_eq!(merged.buttons, vec![1, 5]);
+        assert_eq!(merged.axes, phys_axes);
+
+        // Both active: buttons union, axes take larger magnitude, stick_dpad only affects VR's left stick.
+        let active_vr = Pad { buttons: vec![5, 11], axes: [0.9, 0.0, -0.6, 0.0, 0.0, 0.5], di: None };
+        let merged = merge_vr_pad(Some(active_vr), Some(mk_phys()), true, false, true).unwrap();
+        assert_eq!(merged.buttons, vec![1, 4, 5, 11]);
+        assert_eq!(merged.axes, [0.8, -0.2, -0.6, 0.4, 0.9, 0.5]);
+
+        // Unfocused without background: VR still works, physical pad is dropped.
+        let active_vr = Pad { buttons: vec![11], axes: [0.0; 6], di: None };
+        let phys_only = Pad { buttons: vec![1], axes: [0.8, 0.0, 0.0, 0.0, 0.0, 0.0], di: None };
+        let merged = merge_vr_pad(Some(active_vr), Some(phys_only), false, false, false).unwrap();
+        assert_eq!(merged.buttons, vec![11]);
+        assert_eq!(merged.axes, [0.0; 6]);
+
+        // DirectInput physical pad: keep VR pad alone so VR sticks/buttons/mods are not overridden.
+        let vr_pad = Pad { buttons: vec![11], axes: [0.5, 0.0, 0.0, 0.0, 0.0, 0.0], di: None };
+        let di_phys = Pad { buttons: vec![1], axes: [0.0; 6], di: Some([0.9; 10]) };
+        let merged = merge_vr_pad(Some(vr_pad), Some(di_phys), true, false, false).unwrap();
+        assert_eq!(merged.buttons, vec![11]);
+        assert_eq!(merged.axes[0], 0.5);
+        assert!(merged.di.is_none());
     }
 }
