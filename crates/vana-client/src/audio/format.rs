@@ -356,6 +356,9 @@ fn decode_block(src: &[u8], hist: &mut [i32; 2], out: &mut [i16], c: usize, ch: 
 pub fn sound_dirs(ffxi_dir: &Path) -> Vec<PathBuf> {
     let mut roots = crate::config::enabled_mod_dirs();
     roots.push(ffxi_dir.to_path_buf());
+    if let Ok(Some(base)) = crate::dat::library::media_source(ffxi_dir) {
+        roots.push(crate::dat::library::game_path(&base));
+    }
     sound_dirs_in(&roots)
 }
 
@@ -377,7 +380,7 @@ pub fn music_path(ffxi_dir: &Path, id: u32) -> Option<PathBuf> {
 /// `music_path` over roots already listed (`sound_dirs`).
 pub fn music_in(ffxi_dir: &Path, dirs: &[PathBuf], id: u32) -> Option<PathBuf> {
     if id == 0x400 {
-        return Some(ffxi_dir.join("mov").join("music999.bgw")).filter(|p| p.exists());
+        return Some(crate::dat::library::movie_file(ffxi_dir, "music999.bgw")).filter(|p| p.exists());
     }
     dirs.iter().map(|d| d.join("music/data").join(format!("music{:03}.bgw", id & 0x3ff))).find(|p| p.exists())
 }

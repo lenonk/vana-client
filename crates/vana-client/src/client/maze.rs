@@ -26,8 +26,8 @@ const THROTTLE: Duration = Duration::from_millis(1000);
 /// The open hooks' places for BLU's windows: bluinven (FUN_101ebf10) and bluehelp (FUN_101ec220).
 const INVEN_AT: (i16, i16) = (16, 48);
 const HELP_AT: (i16, i16) = (16, 240);
-/// The language slot of the rune texts (FUN_1025b580(0x26)): entry rune index x 64 + voucher index.
-pub(super) const TEXT_SLOT: usize = 0x26;
+/// The base language slot of the rune texts (FUN_1025b580(0x26) in current retail): entry rune index x 64 + voucher index.
+pub(super) const TEXT_SLOT: usize = 0x25;
 
 #[derive(Default)]
 pub struct Maze {

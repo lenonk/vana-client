@@ -112,45 +112,50 @@ pub fn start_viewer(s: &Shared) {
 /// Starts the checks in the background; `playonline`: the PlayOnline Viewer's too.
 pub fn start(root: PathBuf, playonline: bool) -> Shared {
     let s: Shared = Arc::new(Mutex::new(Status { game: Game::Checking, viewer: None, client: Client::Checking }));
-    if playonline {
-        start_viewer(&s);
-    }
-    let g = s.clone();
-    std::thread::spawn(move || {
-        // The button shows as soon as the version says so; the file check sizes it afterwards.
-        let game = match crate::patch::behind(&root) {
-            Ok(Some(server)) => {
-                g.lock().unwrap().game = Game::Behind(server.version.clone());
-                match crate::patch::plan_against(&root, server) {
-                    Ok(plan) if !plan.todo.is_empty() => Game::Available(Box::new(plan)),
-                    // Every file is current (a reinstall the Viewer then patched): the version is recorded, so the
-                    // next start does not read every file again.
-                    Ok(plan) => {
-                        if let Err(e) = crate::patch::record_current(&root, &plan) {
-                            log::warn!("update check: recording {}: {e:#}", plan.server.version);
-                        }
-                        Game::Current
-                    }
-                    Err(e) => Game::Failed(format!("{e:#}")),
-                }
-            }
-            Ok(None) => Game::Current,
-            Err(e) => Game::Failed(format!("{e:#}")),
-        };
-        if let Game::Failed(e) = &game {
-            log::warn!("update check: {e}");
+    let managed = super::horizon::managed(&root);
+    if managed {
+        s.lock().unwrap().game = Game::Current;
+    } else {
+        if playonline {
+            start_viewer(&s);
         }
-        log::info!(
-            "update check: game files {}",
-            match &game {
-                Game::Available(p) => format!("{} files to update ({})", p.todo.len(), p.server.version),
-                Game::Current => "current".into(),
-                Game::Failed(e) => format!("failed: {e}"),
-                Game::Checking | Game::Behind(_) => String::new(),
+        let g = s.clone();
+        std::thread::spawn(move || {
+            // The button shows as soon as the version says so; the file check sizes it afterwards.
+            let game = match crate::patch::behind(&root) {
+                Ok(Some(server)) => {
+                    g.lock().unwrap().game = Game::Behind(server.version.clone());
+                    match crate::patch::plan_against(&root, server) {
+                        Ok(plan) if !plan.todo.is_empty() => Game::Available(Box::new(plan)),
+                        // Every file is current (a reinstall the Viewer then patched): the version is recorded, so the
+                        // next start does not read every file again.
+                        Ok(plan) => {
+                            if let Err(e) = crate::patch::record_current(&root, &plan) {
+                                log::warn!("update check: recording {}: {e:#}", plan.server.version);
+                            }
+                            Game::Current
+                        }
+                        Err(e) => Game::Failed(format!("{e:#}")),
+                    }
+                }
+                Ok(None) => Game::Current,
+                Err(e) => Game::Failed(format!("{e:#}")),
+            };
+            if let Game::Failed(e) = &game {
+                log::warn!("update check: {e}");
             }
-        );
-        g.lock().unwrap().game = game;
-    });
+            log::info!(
+                "update check: game files {}",
+                match &game {
+                    Game::Available(p) => format!("{} files to update ({})", p.todo.len(), p.server.version),
+                    Game::Current => "current".into(),
+                    Game::Failed(e) => format!("failed: {e}"),
+                    Game::Checking | Game::Behind(_) => String::new(),
+                }
+            );
+            g.lock().unwrap().game = game;
+        });
+    }
     let c = s.clone();
     std::thread::spawn(move || {
         let client = match latest_release() {
@@ -170,7 +175,7 @@ pub fn start(root: PathBuf, playonline: bool) -> Shared {
     s
 }
 
-fn agent() -> ureq::Agent {
+pub(super) fn agent() -> ureq::Agent {
     ureq::Agent::config_builder().user_agent(concat!("vana-client/", env!("CARGO_PKG_VERSION"))).build().into()
 }
 

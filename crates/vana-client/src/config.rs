@@ -19,6 +19,11 @@ pub fn data_dir() -> PathBuf {
     app_dir(dirs::data_dir())
 }
 
+/// Where a first start installs the game files.
+pub fn default_game_dir() -> PathBuf {
+    data_dir().join("game")
+}
+
 /// The PlayOnline Viewer's files, kept as its update leaves them (never run): its patch.ver gates a PlayOnline log-in.
 pub fn viewer_dir() -> PathBuf {
     data_dir().join("PlayOnlineViewer")
@@ -111,9 +116,7 @@ pub fn active_server_keys(cfg: &Config, search: Option<(std::net::Ipv4Addr, u16)
         keys.push(server_catalogue_key_search(ip, port));
     }
     let login = server_catalogue_key_login(&cfg.server, cfg.auth_port);
-    if keys.first().is_some_and(|s| *s != login) {
-        keys.push(login);
-    } else if search.is_none() && !cfg.server.trim().is_empty() {
+    if keys.first().is_some_and(|s| *s != login) || (search.is_none() && !cfg.server.trim().is_empty()) {
         keys.push(login);
     }
     keys
@@ -316,6 +319,9 @@ pub fn ui_step_moved(old: [u32; 2], new: [u32; 2], ui: [u32; 2]) -> Option<[u32;
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SavedLogin {
+    /// Non-standard endpoints have their own accounts, even on the same machine.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub profile: String,
     pub server: String,
     pub username: String,
     pub pol_id: String,
@@ -352,6 +358,10 @@ pub struct RestModel {
     pub period: f32,
 }
 
+mod servers;
+pub use servers::ServerProfile;
+pub(crate) use servers::{CATSEYE, OLD_CATSEYE, RETIRED_HOST};
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -370,6 +380,23 @@ pub struct Config {
     /// ids follow older or newer game files than `game_dir`'s, such as one that pins its own copy. Not retail, where
     /// each server ships its install.
     pub server_game_dirs: std::collections::BTreeMap<String, PathBuf>,
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub server_profiles: std::collections::BTreeMap<String, ServerProfile>,
+    /// User-selected login endpoints. Install ownership stays with the original profile.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub server_connections: std::collections::BTreeMap<String, ServerProfile>,
+    /// Local choices keyed by the installation's profile. Never supplied by a download manifest.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub server_login_adapters: std::collections::BTreeMap<String, String>,
+    /// Enabled data packs for inactive profiles. Lua switches continue to use their own scopes.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub profile_dats: std::collections::BTreeMap<String, Vec<String>>,
+    /// Prevent a removed installation from silently inheriting another server's files.
+    #[serde(skip_serializing_if = "std::collections::BTreeSet::is_empty")]
+    pub server_files_needed: std::collections::BTreeSet<String>,
+    /// The version resolved for the selected server. Never save it over another install's version.
+    #[serde(skip)]
+    pub login_version: Option<String>,
     /// The game folder this login uses: its server's in `server_game_dirs`, none for `game_dir` (set by
     /// enter_server_game_dir at login).
     #[serde(skip)]
@@ -518,6 +545,8 @@ pub struct Config {
     /// Not retail (docs/modern-ui.md): the modern UI layer instead of the retail HUD windows it replaces, its panels'
     /// places by character, then panel, and the chat window's font size in points.
     pub modern_ui: bool,
+    /// Let the launcher check the selected server's managed files before play.
+    pub automatic_updates: bool,
     /// The modern layer's size in percent of its 1080-line design.
     pub modern_scale: u32,
     /// How opaque the modern windows' backgrounds are (0.1 ..= 1).
@@ -850,6 +879,12 @@ impl Default for Config {
             pol_id: String::new(),
             logins: Vec::new(),
             server_game_dirs: Default::default(),
+            server_profiles: Default::default(),
+            server_connections: Default::default(),
+            server_login_adapters: Default::default(),
+            profile_dats: Default::default(),
+            server_files_needed: Default::default(),
+            login_version: None,
             login_game_dir: None,
             remember_password: false,
             saved_password: String::new(),
@@ -902,6 +937,7 @@ impl Default for Config {
             auto_sort: 0,
             mods: Vec::new(),
             modern_ui: false,
+            automatic_updates: true,
             modern_scale: 60,
             modern_opacity: 0.85,
             modern_theme: DEFAULT_THEME.into(),
@@ -986,6 +1022,7 @@ impl Config {
         }
         c.modern_modes.split_timers();
         c.follow_applied_version();
+        c.repair_catseye_preset();
         // Movement Rate has two values; a hand-edited other one runs at the game's and is saved as it.
         if c.move_rate != crate::client::ground::MOVE_RATE_TICK {
             c.move_rate = crate::client::ground::MOVE_RATE_GAME;
@@ -1023,14 +1060,36 @@ impl Config {
         out
     }
 
+    /// The lobby version follows the selected install, falling back to `client_version`.
+    pub fn lobby_version(&self) -> &str {
+        self.login_version.as_deref().unwrap_or(&self.client_version)
+    }
+
+    /// Resolve on selection and again before login, never during frame rendering.
+    pub(crate) fn refresh_lobby_version(&mut self) {
+        self.login_version = self
+            .server_game_dir(&self.server)
+            .filter(|_| !crate::client::is_playonline(&self.server))
+            .and_then(|dir| crate::patch::profile_version(&dir.join("FINAL FANTASY XI")))
+            .filter(|v| crate::patch::version_key(v).is_some());
+    }
+
     /// The accounts logged in with on a server, most recent first.
     pub fn accounts(&self, server: &str) -> Vec<String> {
-        self.logins.iter().filter(|l| same_server(&l.server, server)).map(|l| l.username.clone()).collect()
+        let scope = self.account_scope(server);
+        self.logins
+            .iter()
+            .filter(|l| l.profile == scope && same_server(&l.server, server))
+            .map(|l| l.username.clone())
+            .collect()
     }
 
     /// The saved login for a server and account; with no account, the server's most recent.
     pub fn saved_login(&self, server: &str, username: Option<&str>) -> Option<&SavedLogin> {
-        self.logins.iter().find(|l| same_server(&l.server, server) && username.is_none_or(|u| l.username == u))
+        let scope = self.account_scope(server);
+        self.logins
+            .iter()
+            .find(|l| l.profile == scope && same_server(&l.server, server) && username.is_none_or(|u| l.username == u))
     }
 
     /// Makes a saved login the form's: its server, account, PlayOnline ID, Remember password and sealed passwords,
@@ -1048,7 +1107,8 @@ impl Config {
     /// The saved login for a server and account (outer spaces aside), to change.
     pub fn saved_login_mut(&mut self, server: &str, username: &str) -> Option<&mut SavedLogin> {
         let username = username.trim();
-        self.logins.iter_mut().find(|l| same_server(&l.server, server) && l.username == username)
+        let scope = self.account_scope(server);
+        self.logins.iter_mut().find(|l| l.profile == scope && same_server(&l.server, server) && l.username == username)
     }
 
     /// A trust token for a server and account (sealed; empty: none): the form's when it is that login, and the saved
@@ -1065,14 +1125,16 @@ impl Config {
     /// The form's login, first in the lists (after a login that worked, or a change to its Remember password).
     pub fn remember_login(&mut self) {
         let (server, username) = (self.server.trim().to_string(), self.username.trim().to_string());
+        let profile = self.account_scope(&server);
         // A newer client's fields of this login stay with it.
         let unknown = self
             .logins
             .iter()
-            .find(|o| same_server(&o.server, &server) && o.username == username)
+            .find(|o| o.profile == profile && same_server(&o.server, &server) && o.username == username)
             .map(|o| o.unknown.clone())
             .unwrap_or_default();
         let l = SavedLogin {
+            profile,
             server,
             username,
             pol_id: self.pol_id.clone(),
@@ -1082,36 +1144,54 @@ impl Config {
             trust_token: self.trust_token.clone(),
             unknown,
         };
-        self.logins.retain(|o| !(same_server(&o.server, &l.server) && o.username == l.username));
+        self.logins
+            .retain(|o| !(o.profile == l.profile && same_server(&o.server, &l.server) && o.username == l.username));
         self.logins.insert(0, l);
     }
 
     /// Drops a saved login (with its password); with no account, every login of the server.
     pub fn forget_login(&mut self, server: &str, username: Option<&str>) {
-        self.logins.retain(|l| !(same_server(&l.server, server) && username.is_none_or(|u| l.username == u)));
-        // The server's last login gone: its game folder too.
-        if !self.logins.iter().any(|l| same_server(&l.server, server)) {
-            self.server_game_dirs.remove(&server_key(server));
+        let scope = self.account_scope(server);
+        self.logins.retain(|l| {
+            !(l.profile == scope && same_server(&l.server, server) && username.is_none_or(|u| l.username == u))
+        });
+        // An explicit profile survives forgetting its last account.
+        let key = self.profile_key(server);
+        if !self.server_profiles.contains_key(&key) && self.accounts(server).is_empty() {
+            self.server_game_dirs.remove(&key);
         }
     }
 
     /// The server's own game folder (the one holding "FINAL FANTASY XI"), if it has one.
     pub fn server_game_dir(&self, server: &str) -> Option<&std::path::Path> {
-        self.server_game_dirs.get(&server_key(server)).map(PathBuf::as_path)
+        self.server_game_dirs.get(&self.profile_key(server)).map(PathBuf::as_path)
     }
 
     /// Gives the server its own game folder; none: `game_dir` again.
     pub fn set_server_game_dir(&mut self, server: &str, dir: Option<PathBuf>) {
+        let key = self.profile_key(server);
+        if dir.is_some() {
+            self.server_files_needed.remove(&key);
+        }
         match dir {
-            Some(d) => self.server_game_dirs.insert(server_key(server), d),
-            None => self.server_game_dirs.remove(&server_key(server)),
+            Some(d) => self.server_game_dirs.insert(key, d),
+            None => self.server_game_dirs.remove(&key),
         };
+        if same_server(server, &self.server) {
+            self.refresh_lobby_version();
+        }
     }
 
     /// At login: the form's server's game folder (server_game_dirs, else `game_dir`) is the one ffxi_dir names from here
     /// on. Err: that folder has no game files left.
     pub fn enter_server_game_dir(&mut self) -> Result<(), String> {
         let dir = self.server_game_dir(&self.server).map(PathBuf::from);
+        if self.server_files_needed.contains(&self.profile_key(&self.server)) {
+            return Err("Choose or install game files for this server first.".into());
+        }
+        if dir.is_none() && self.server_profiles.contains_key(&self.profile_key(&self.server)) {
+            return Err("Choose files for this server before logging in.".into());
+        }
         if let Some(d) = &dir
             && let Some(missing) = game_files_missing(&d.join("FINAL FANTASY XI"))
         {
@@ -1121,7 +1201,17 @@ impl Config {
                 d.display()
             ));
         }
+        #[cfg(target_os = "android")]
+        crate::client::horizon::check_owner(
+            dir.as_ref().unwrap_or(&self.game_dir),
+            &ServerProfile::from_config(self).host,
+        )?;
+        #[cfg(target_os = "android")]
+        if crate::client::horizon::incomplete(&dir.as_ref().unwrap_or(&self.game_dir).join("FINAL FANTASY XI")) {
+            return Err("Finish the server update in Game files before logging in.".into());
+        }
         self.login_game_dir = dir;
+        self.refresh_lobby_version();
         Ok(())
     }
 

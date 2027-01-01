@@ -449,6 +449,15 @@ fn packet(size: usize) -> Vec<u8> {
     p
 }
 
+fn version_request(session: &Session, version: &str, region: u32, content: u32) -> Vec<u8> {
+    let mut p = packet(0x98);
+    put(&mut p, 0x2C, &region.to_le_bytes());
+    put(&mut p, 0x34, &session.auth_code());
+    put_name(&mut p, 0x74, version);
+    put(&mut p, 0x84, &content.to_le_bytes());
+    p
+}
+
 pub struct Lobby {
     view: Link,
     /// LSB's data link (xiloader's part); none for PlayOnline.
@@ -557,12 +566,7 @@ impl Lobby {
 
         // 0x26: the authCode, the region (3 Japanese, else 5), the version, the installed content; 0x05 answers with
         // the counter seed and the expansion bitmasks.
-        let mut p = packet(0x98);
-        put(&mut p, 0x2C, &region.to_le_bytes());
-        put(&mut p, 0x34, &lobby.session.auth_code());
-        put_name(&mut p, 0x74, version);
-        put(&mut p, 0x84, &content.to_le_bytes());
-        lobby.send_view(0x26, p)?;
+        lobby.send_view(0x26, version_request(&lobby.session, version, region, content))?;
         let reply = match lobby.read_view(0x05, 0x28) {
             // A TLS lobby drops a plain link unanswered.
             Err(e) if lsb && key.is_none() && e.downcast_ref::<Refused>().is_none() => {
@@ -1053,6 +1057,95 @@ fn parse_char(b: &[u8]) -> Character {
         zone: info[28] as u16 | ((info[35] as u16 & 1) << 8),
         main_level: info[29],
         looks,
+    }
+}
+
+#[cfg(test)]
+mod version_tests {
+    use super::*;
+    use crate::config::{Config, ServerProfile};
+
+    fn requested_version(cfg: &Config) -> String {
+        let session = Session::Lsb { account_id: 0, hash: [0; 16], lobby_key: None };
+        let body = version_request(&session, cfg.lobby_version(), 5, 0);
+        rd_name(&body[0x74..0x84])
+    }
+
+    #[test]
+    fn selected_profile_owns_the_lobby_version_across_switches_and_restarts() -> anyhow::Result<()> {
+        use crate::dat::library;
+        use std::fs;
+        let temp = std::env::temp_dir().join(format!("vana-lobby-version-{}", std::process::id()));
+        let home = temp.join("Game/Vana");
+        let base = home.join("Bases/first.example");
+        let profile = home.join("Library/profiles/second.example");
+        let game = library::game_path(&profile);
+        let shared = library::game_path(&base);
+        for dir in [shared.join("mov"), shared.join("sound"), game.clone()] {
+            fs::create_dir_all(dir)?;
+        }
+        fs::write(base.join(".vana-rom-v1.json"), "{}")?;
+        fs::write(profile.join(library::MEDIA_BASE), "first.example")?;
+        for f in ["FTABLE.DAT", "VTABLE.DAT"] {
+            fs::write(game.join(f), [])?;
+        }
+        // The patcher's signature for "abc". The base is independent of the selected host.
+        fs::write(
+            shared.join(crate::patch::STAMP_FILE),
+            "file FFXiMain.dll {\n30261102_1 3 294 -1739587184 30261102_1/Direct/FFXiMain.dll.slc 5\n}\nend\n",
+        )?;
+        fs::write(game.join("FFXiMain.dll"), b"abc")?;
+        let mut cfg = Config { client_version: "30261006_0".into(), ..Config::default() };
+        let server = ServerProfile::new("Second", "second.example", 54231, 54230, 54001).unwrap();
+        cfg.select_profile(&server, profile.join("SquareEnix"));
+        assert_eq!(cfg.lobby_version(), "30261102_1");
+        let saved = serde_json::to_value(&cfg)?;
+        assert!(saved.get("login_version").is_none());
+        assert_eq!(saved["client_version"], "30261006_0");
+        let mut cfg: Config = serde_json::from_value(saved)?;
+        cfg.enter_server_game_dir().unwrap();
+        assert_eq!(requested_version(&cfg), "30261102_1");
+        // A self-contained installation can legitimately be older than both other versions.
+        let own = home.join("standalone");
+        let dir = own.join("FINAL FANTASY XI");
+        fs::create_dir_all(&dir)?;
+        for f in ["FTABLE.DAT", "VTABLE.DAT", "FFXiMain.dll"] {
+            fs::copy(game.join(f), dir.join(f))?;
+        }
+        let ver = crate::net::pol::patchver::write("30260904_0", crate::net::pol::patchver::GAME);
+        fs::write(dir.join(crate::patch::PATCH_VER), ver)?;
+        let other = ServerProfile::new("Other", "other.example", 54231, 54230, 54001).unwrap();
+        cfg.select_profile(&other, own);
+        cfg.enter_server_game_dir().unwrap();
+        assert_eq!(requested_version(&cfg), "30260904_0");
+        cfg.select_retail();
+        assert_eq!(cfg.lobby_version(), "30261006_0");
+        cfg.select_profile(&server, profile.join("SquareEnix"));
+        assert_eq!(requested_version(&cfg), "30261102_1");
+        // A different DLL of the same size and byte sum must not inherit the base version.
+        fs::write(game.join("FFXiMain.dll"), b"bac")?;
+        cfg.enter_server_game_dir().unwrap();
+        assert_eq!(requested_version(&cfg), "30261006_0");
+        fs::remove_dir_all(temp)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local December 2026 Phoenix installation and its managed base"]
+    fn installed_profile_version_reaches_lobby_request() {
+        let home = std::path::PathBuf::from(std::env::var_os("VANA_TEST_LOGIN").unwrap());
+        let profiles = home.join("Library/profiles");
+        let mut cfg = Config {
+            game_dir: profiles.join("server.catseyexi.com/SquareEnix"),
+            client_version: "30261006_0".into(),
+            ..Config::default()
+        };
+        let server = ServerProfile::new("Phoenix", "play.phoenix-xi.com", 54231, 54230, 54001).unwrap();
+        cfg.select_profile(&server, profiles.join("play.phoenix-xi.com/SquareEnix"));
+        assert_eq!(cfg.lobby_version(), "30261204_0");
+        cfg.enter_server_game_dir().unwrap();
+        assert_eq!(requested_version(&cfg), "30261204_0");
+        assert_eq!(cfg.client_version, "30261006_0");
     }
 }
 

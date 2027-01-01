@@ -14,6 +14,7 @@
 //! used; every new file is staged as `<name>.tmp2` and all of them are renamed into place at the end, so a
 //! stopped update leaves the old files whole and is picked up from the staged ones.
 
+use crate::dat::library;
 use anyhow::{Context, Result, anyhow, bail};
 use md5::{Digest, Md5};
 use std::io::{Read, Write};
@@ -175,6 +176,8 @@ fn version_request(tags: &[u8; 8], applied: Option<&str>) -> Vec<u8> {
 
 pub struct Session {
     s: TcpStream,
+    /// Only long patch transfers may reconnect. Login checks keep their short timeout.
+    endpoint: Option<(Service, Option<String>)>,
     tags: [u8; 8],
     /// When the last file request went out (retail's +0x7778ec, set at the connect and at every request).
     asked: Instant,
@@ -184,6 +187,39 @@ pub struct Session {
 
 /// A download connection idle this long gets a version frame before the next file (FUN_10021f15: 60000 ms).
 const KEEP_ALIVE: Duration = Duration::from_secs(60);
+
+fn retry_transfer<T>(mut attempt: impl FnMut(bool) -> Result<T>) -> Result<T> {
+    use std::io::ErrorKind::*;
+    let mut delays = [1, 2, 4, 8].into_iter();
+    let mut reconnect = false;
+    loop {
+        let error = match attempt(reconnect) {
+            Ok(value) => return Ok(value),
+            Err(error) => error,
+        };
+        let temporary = error.downcast_ref::<std::io::Error>().is_some_and(|e| {
+            matches!(
+                e.kind(),
+                Interrupted
+                    | TimedOut
+                    | WouldBlock
+                    | UnexpectedEof
+                    | BrokenPipe
+                    | NotConnected
+                    | ConnectionAborted
+                    | ConnectionReset
+                    | ConnectionRefused
+                    | NetworkDown
+                    | NetworkUnreachable
+                    | HostUnreachable
+            )
+        });
+        let Some(delay) = delays.next().filter(|_| temporary) else { return Err(error) };
+        log::warn!("patch connection interrupted ({error:#}), reconnecting in {delay}s");
+        std::thread::sleep(Duration::from_secs(delay));
+        reconnect = true;
+    }
+}
 
 impl Session {
     pub fn connect() -> Result<Self> {
@@ -198,6 +234,17 @@ impl Session {
 
     /// [`Session::connect_to`] for any service.
     pub fn open(service: Service, host: Option<&str>, applied: Option<&str>) -> Result<Self> {
+        let s = retry_transfer(|_| Self::socket(service, host))?;
+        Ok(Self {
+            s,
+            endpoint: Some((service, host.map(str::to_owned))),
+            tags: service.tags,
+            asked: Instant::now(),
+            alive: version_request(&service.tags, applied),
+        })
+    }
+
+    fn socket(service: Service, host: Option<&str>) -> Result<TcpStream> {
         let port = service.port;
         let named = host.and_then(|h| TcpStream::connect((h, port)).ok());
         let s = match named {
@@ -207,7 +254,7 @@ impl Session {
         };
         s.set_read_timeout(Some(Duration::from_secs(120)))?;
         s.set_write_timeout(Some(Duration::from_secs(120)))?;
-        Ok(Self { s, tags: service.tags, asked: Instant::now(), alive: version_request(&service.tags, applied) })
+        Ok(s)
     }
 
     /// A connection for one quick exchange (a log-in's Viewer check): 15 s to connect, 30 s to answer, as the
@@ -222,7 +269,7 @@ impl Session {
                     s.set_read_timeout(Some(Duration::from_secs(30)))?;
                     s.set_write_timeout(Some(Duration::from_secs(30)))?;
                     let alive = version_request(&service.tags, None);
-                    return Ok(Self { s, tags: service.tags, asked: Instant::now(), alive });
+                    return Ok(Self { s, endpoint: None, tags: service.tags, asked: Instant::now(), alive });
                 }
                 Err(e) => last = Some(e),
             }
@@ -232,6 +279,20 @@ impl Session {
     }
 
     fn exchange(&mut self, req: &[u8], want: u32) -> Result<Vec<u8>> {
+        if self.endpoint.is_none() {
+            return self.exchange_once(req, want);
+        }
+        // Each read request includes its own offset. Replay only the interrupted frame on a fresh socket.
+        retry_transfer(|reconnect| {
+            if reconnect && let Some((service, host)) = &self.endpoint {
+                self.s = Self::socket(*service, host.as_deref())?;
+                self.asked = Instant::now();
+            }
+            self.exchange_once(req, want)
+        })
+    }
+
+    fn exchange_once(&mut self, req: &[u8], want: u32) -> Result<Vec<u8>> {
         self.s.write_all(req)?;
         let mut head = [0u8; 4];
         self.s.read_exact(&mut head)?;
@@ -647,6 +708,11 @@ fn source(root: &Path, p: &str) -> Result<PathBuf> {
     if is_ffximain(p) { Ok(crate::dat::ffximain(root)) } else { local(root, p) }
 }
 
+fn installed_file(root: &Path, index: &library::Index, p: &str) -> Result<PathBuf> {
+    let loose = source(root, p)?;
+    Ok(index.lookup(Path::new(p)).unwrap_or(loose))
+}
+
 /// Where an entry is written under `root`: FFXiMain.dll to the client's copy (dat::OWN_FFXIMAIN), the rest at its path.
 fn target(root: &Path, p: &str) -> Result<PathBuf> {
     writable(root, if is_ffximain(p) { crate::dat::OWN_FFXIMAIN } else { p })
@@ -721,14 +787,24 @@ fn sig_of_path(p: &Path) -> Result<Option<Sig>> {
 /// The game's version here: the newest stamp of the manifest last applied (our stamp file), or the folder's patch.ver
 /// (a Viewer patched it) when that is newer.
 pub fn applied_version(root: &Path) -> Option<String> {
+    applied_patch(root).map(|p| p.version)
+}
+
+#[derive(Clone)]
+struct AppliedPatch {
+    version: String,
+    dll: Option<Sig>,
+}
+
+fn applied_patch(root: &Path) -> Option<AppliedPatch> {
     let stamped = std::fs::read_to_string(root.join(STAMP_FILE)).ok().and_then(|text| {
-        parse_manifest(&text)
-            .ok()?
-            .iter()
-            .flat_map(|e| e.versions.iter().map(|v| v.stamp.clone()))
-            .max_by_key(|s| version_key(s))
+        let entries = parse_manifest(&text).ok()?;
+        let version = entries.iter().flat_map(|e| &e.versions).max_by_key(|v| version_key(&v.stamp))?;
+        let dll = entries.iter().find(|e| is_ffximain(&e.path)).and_then(|e| e.versions.last()).map(|v| v.sig);
+        Some(AppliedPatch { version: version.stamp.clone(), dll })
     });
-    [stamped, installed_version(root, GAME)].into_iter().flatten().max_by_key(|s| version_key(s))
+    let viewer = installed_version(root, GAME).map(|version| AppliedPatch { version, dll: None });
+    [viewer, stamped].into_iter().flatten().max_by_key(|p| version_key(&p.version))
 }
 
 /// A title's version as its patch.ver holds it: under the no-registry key (ours), else the installer's "0" (a folder
@@ -739,11 +815,15 @@ pub fn installed_version(root: &Path, service: Service) -> Option<String> {
 }
 
 type Stamp = Option<(Option<std::time::SystemTime>, u64)>;
-type Seen = (PathBuf, Stamp, Stamp, Option<String>);
+type Seen = (PathBuf, Stamp, Stamp, Option<AppliedPatch>);
 static SEEN: std::sync::Mutex<Option<Seen>> = std::sync::Mutex::new(None);
 
 /// [`applied_version`], read again only when the stamp file or patch.ver changes (every Config::load asks for it).
 pub fn applied_version_cached(root: &Path) -> Option<String> {
+    applied_patch_cached(root).map(|p| p.version)
+}
+
+fn applied_patch_cached(root: &Path) -> Option<AppliedPatch> {
     let path = root.join(STAMP_FILE);
     let (stamp, ver) = (std::fs::metadata(&path).ok(), std::fs::metadata(root.join(PATCH_VER)).ok());
     if stamp.is_none() && ver.is_none() {
@@ -758,9 +838,24 @@ pub fn applied_version_cached(root: &Path) -> Option<String> {
     {
         return v.clone();
     }
-    let v = applied_version(root);
+    let v = applied_patch(root);
     *seen = Some((key.0, key.1, key.2, v.clone()));
     v
+}
+
+/// A DAT overlay snapshots the base's DLL. Only inherit the base's patch when the
+/// selected DLL still matches its manifest, even if the base has since been updated.
+pub(crate) fn profile_version(game: &Path) -> Option<String> {
+    let Some(base) = library::media_base(game).ok()? else {
+        return applied_version_cached(game);
+    };
+    let patch = applied_patch_cached(&library::game_path(&base))?;
+    let expected = patch.dll?;
+    let dll = crate::dat::ffximain(game);
+    if dll.is_symlink() || dll.metadata().ok()?.len() != expected.len {
+        return None;
+    }
+    (sig_of_path(&dll).ok()?? == expected).then_some(patch.version)
 }
 
 /// A client version as a sortable key: "30261102_0" is (30261102, 0); None for any other shape.
@@ -874,7 +969,18 @@ pub fn plan(root: &Path, code: bool, full: bool) -> Result<Plan> {
 /// What one manifest file needs, in retail's order (states 0x385 .. 0x44c): with a version applied, a file with
 /// no newer line is taken as current unread; else the staged `.tmp2` is tried, then the file itself. Also the
 /// staged file when it matches nothing. `lags`: FFXiMain.dll is read anyway (`code_lags`, not retail).
+#[cfg(test)]
 fn check(root: &Path, e: &Entry, applied: Option<&str>, lags: bool) -> Result<((Action, u64), Option<PathBuf>)> {
+    check_indexed(root, &library::Index::open(root)?, e, applied, lags)
+}
+
+fn check_indexed(
+    root: &Path,
+    index: &library::Index,
+    e: &Entry,
+    applied: Option<&str>,
+    lags: bool,
+) -> Result<((Action, u64), Option<PathBuf>)> {
     let cur = e.versions.last().expect("entries have versions");
     if let Some(a) = applied
         && !(lags && is_ffximain(&e.path))
@@ -894,7 +1000,7 @@ fn check(root: &Path, e: &Entry, applied: Option<&str>, lags: bool) -> Result<((
             _ => stale = target(root, &e.path).is_ok().then_some(tmp2),
         }
     }
-    let have = sig_of_path(&source(root, &e.path)?)?;
+    let have = sig_of_path(&installed_file(root, index, &e.path)?)?;
     if have.is_none() && e.attr == Attr::Option {
         return Ok(((Action::Current, 0), stale));
     }
@@ -906,6 +1012,7 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
     let manifest = Session::open(service, server.host.as_deref(), applied)?.manifest()?;
     let entries = parse_manifest(&String::from_utf8_lossy(&manifest))?;
     let lags = !service.code && code && code_lags(root);
+    let index = library::Index::open(root)?;
     let next = std::sync::atomic::AtomicUsize::new(0);
     let found: std::sync::Mutex<Vec<(usize, Action, u64)>> = Default::default();
     let stale: std::sync::Mutex<Vec<PathBuf>> = Default::default();
@@ -917,7 +1024,7 @@ fn plan_for(service: Service, root: &Path, code: bool, server: ServerVersion) ->
                     loop {
                         let i = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let Some(e) = entries.get(i) else { return Ok(()) };
-                        let (d, old) = check(root, e, applied, lags)?;
+                        let (d, old) = check_indexed(root, &index, e, applied, lags)?;
                         found.lock().unwrap().push((i, d.0, d.1));
                         stale.lock().unwrap().extend(old);
                     }
@@ -959,14 +1066,18 @@ fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
 }
 
 /// The new content of one file, checked against its manifest signature at every step.
-fn produce(s: &mut Session, root: &Path, e: &Entry, a: Action) -> Result<Vec<u8>> {
+fn produce(s: &mut Session, root: &Path, index: &library::Index, e: &Entry, a: Action) -> Result<Vec<u8>> {
     let cur = e.versions.last().unwrap();
     let data = match a {
         Action::Current | Action::Staged => unreachable!(),
         Action::Direct => direct(&s.fetch(&cur.direct.0, cur.direct.1)?).with_context(|| cur.direct.0.clone())?,
         Action::Deltas(from) | Action::StagedDeltas(from) => {
             // The first delta builds on the file, or on the staged one a stopped run left (state 0x649).
-            let base = if a == Action::Deltas(from) { source(root, &e.path)? } else { staged_at(root, &e.path)? };
+            let base = if a == Action::Deltas(from) {
+                installed_file(root, index, &e.path)?
+            } else {
+                staged_at(root, &e.path)?
+            };
             let mut d = std::fs::read(base)?;
             for v in &e.versions[from..] {
                 let (p, n) = v.delta.as_ref().unwrap();
@@ -992,7 +1103,7 @@ pub fn fetch_one(path: &str, dir: &Path) -> Result<(PathBuf, String)> {
         .iter()
         .find(|e| e.path.eq_ignore_ascii_case(path))
         .ok_or_else(|| anyhow!("{path} is not in the manifest"))?;
-    let data = produce(&mut Session::connect()?, dir, e, Action::Direct)?;
+    let data = produce(&mut Session::connect()?, dir, &library::Index::default(), e, Action::Direct)?;
     let out = writable(dir, &e.path)?;
     write_atomic(&out, &data)?;
     Ok((out, e.versions.last().map(|v| v.stamp.clone()).unwrap_or_default()))
@@ -1002,6 +1113,14 @@ pub fn fetch_one(path: &str, dir: &Path) -> Result<(PathBuf, String)> {
 /// and records the manifest (retail's download pass, then its rename pass: a run stopped before the end leaves
 /// the game's files as they were). `progress` gets (files done, bytes done).
 pub fn apply(root: &Path, plan: &Plan, connections: usize, progress: &(dyn Fn(usize, u64) + Sync)) -> Result<()> {
+    let base =
+        root.parent().filter(|p| root.ends_with("FINAL FANTASY XI") && library::is_base(p) && library::has_index(p));
+    if let Some(base) = base
+        && library::needs_pooling(base)
+    {
+        library::pool_base(base, |_, _| Ok(()))?;
+    }
+    let index = library::Index::open(root)?;
     for old in &plan.stale {
         log::info!("updater: {} matches no version, removed", old.display());
         let _ = std::fs::remove_file(old);
@@ -1028,7 +1147,7 @@ pub fn apply(root: &Path, plan: &Plan, connections: usize, progress: &(dyn Fn(us
                                 let (host, asked) = (plan.server.host.as_deref(), plan.server.asked.as_deref());
                                 sess = Some(Session::open(plan.service, host, asked)?);
                             }
-                            let d = produce(sess.as_mut().unwrap(), root, e, a)?;
+                            let d = produce(sess.as_mut().unwrap(), root, &index, e, a)?;
                             stage(&target(root, &e.path)?, &d)
                         })(),
                     };
@@ -1047,13 +1166,37 @@ pub fn apply(root: &Path, plan: &Plan, connections: usize, progress: &(dyn Fn(us
     if let Some(e) = failed.into_inner().unwrap() {
         return Err(e);
     }
+    drop(index);
+    // Never rename a staged update over a shared object. Publish a new base
+    // index before releasing the staged files and advancing the version stamp.
+    let mut writer = None;
+    let mut pooled = Vec::new();
     let (mut reset, mut reset2) = (0, 0);
     for &(ei, ..) in &plan.todo {
         let e = &plan.entries[ei];
         let to = target(root, &e.path)?;
-        std::fs::rename(staged(&to), &to).with_context(|| to.display().to_string())?;
+        let rel = Path::new(&e.path);
+        if let Some(base) = base
+            && library::numbered(rel)
+        {
+            let w = match &mut writer {
+                Some(w) => w,
+                None => writer.insert(library::Writer::open(base)?),
+            };
+            let part = staged(&to);
+            anyhow::ensure!(w.put(rel, &mut std::fs::File::open(&part)?)?, "Invalid base DAT");
+            pooled.push(part);
+        } else {
+            std::fs::rename(staged(&to), &to).with_context(|| to.display().to_string())?;
+        }
         reset += (e.attr == Attr::Reset) as usize;
         reset2 += (e.attr == Attr::Reset2) as usize;
+    }
+    if let Some(writer) = writer {
+        writer.finish()?;
+        for part in pooled {
+            std::fs::remove_file(part)?;
+        }
     }
     if reset + reset2 > 0 {
         // The Viewer restarts itself here (results 2 and 4); nothing of this client runs from those files.
@@ -1119,6 +1262,26 @@ mod tests {
     /// away), then the stamp and patch.ver last; a game plan writes no patch.ver.
     #[test]
     fn viewer_update_against_a_mock() {
+        viewer_update(false);
+    }
+
+    #[test]
+    fn update_recovers_dropped_connection_without_replaying_completed_file() {
+        viewer_update(true);
+    }
+
+    #[test]
+    fn patch_refusals_are_final() {
+        let mut calls = 0;
+        let result: Result<()> = retry_transfer(|_| {
+            calls += 1;
+            bail!("patch server rejected the request")
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+    }
+
+    fn viewer_update(disconnect: bool) {
         use std::net::TcpListener;
         let files: [(&str, &[u8]); 3] =
             [("viewer/com/app.dll", b"MZ app"), ("data/x.txt", b"hello"), ("EU/env.dat", b"eu")];
@@ -1143,7 +1306,8 @@ mod tests {
         let port = l.local_addr().unwrap().port();
         let server = std::thread::spawn(move || {
             let mut asked = Vec::new();
-            for c in l.incoming().take(3) {
+            let mut drop_once = disconnect;
+            for c in l.incoming().take(if disconnect { 4 } else { 3 }) {
                 let mut c = c.unwrap();
                 loop {
                     let mut head = [0u8; 4];
@@ -1172,6 +1336,11 @@ mod tests {
                             let n = u32::from_le_bytes(b[16..20].try_into().unwrap()) as usize;
                             let path = std::str::from_utf8(&b[20..20 + n - 1]).unwrap().to_string();
                             let name = path.strip_prefix("20261022_0/Direct/").unwrap().strip_suffix(".slc").unwrap();
+                            if drop_once && asked.len() == 1 {
+                                drop_once = false;
+                                c.write_all(&[32, 0]).unwrap();
+                                break;
+                            }
                             asked.push(name.to_string());
                             let data = files.iter().find(|f| f.0 == name).unwrap().1;
                             let mut r = 0u32.to_le_bytes().to_vec();
@@ -1189,7 +1358,7 @@ mod tests {
             asked
         });
         let service = Service { host: "127.0.0.1", port, ..VIEWER };
-        let root = std::env::temp_dir().join(format!("vana-patch-viewer-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("vana-patch-viewer-{disconnect}-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let server_version = Session::open(service, None, None).unwrap().version(None).unwrap();
         assert_eq!(installed_version(&root, VIEWER), None);
@@ -1356,6 +1525,42 @@ mod tests {
     }
 
     /// FFXiMain.dll goes to that install's copy, never over the game folder's.
+    #[test]
+    fn retail_patch_switches_only_the_base_reference() -> Result<()> {
+        use std::fs;
+        let dir = std::env::temp_dir().join(format!("vana-patch-shared-{}", std::process::id()));
+        let home = dir.join("Game/Vana");
+        let base = home.join("Bases/retail");
+        let profile = home.join("Library/profiles/private");
+        let root = library::game_path(&base);
+        let rel = Path::new("ROM/1/2.DAT");
+        for owner in [&base, &profile] {
+            fs::create_dir_all(library::game_path(owner))?;
+            let mut writer = library::Writer::open(owner)?;
+            writer.put(rel, &mut &b"old"[..])?;
+            writer.commit()?;
+        }
+        let sig = Sig::of(b"new");
+        let text = format!(
+            "file ROM/1/2.DAT {{\n30261102_0 {} {} {} 30261102_0/Direct/ROM/1/2.DAT.slc 90\n}}\nend\n",
+            sig.len, sig.sum, sig.md5
+        );
+        stage(&root.join(rel), b"new")?;
+        let plan = Plan {
+            entries: parse_manifest(&text)?,
+            manifest: text.into_bytes(),
+            todo: vec![(0, Action::Staged, 0)],
+            ..Default::default()
+        };
+        apply(&root, &plan, 1, &|_, _| {})?;
+        assert_eq!(fs::read(library::Index::open(&root)?.lookup(rel).unwrap())?, b"new");
+        assert_eq!(fs::read(library::Index::open(&library::game_path(&profile))?.lookup(rel).unwrap())?, b"old");
+        assert!(!root.join(rel).exists());
+        assert_eq!(check(&root, &plan.entries[0], None, false)?.0, (Action::Current, 0));
+        fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
     #[test]
     fn ffximain_to_the_install_copy() {
         let root = Path::new("/games/FINAL FANTASY XI");

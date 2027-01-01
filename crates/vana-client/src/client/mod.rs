@@ -54,11 +54,13 @@ mod clock;
 mod configui;
 mod configui2;
 mod desktop;
+mod distribution;
 mod doors;
 mod event;
 mod favs;
 mod firstrun;
 mod flash;
+mod folder_pick;
 mod footsteps;
 mod game_ui;
 mod gamepad;
@@ -71,6 +73,7 @@ mod gamepad_mute;
 mod gamepad_sdl;
 #[cfg(any(windows, test))]
 mod gamepad_xinput;
+pub(crate) mod horizon;
 mod hudtop;
 mod input;
 mod iteminfo;
@@ -92,6 +95,7 @@ pub(crate) mod perf;
 mod portrait;
 pub mod script;
 pub mod select;
+mod server_picker;
 mod settings;
 mod shadows;
 mod ships;
@@ -956,8 +960,8 @@ enum LoginChoice {
     LogIn,
     Create,
     Exit,
+    Servers,
     TwoFa,
-    Catalogue,
     Update,
     Picked(usize),
     Forget(usize, usize),
@@ -1034,7 +1038,7 @@ fn login_window(
     let trust_at = n + 6;
     let cat = n + 7;
     let trusting = trust.is_some();
-    if (*focus == upd && !update) || (*focus == trust_at && !trusting) || (*focus == cat && playonline) {
+    if (*focus == upd && !update) || (*focus == trust_at && !trusting) {
         *focus = check;
     }
     let was = *focus;
@@ -1043,7 +1047,7 @@ fn login_window(
         .chain(trusting.then_some(trust_at))
         .chain(n..first + 3)
         .chain((!playonline).then_some(twofa))
-        .chain((!playonline).then_some(cat))
+        .chain(Some(cat))
         .chain(update.then_some(upd))
         .collect();
     let (sw, sh) = (size[0] as f32, size[1] as f32);
@@ -1093,11 +1097,11 @@ fn login_window(
     let enabled = [filled, filled && !playonline, true];
     // Two-factor (also needing them) under the labels, on the box's row.
     const TF: &str = "Account";
-    const CAT: &str = "Catalogue";
+    const CAT: &str = "Server Select";
     let tf_rect = (!playonline)
         .then(|| [wx + 16.0 * f, row(check) + 1.0 * f, ((lu.label_width(TF) + 14.0).max(88.0) * f).round(), 16.0 * f]);
-    // Catalogue on the right of the Remember-password row (Update sits further right when shown).
-    let cat_w = (!playonline).then(|| ((lu.label_width(CAT) + 14.0).max(88.0) * f).round());
+    // Server Select on the right of the Remember-password row (Update sits further right when shown).
+    let cat_w = Some(((lu.label_width(CAT) + 14.0).max(88.0) * f).round());
     let cat_rect = cat_w.map(|w| [wx + ww - 16.0 * f - w, row(check) + 1.0 * f, w, 16.0 * f]);
     let upd_rect = update.then(|| {
         let w = (upd_w * f).round();
@@ -1205,7 +1209,7 @@ fn login_window(
         }
         if cat_rect.is_some_and(|r| inside(&r, p)) {
             *focus = cat;
-            chosen = Some(LoginChoice::Catalogue);
+            chosen = Some(LoginChoice::Servers);
             sounds.push(crate::audio::Ui::Select);
         }
         if upd_rect.is_some_and(|r| inside(&r, p)) {
@@ -1325,7 +1329,7 @@ fn login_window(
                     sounds.push(crate::audio::Ui::Select);
                 }
                 egui::Key::Enter if *focus == cat => {
-                    chosen = Some(LoginChoice::Catalogue);
+                    chosen = Some(LoginChoice::Servers);
                     sounds.push(crate::audio::Ui::Select);
                 }
                 egui::Key::Enter if *focus < first => {
@@ -9297,6 +9301,8 @@ pub struct App {
     updates: Option<updater::Shared>,
     /// No game files yet: the download window (not retail).
     first_run: Option<firstrun::FirstRun>,
+    server_picker: Option<server_picker::Picker>,
+    setup_opening: bool,
     update_ui: Option<updater::UpdateUi>,
     /// The Update window opened by itself for an out-of-date PlayOnline Viewer (once a run).
     viewer_asked: bool,
@@ -9491,6 +9497,20 @@ fn forward_from_dir(dir: u8) -> Vec3 {
     Vec3::new(theta.cos(), 0.0, -theta.sin())
 }
 
+fn mov_dir(ffxi_dir: &std::path::Path) -> std::path::PathBuf {
+    crate::dat::library::movie_file(ffxi_dir, "ffxi_en.pmv")
+        .parent()
+        .map(std::path::Path::to_path_buf)
+        .unwrap_or_else(|| ffxi_dir.join("mov"))
+}
+
+/// True when at least one server profile, per-server game folder, or installed login is configured.
+fn has_server_setup(cfg: &Config) -> bool {
+    !cfg.server_profiles.is_empty()
+        || !cfg.server_game_dirs.is_empty()
+        || ((cfg.installed || cfg.ffxi_dir().join("VTABLE.DAT").is_file()) && !cfg.logins.is_empty())
+}
+
 impl App {
     pub fn new(mut cfg: Config, drive: Drive) -> Self {
         // A test drive types its account (never saved over the user's, see login()).
@@ -9505,11 +9525,16 @@ impl App {
         crate::render::MAP_COMPRESSED.store(cfg.tool("0019") == 0, std::sync::atomic::Ordering::Relaxed);
         crate::render::SHINE_WRAP.store(cfg.tool("0040") == 0, std::sync::atomic::Ordering::Relaxed);
         let (tasks_tx, tasks) = channel();
+        let _ = cfg.enter_server_game_dir();
         let phase = Phase::login(&cfg);
+        let needs_server_setup = !drive.driven() && !has_server_setup(&cfg);
+        let server_picker = needs_server_setup.then(|| server_picker::Picker::setup(&cfg));
         // Config 0022 (FUN_10010d20 state 1): the opening movie before the title; in a test drive only with FFXI_OPENING.
-        let opening = (cfg.tool("0022") != 0 && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
-            .then(|| opening::Opening::open(&cfg.ffxi_dir().join("mov")))
-            .flatten();
+        let opening = (!needs_server_setup
+            && cfg.tool("0022") != 0
+            && (!drive.driven() || std::env::var_os("FFXI_OPENING").is_some()))
+        .then(|| opening::Opening::open(&mov_dir(&cfg.ffxi_dir())))
+        .flatten();
         let installed = crate::dat::installed(&cfg.ffxi_dir());
         let monitor = cfg.monitor.clone();
         // The executable's path while it is still the running file (a restart after an update needs it).
@@ -9528,6 +9553,8 @@ impl App {
         Self {
             cfg,
             applied_volumes: None,
+            server_picker,
+            setup_opening: needs_server_setup,
             drive,
             line_hist: linehist::LineHistory::default(),
             gfx: None,
@@ -10110,7 +10137,7 @@ impl App {
             let device = std::env::var("FFXI_AUDIO_DEVICE").unwrap_or_else(|_| self.cfg.audio_device.clone());
             let (m, e) = self.volume_factors();
             // game_dir's sound files whatever the login (music_installed is their mask).
-            self.audio = crate::audio::Audio::open(self.cfg.main_ffxi_dir(), Some(&device), m, e);
+            self.audio = crate::audio::Audio::open(self.cfg.ffxi_dir(), Some(&device), m, e);
             self.applied_volumes = Some(self.volume_sliders());
             if let Some(a) = self.audio.as_mut() {
                 a.max_se = self.cfg.tool("0029").clamp(1, 20);
@@ -10279,13 +10306,21 @@ impl App {
             self.knock_table = crate::dat::tables::knockback(&dll).ok();
             self.search_words =
                 crate::dat::tables::search_words(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            let blu_desc = crate::dat::msg::current_slot_file(&dll, 1, 0x1a);
+            let blu_desc = crate::dat::msg::slot_file(&dll, 1, 0x1a);
             self.blu_data = Some(Arc::new(crate::dat::blumagic::BluData::load(&index, blu_desc)));
             self.cnq_tables = crate::dat::tables::conquest(&dll).map_err(|e| log::warn!("{e:#}")).ok().map(Arc::new);
-            self.point_files = [0x1d, 0x1e, 0x1f, 0x20, 0x21, maze::TEXT_SLOT]
-                .map(|slot| crate::dat::msg::current_slot_file(&dll, 1, slot));
-            self.msg_files = [0, 0, 0x63, 0x64, 0x65, 0x66, 0x68, 0x69, 0, 0, 0x6a]
-                .map(|slot| (slot != 0).then(|| crate::dat::msg::current_slot_file(&dll, 1, slot)).flatten());
+            self.point_files = [
+                crate::dat::msg::slot_file(&dll, 1, 0x1d),
+                crate::dat::msg::slot_file(&dll, 1, 0x1e),
+                crate::dat::msg::slot_file(&dll, 1, 0x1f),
+                crate::dat::msg::has_current_slots(&dll)
+                    .then(|| crate::dat::msg::current_slot_file(&dll, 1, 0x20))
+                    .flatten(),
+                crate::dat::msg::slot_file(&dll, 1, 0x20),
+                crate::dat::msg::slot_file(&dll, 1, maze::TEXT_SLOT),
+            ];
+            self.msg_files = [0, 0, 0x60, 0x61, 0x62, 0x63, 0x65, 0x66, 0, 0, 0x67]
+                .map(|slot| (slot != 0).then(|| crate::dat::msg::slot_file(&dll, 1, slot)).flatten());
             self.input.load(&dll);
             // The DLL tables built outside the client (text commands, chat colours, Monstrosity) follow.
             crate::dat::use_ffxi_dir(&dir);
@@ -10346,7 +10381,7 @@ impl App {
                     0,
                     session,
                     &dll,
-                    &cfg.client_version,
+                    &cfg.lobby_version(),
                     5,
                     crate::dat::installed(&cfg.ffxi_dir()),
                     replies,
@@ -10430,7 +10465,7 @@ impl App {
                     cfg.data_port,
                     session,
                     &dll,
-                    &cfg.client_version,
+                    &cfg.lobby_version(),
                     5,
                     crate::dat::installed(&cfg.ffxi_dir()),
                     replies,
@@ -16083,6 +16118,36 @@ impl App {
         })
     }
 
+    fn use_game_dir(&mut self, game_dir: std::path::PathBuf) {
+        self.cfg.game_dir = game_dir;
+        self.cfg.installed = true;
+        self.reload_profile();
+        self.updates = Some(updater::start(self.cfg.main_ffxi_dir(), uses_playonline(&self.cfg)));
+        self.gamepad.reload_retail(self.cfg.game_dir.clone());
+    }
+
+    fn reload_profile(&mut self) {
+        if let Err(e) = self.cfg.save() {
+            self.status = format!("Could not save server settings: {e}");
+            log::warn!("saving the config: {e:#}");
+        }
+        crate::dat::dll_files_changed();
+        self.name_tables = None;
+        self.audio = None;
+        self.audio_tried = false;
+        self.index = None;
+        self.keys_table = None;
+        self.knock_table = None;
+        self.search_words = None;
+        self.blu_data = None;
+        self.cnq_tables = None;
+        self.game_ui = None;
+        self.game_ui_state = LoadState::Idle;
+        let old = self.flyover.take();
+        self.stop_fly(old);
+        self.flyover_state = LoadState::Idle;
+    }
+
     fn ui(&mut self, ctx: &egui::Context, window: [u32; 2]) {
         let mut action: Option<Box<dyn FnOnce(&mut App)>> = None;
         self.ui_drawn = false;
@@ -16142,8 +16207,117 @@ impl App {
         let mut settings_new = false;
         let mut lobby_apply = LobbyApply::default();
         // The game UI is the only UI: until its data loads nothing draws, and if it fails one plain error shows.
+        if let Some(picker) = self.server_picker.as_mut() {
+            self.ui_drawn = true;
+            let launcher = picker.in_launcher();
+            match picker.show(ctx, &self.cfg) {
+                server_picker::Action::Removed(profiles) => {
+                    picker.finish_removal(&mut self.cfg, profiles);
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save settings: {e}");
+                    }
+                }
+                server_picker::Action::RemoveServer(p) => {
+                    picker.finish_server_removal(&mut self.cfg, p);
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save settings: {e}");
+                    }
+                }
+                server_picker::Action::SaveStartupDats(key, dats) => {
+                    if crate::config::ServerProfile::from_config(&self.cfg).key() == key {
+                        let lua = crate::modpack::lua_folders();
+                        for pack in self.cfg.mods.iter_mut().filter(|m| !lua.contains(&m.name)) {
+                            pack.enabled = dats.contains(&pack.name);
+                        }
+                        for name in &dats {
+                            if !self.cfg.mods.iter().any(|m| &m.name == name) {
+                                self.cfg.mods.push(crate::config::ModRef {
+                                    name: name.clone(),
+                                    enabled: true,
+                                    ..Default::default()
+                                });
+                            }
+                        }
+                    } else {
+                        self.cfg.profile_dats.insert(key, dats);
+                    }
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save startup DATs: {e}");
+                    } else {
+                        picker.note = "Saved startup DATs.".into();
+                    }
+                }
+                server_picker::Action::Stay => {}
+                server_picker::Action::Close if launcher => self.exit_requested = true,
+                server_picker::Action::Close => {
+                    self.server_picker = None;
+                    if std::mem::take(&mut self.setup_opening) {
+                        self.opening = (self.cfg.tool("0022") != 0)
+                            .then(|| opening::Opening::open(&mov_dir(&self.cfg.ffxi_dir())))
+                            .flatten();
+                    }
+                }
+                action @ (server_picker::Action::Play | server_picker::Action::PlayUpdated) => {
+                    self.server_picker = None;
+                    self.setup_opening = false;
+                    if matches!(action, server_picker::Action::PlayUpdated) {
+                        self.reload_profile();
+                    }
+                    self.opening = (self.cfg.tool("0022") != 0)
+                        .then(|| opening::Opening::open(&mov_dir(&self.cfg.ffxi_dir())))
+                        .flatten();
+                }
+                server_picker::Action::Manual => {
+                    self.server_picker = None;
+                    self.first_run = Some(firstrun::FirstRun::manual(self.cfg.game_dir.clone()));
+                }
+                server_picker::Action::Toggle(key) => {
+                    match key {
+                        "automatic_updates" => self.cfg.automatic_updates = !self.cfg.automatic_updates,
+                        "modern" => self.cfg.modern_ui = !self.cfg.modern_ui,
+                        _ => self.cfg.set_tool(key, u32::from(self.cfg.tool(key) == 0)),
+                    }
+                    if let Err(e) = self.cfg.save() {
+                        picker.note = format!("Could not save settings: {e}");
+                    }
+                }
+                server_picker::Action::Use(p, dir, connection) => {
+                    self.server_picker = None;
+                    let first = self.first_run.take().is_some() || !self.cfg.installed;
+                    let retail = is_playonline(&p.host);
+                    if retail {
+                        self.cfg.select_retail()
+                    } else {
+                        self.cfg.select_connection(&p, dir.clone(), connection)
+                    }
+                    self.phase = Phase::login(&self.cfg);
+                    self.trust_for = (self.cfg.server.clone(), self.cfg.username.clone());
+                    self.status.clear();
+                    if retail {
+                        if first || self.cfg.game_dir != dir {
+                            self.use_game_dir(dir);
+                        } else {
+                            self.reload_profile();
+                        }
+                    } else {
+                        self.cfg.installed = true;
+                        self.reload_profile();
+                    }
+                    if launcher || first {
+                        self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
+                    }
+                    self.window_dirty = true;
+                }
+            }
+            return;
+        }
         if let Some(fr) = self.first_run.as_mut() {
             match fr.ui(ctx, self.modern.as_ref().filter(|_| self.cfg.modern_ui)) {
+                firstrun::Action::Servers => self.server_picker = Some(server_picker::Picker::setup(&self.cfg)),
+                firstrun::Action::Back => {
+                    self.first_run = None;
+                    self.server_picker = Some(server_picker::Picker::dashboard(&self.cfg));
+                }
                 firstrun::Action::Quit => self.exit_requested = true,
                 firstrun::Action::Ready => {
                     // The folder may have been changed in the window: the config keeps it.
@@ -16734,14 +16908,12 @@ impl App {
                     }
                     match chosen.filter(|_| self.login_error.is_none()) {
                         Some(LoginChoice::Exit) => self.exit_requested = true,
+                        Some(LoginChoice::Servers) => {
+                            self.server_picker = Some(server_picker::Picker::new(&self.cfg));
+                        }
                         Some(LoginChoice::TwoFa) => {
                             let own = self.cfg.server_game_dir(&self.cfg.server);
                             self.twofa = Some(twofa::TwoFa::new().folders(own, &self.cfg.game_dir));
-                        }
-                        Some(LoginChoice::Catalogue) if !is_playonline(&self.cfg.server) => {
-                            let login = catalogue_cfg::login_key(&self.cfg);
-                            let keys = catalogue_cfg::catalogue_keys_for_cfg(&self.cfg);
-                            self.login_catalogue = Some(login_catalogue::LoginCatalogue::new(login, keys));
                         }
                         Some(LoginChoice::Update) => {
                             if let Some(s) = self.updates.clone() {
@@ -18367,7 +18539,7 @@ impl App {
     /// Parses the lobby DATs and font on a worker thread.
     fn load_game_ui(&mut self) {
         self.game_ui_state = LoadState::Loading;
-        if firstrun::needed(&self.cfg.main_ffxi_dir()) {
+        if firstrun::needed(&self.cfg.ffxi_dir(), self.cfg.installed) {
             self.first_run = Some(firstrun::FirstRun::new(self.cfg.game_dir.clone()));
             self.game_ui_state = LoadState::Failed;
             return;
@@ -19816,7 +19988,7 @@ impl App {
             };
         }
         let screen = egui_wgpu::ScreenDescriptor { size_in_pixels: size, pixels_per_point };
-        let mut textures = std::mem::take(&mut self.egui_deltas);
+        let textures = &self.egui_deltas;
         if !textures.set.is_empty() {
             perf::note(|| format!("egui textures {}", textures.set.len()));
         }
@@ -19855,10 +20027,6 @@ impl App {
         {
             lu.render_top(encoder, &view, self.cfg.ui_size(size), size);
         }
-        for id in &textures.free {
-            gfx.egui_renderer.free_texture(id);
-        }
-        textures.clear();
         extra
     }
 
@@ -19912,7 +20080,7 @@ impl App {
     /// the measures and the next frame's time; gfx goes back.
     fn finish_frame(
         &mut self,
-        gfx: Gfx,
+        mut gfx: Gfx,
         g: FrameGpu,
         size: [u32; 2],
         extra: Vec<wgpu::CommandBuffer>,
@@ -19947,7 +20115,12 @@ impl App {
         if let Some(t) = gpu_time.as_mut() {
             t.finish(&mut encoder);
         }
-        perf::timed(|| "submit".into(), || gfx.gpu.queue.submit(extra.into_iter().chain([encoder.finish()])));
+        submit_ui_frame(
+            &gfx.gpu.queue,
+            extra.into_iter().chain([encoder.finish()]),
+            &mut gfx.egui_renderer,
+            &mut self.egui_deltas,
+        );
         if let Some(t) = gpu_time.as_mut() {
             t.after_submit();
         }
@@ -21913,7 +22086,7 @@ impl ApplicationHandler for App {
         // don't ask for focus and say so in the title, so they never take the user's keyboard.
         let title = if self.drive.driven() { "FINAL FANTASY XI [test]" } else { "FINAL FANTASY XI" };
         // No game files yet: the first-start window is a fixed size, whatever the config says.
-        let bootstrap = firstrun::needed(&self.cfg.ffxi_dir());
+        let bootstrap = firstrun::needed(&self.cfg.ffxi_dir(), self.cfg.installed);
         let [ww, wh] = if bootstrap { firstrun::WINDOW } else { self.cfg.window_size() };
         // Test runs are windowed, unless their config puts them borderless on a named monitor (mode 3), which keeps
         // them off the screen the user works on.
@@ -22606,6 +22779,21 @@ pub fn run(cfg: Config, drive: Drive) -> Result<()> {
     let mut app = App::new(cfg, drive);
     event_loop.run_app(&mut app)?;
     Ok(())
+}
+
+fn submit_ui_frame(
+    queue: &wgpu::Queue,
+    commands: impl IntoIterator<Item = wgpu::CommandBuffer>,
+    renderer: &mut egui_wgpu::Renderer,
+    textures: &mut egui::TexturesDelta,
+) {
+    // Leaving a page can drop its last TextureHandle in the same frame that draws it.
+    // egui-wgpu destroys the texture immediately, so submit every draw that uses it first.
+    perf::timed(|| "submit".into(), || queue.submit(commands));
+    for id in &textures.free {
+        renderer.free_texture(id);
+    }
+    textures.clear();
 }
 
 /// The window's egui context: no egui keyboard zoom (Ctrl+0 / Ctrl+Plus / Ctrl+Minus are macro keys), and no quit

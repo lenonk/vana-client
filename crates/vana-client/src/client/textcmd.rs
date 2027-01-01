@@ -192,7 +192,7 @@ pub(super) mod cat {
 /// Name -> (id, flags).
 pub type Table = HashMap<String, (u16, u16)>;
 
-#[cfg(test)]
+#[cfg(any(target_os = "android", test))]
 fn parse_table(dll: &[u8]) -> Option<Table> {
     Some(parse_rows(dll)?.into_iter().map(|(n, id, f)| (n, (id, f))).collect())
 }
@@ -222,6 +222,22 @@ fn parse_rows(dll: &[u8]) -> Option<Vec<(String, u16, u16)>> {
     Some(t)
 }
 
+pub(super) fn check_basic_commands(dll: &[u8]) -> Result<(), String> {
+    let rows = parse_rows(dll).ok_or("Cannot read the command table in FFXiMain.dll.")?;
+    let mismatches: Vec<_> = [("/heal", id::HEAL), ("/yes", 0xa9), ("/no", 0xa8), ("/wave", 0xaa)]
+        .into_iter()
+        .filter_map(|(name, expected)| {
+            let found = rows.iter().find(|(n, _, _)| n == name).map(|(_, id, _)| *id);
+            (found != Some(expected)).then_some(name)
+        })
+        .collect();
+    if mismatches.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("Missing or incompatible commands: {}.", mismatches.join(", ")))
+    }
+}
+
 /// The command table, its rows in order (for /?), and /?'s help entries and file.
 struct Commands {
     map: Table,
@@ -230,6 +246,15 @@ struct Commands {
     help_file: Option<u32>,
 }
 
+/// Keep dispatch and /? on the same IDs, including names that share an ID.
+fn dispatch_table(rows: &[(String, u16, u16)]) -> Table {
+    rows.iter().map(|(name, id, flags)| (name.clone(), (*id, *flags))).collect()
+}
+
+/// Check the installed command IDs against the handlers before accepting a server installation.
+pub(super) fn supports_basic_commands(dll: &[u8]) -> bool {
+    check_basic_commands(dll).is_ok()
+}
 fn commands() -> &'static Commands {
     // The login's game folder's DLL: help_file names a file in that folder's tables.
     static T: crate::dat::DllTable<Commands> = crate::dat::DllTable::new();
@@ -239,10 +264,11 @@ fn commands() -> &'static Commands {
             Vec::new()
         });
         Commands {
-            map: rows.iter().map(|(n, id, f)| (n.clone(), (*id, *f))).collect(),
+            map: dispatch_table(&rows),
             rows,
             help: crate::dat::tables::text_help(dll).map_err(|e| log::warn!("{e:#}")).unwrap_or_default(),
-            help_file: crate::dat::msg::current_slot_file(dll, 1, 0x24),
+            // The English command help is file 55687, base slot 0x23 (current 0x24).
+            help_file: crate::dat::msg::slot_file(dll, 1, 0x23),
         }
     })
 }
@@ -3244,6 +3270,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dispatch_preserves_dll_ids_flags_and_aliases() {
+        let rows = [
+            ("/heal".into(), 0x30, 1),
+            ("/yes".into(), 0x9f, 0x144),
+            ("/nod".into(), 0x9f, 0x144),
+            ("/no".into(), 0x9e, 0x144),
+            ("/wave".into(), 0xa0, 0x144),
+            ("/say".into(), 1, 0xc3),
+        ];
+        let t = dispatch_table(&rows);
+        for (name, id, flags) in rows {
+            assert_eq!(t[&name], (id, flags), "{name}");
+        }
+    }
+
+    #[test]
     fn quoted_tokens() {
         assert_eq!(tokens("/ma \"Cure II\" <t>", false), ["/ma", "Cure II", "<t>"]);
         assert_eq!(tokens("/ma Cure II <t>", false), ["/ma", "Cure", "II", "<t>"]);
@@ -3289,6 +3331,18 @@ mod tests {
         assert!((0..0x200).all(|id| !sys_filtered_at(0, id)));
         assert!(sys_filtered_at(1, 0x59) && !sys_filtered_at(1, 0x5a));
         assert!(sys_filtered_at(3, 7) && !sys_filtered_at(3, 9) && !sys_filtered_at(3, 0x146));
+    }
+
+    #[test]
+    fn english_command_help_names_the_actual_commands() {
+        let game = crate::config::Config::load().ffxi_dir();
+        let Ok(index) = crate::dat::DatIndex::open_stock(&game) else { return };
+        let file = commands().help_file.expect("English command help");
+        let help = crate::dat::msg::Messages::load(&index, file).unwrap();
+        assert!(
+            (0..help.len()).filter_map(|i| help.get(i)).any(|line| line.contains("/heal")),
+            "No /heal in file {file}"
+        );
     }
 
     /// The installed FFXiMain's table: /ma is magic, a target command; /y is no command; /h is /help.

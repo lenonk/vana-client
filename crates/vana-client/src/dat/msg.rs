@@ -51,6 +51,11 @@ pub fn current_slot_file(ffximain: &[u8], lang: u8, slot: usize) -> Option<u32> 
     Some(u32::from_le_bytes(ffximain.get(at..at + 4)?.try_into().ok()?))
 }
 
+/// True when `ffximain` uses the current retail slot numbering (so current-only slots like 0x20 exist).
+pub fn has_current_slots(ffximain: &[u8]) -> bool {
+    super::tables::of(ffximain).is_ok_and(|t| t.has_current_slots())
+}
+
 pub struct Messages {
     entries: Vec<Vec<u8>>,
 }

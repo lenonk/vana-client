@@ -5631,7 +5631,7 @@ mod tests {
         let index = Arc::new(index);
         let bt = Arc::new(crate::dat::battle::BattleText::load(&index, &dll).unwrap());
         let names = Arc::new(crate::dat::names::Names::load(&index, crate::dat::items::Lang::En).unwrap());
-        let file = crate::dat::msg::current_slot_file(&dll, 1, 0x6a).unwrap();
+        let file = crate::dat::msg::slot_file(&dll, 1, 0x67).unwrap();
         let d = Dialog::parse(&index.read(file).unwrap()).unwrap();
         let texts = EventTexts {
             bt: Some(bt),
