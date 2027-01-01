@@ -84,6 +84,7 @@ mod map;
 mod mapmark;
 mod modsui;
 mod myroom;
+mod navigation;
 pub mod net;
 pub mod neural;
 mod notes;
@@ -8436,6 +8437,8 @@ struct World {
     /// The search's recent picks (listsearch::key_of), newest first, and whether they changed since the save.
     recent_picks: Vec<String>,
     recent_save: bool,
+    /// Built-in client navigation and pathfinding (guidance only, no autowalk).
+    nav: navigation::Navigation,
     /// The modern UI Modes editor is open (/uimodes, modern/modes.rs).
     uimodes_open: bool,
     /// The modern layout editor is on (/uiedit, Settings' Edit Layout; modern/edit.rs).
@@ -11165,6 +11168,7 @@ impl App {
                             recent_save: false,
                             uimodes_open: false,
                             ui_edit: false,
+                            nav: Default::default(),
                             favourites: self.cfg.modern_favourites.get(&login.name).cloned().unwrap_or_default(),
                             fav_strip: self.cfg.modern_fav_strip,
                             fav_save: false,
@@ -17952,6 +17956,7 @@ impl App {
                         gu.modern_order.borrow_mut().clear();
                     }
                 }
+                navigation::ui(ctx, world);
                 // What the Config windows and the settings screen hand to the app.
                 let keys = [world.cam_keys[1] as u32, world.cam_keys[0] as u32];
                 if keys != [self.cfg.cam_keys_x, self.cfg.cam_keys_y] {
@@ -20371,9 +20376,11 @@ fn world_prepare(cx: &mut WorldDraw, gfx: &Gfx, fg: &mut FrameGpu, w: &mut World
             }
         }
     }
+    navigation::update(w);
     let lines = layout::overlay(w);
     let ceiling = !w.layout.as_ref().is_some_and(|l| l.view == 0);
-    let shapes = lua::world_shapes(w);
+    let mut shapes = lua::world_shapes(w);
+    shapes[1].extend(navigation::world_shapes(w));
     if let Some(r) = w.renderer.as_mut() {
         r.set_lines(&gfx.gpu, lines);
         r.set_world_shapes(&gfx.gpu, shapes);
