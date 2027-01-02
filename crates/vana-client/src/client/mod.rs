@@ -11461,6 +11461,17 @@ impl App {
                                 world.models.remove(&k);
                             }
                         }
+                        // The renderer's GPU copies follow: those of looks still loaded, or worn (an actor's
+                        // model, or the one it is changing to).
+                        if let Some(r) = &mut world.renderer {
+                            let keep: HashSet<usize> = world
+                                .models
+                                .values()
+                                .chain(world.actors.values().flat_map(|a| [&a.character, &a.next]).flatten())
+                                .map(|m| Arc::as_ptr(m) as usize)
+                                .collect();
+                            r.retain_models(&keep);
+                        }
                     }
                     Err(e) => {
                         log::warn!("model {key}: {e:#}");

@@ -3926,6 +3926,14 @@ impl ZoneRenderer {
         a
     }
 
+    /// Lets go of the skinned models whose address is not in `keep` (ours, not retail's: a cache policy). The
+    /// caller keeps the looks it still holds and the ones actors wear, so a look worn again finds its model here;
+    /// the rest would stay until the zone changes, and a long stay with gear swaps (each a new look) filled an 8 GB
+    /// card. Models still going up (`builds`) are not touched.
+    pub fn retain_models(&mut self, keep: &std::collections::HashSet<usize>) {
+        self.models.retain(|k, _| keep.contains(k));
+    }
+
     /// A skinned actor of a model. A new model goes up over the next frames under the copy budget; None until
     /// then (the actor is not drawn).
     pub fn skinned_actor(
@@ -5766,6 +5774,50 @@ mod faded_tests {
         gpu.queue.submit([enc.finish()]);
         let err = pollster::block_on(scope.pop());
         assert!(err.is_none(), "{err:?}");
+    }
+
+    /// Only the models named to `retain_models` stay on the GPU, and one still going up; one let go goes up again.
+    #[test]
+    fn retained_models_stay() {
+        use crate::dat::character::{Look, load_character};
+        let Ok(gpu) = super::Gpu::headless() else { return };
+        let Ok(index) = crate::dat::DatIndex::open_stock(&crate::config::Config::load().ffxi_dir()) else { return };
+        let look = |race| load_character(&index, &Look { race, ..Default::default() }).map(std::sync::Arc::new);
+        let (Ok(a), Ok(b)) = (look(1), look(2)) else { return };
+        let scene = crate::dat::zone::ZoneScene {
+            regions: vec![],
+            collision: None,
+            placements: vec![],
+            meshes: vec![],
+            textures: vec![],
+            warnings: vec![],
+            light_keys: vec![],
+            paths: Default::default(),
+            camera_lists: Default::default(),
+            list_base: 0,
+            sway: Default::default(),
+            bumps: vec![],
+        };
+        let mut r = super::ZoneRenderer::new(&gpu, &scene, wgpu::TextureFormat::Rgba8Unorm);
+        let go_up = |r: &mut super::ZoneRenderer, ch| {
+            (0..1000).any(|_| {
+                gpu.begin_uploads(8.0);
+                let mut enc = gpu.device.create_command_encoder(&Default::default());
+                r.upload_step(&gpu, &mut enc);
+                gpu.queue.submit([enc.finish()]);
+                r.skinned_actor(&gpu, ch).is_some()
+            })
+        };
+        assert!(go_up(&mut r, &a) && go_up(&mut r, &b));
+        assert_eq!(r.models.len(), 2);
+        let key = |ch: &std::sync::Arc<_>| std::sync::Arc::as_ptr(ch) as usize;
+        r.retain_models(&[key(&a)].into());
+        assert!(r.models.len() == 1 && r.skinned_actor(&gpu, &a).is_some());
+        // Gone: asked for again, it waits for its upload, which the next retain leaves alone.
+        assert!(r.skinned_actor(&gpu, &b).is_none());
+        r.retain_models(&Default::default());
+        assert_eq!((r.models.len(), r.builds.len()), (0, 1));
+        assert!(go_up(&mut r, &b));
     }
 }
 
