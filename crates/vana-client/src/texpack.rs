@@ -46,7 +46,7 @@ fn image_name(p: &[u8]) -> String {
 /// FNV-1a over the size and pixels: the key an image is saved under once.
 fn key(t: &Texture) -> String {
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in t.width.to_le_bytes().iter().chain(&t.height.to_le_bytes()).chain(t.rgba()) {
+    for b in t.width.to_le_bytes().iter().chain(&t.height.to_le_bytes()).chain(t.rgba().iter()) {
         h ^= *b as u64;
         h = h.wrapping_mul(0x0100_0000_01b3);
     }
@@ -94,7 +94,7 @@ pub fn status_dump(out: &Path) -> Result<()> {
             continue;
         }
         let t = Texture::new(String::new(), 0, w, h, rgba);
-        save_png(&out.join(format!("{id}.png")), w, h, t.rgba())?;
+        save_png(&out.join(format!("{id}.png")), w, h, &t.rgba())?;
         let desc = dat::statusinfo::entry(&bytes, id).map(|e| e.desc).unwrap_or_default();
         writeln!(tsv, "{id}\t{}\t{}\t{}", names.status_title(id), desc.replace(['\t', '\n'], " "), key(&t))?;
         n += 1;
@@ -141,7 +141,7 @@ pub fn action_icon_dump(out: &Path) -> Result<()> {
         let (lib, i) = k.split_once('_').context("key")?;
         let Some((w, h, rgba)) = ui.sprite_rgba(&format!("menu    {lib}"), i.parse()?) else { continue };
         let t = Texture::new(String::new(), 0, w, h, rgba);
-        save_png(&out.join(format!("{k}.png")), w, h, t.rgba())?;
+        save_png(&out.join(format!("{k}.png")), w, h, &t.rgba())?;
         writeln!(keys, "{k}\t{w}\t{h}\t{}", key(&t))?;
     }
     println!(
@@ -191,7 +191,7 @@ pub fn export(out: &Path) -> Result<()> {
                         rows.lock().unwrap().push(format!("{id}\t{k}\t{key}\t{}", t.name.trim()));
                         if seen.lock().unwrap().insert(key.clone()) {
                             let path = out.join(format!("{key}.png"));
-                            if !path.exists() && save_png(&path, t.width, t.height, t.rgba()).is_ok() {
+                            if !path.exists() && save_png(&path, t.width, t.height, &t.rgba()).is_ok() {
                                 saved.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                             }
                         }

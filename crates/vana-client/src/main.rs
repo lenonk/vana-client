@@ -2101,7 +2101,7 @@ fn main() -> Result<()> {
                                         let mut enc =
                                             png::Encoder::new(std::io::BufWriter::new(f), tex.width, tex.height);
                                         enc.set_color(png::ColorType::Rgba);
-                                        let _ = enc.write_header().and_then(|mut w| w.write_image_data(tex.rgba()));
+                                        let _ = enc.write_header().and_then(|mut w| w.write_image_data(&tex.rgba()));
                                     }
                                 }
                             }
@@ -2830,7 +2830,7 @@ fn tex_dump(ids: &[u32], random: Option<usize>, files: &[PathBuf], out: &std::pa
         let path = out.join(format!("{id}_{k}_{name}.png"));
         let mut enc = png::Encoder::new(std::io::BufWriter::new(std::fs::File::create(&path)?), t.width, t.height);
         enc.set_color(png::ColorType::Rgba);
-        enc.write_header()?.write_image_data(t.rgba())?;
+        enc.write_header()?.write_image_data(&t.rgba())?;
         println!("{} {}x{}", path.display(), t.width, t.height);
         Ok(())
     };

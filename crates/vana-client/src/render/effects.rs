@@ -104,7 +104,8 @@ pub fn view_set(v: Mat4) -> [Mat4; 4] {
 /// retail lamp glow 'light', under 10 % in hit sparks drawn with hard steps.
 fn dithered(t: &crate::dat::zone::Texture) -> bool {
     let (w, h) = (t.width as usize, t.height as usize);
-    let a = |x: usize, y: usize| t.rgba()[(y * w + x) * 4 + 3] as i32;
+    let px = t.rgba();
+    let a = |x: usize, y: usize| px[(y * w + x) * 4 + 3] as i32;
     let (mut covered, mut extreme) = (0usize, 0usize);
     for y in 1..h - 1 {
         for x in 1..w - 1 {
@@ -1370,7 +1371,9 @@ impl EffectsGpu {
         }
         let t = &fx.reg.libs[s.tex.0].textures[s.tex.1];
         let (d2, cube) = if s.cube {
-            (None, Some(Self::cube_view(gpu, t.width, t.height, Some(t.rgba()))))
+            let view = Self::cube_view(gpu, t.width, t.height, Some(&t.rgba()));
+            t.release_rgba();
+            (None, Some(view))
         } else {
             (Some(super::upload_texture(gpu, t, false)), None)
         };
@@ -1797,6 +1800,8 @@ impl EffectsGpu {
             let src = &fx.reg.libs[t.0].textures[t.1];
             let soft = soften_alpha(src);
             let view = super::upload_texture(gpu, soft.as_ref().unwrap_or(src), false);
+            // soften_alpha read the image's own pixels; the upload let go only of those it sent.
+            src.release_rgba();
             self.textures.insert(t, Self::tex_group(&gpu.device, &self.tex_layout, &self.sampler, &view));
         }
     }

@@ -2765,9 +2765,9 @@ impl GameUi {
             let mut r = UiRenderer::new(gpu, format);
             r.load(gpu, &self.data.lobby);
             let a = &self.data.font.atlas;
-            r.load_image(gpu, ATLAS, a.width, a.height, a.rgba());
+            r.load_image(gpu, ATLAS, a.width, a.height, &a.rgba());
             for (name, t) in &self.data.font.textures {
-                r.load_image(gpu, &crate::dat::ui::norm_name(name.as_bytes()), t.width, t.height, t.rgba());
+                r.load_image(gpu, &crate::dat::ui::norm_name(name.as_bytes()), t.width, t.height, &t.rgba());
             }
             r
         });

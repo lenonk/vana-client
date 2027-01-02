@@ -479,11 +479,12 @@ impl Font {
         let (fx, fy) = (u * tex.width as f32 - 0.5, v * tex.height as f32 - 0.5);
         let (x0, y0) = (fx.floor(), fy.floor());
         let (ax, ay) = (fx - x0, fy - y0);
+        let rgba = tex.rgba();
         let px = |x: f32, y: f32| {
             let xi = (x as i32).clamp(0, tex.width as i32 - 1) as usize;
             let yi = (y as i32).clamp(0, tex.height as i32 - 1) as usize;
             let o = (yi * tex.width as usize + xi) * 4;
-            [0, 1, 2, 3].map(|k| tex.rgba()[o + k] as f32 / 255.0)
+            [0, 1, 2, 3].map(|k| rgba[o + k] as f32 / 255.0)
         };
         let (a, b, c, d) = (px(x0, y0), px(x0 + 1.0, y0), px(x0, y0 + 1.0), px(x0 + 1.0, y0 + 1.0));
         [0, 1, 2, 3].map(|k| (a[k] * (1.0 - ax) + b[k] * ax) * (1.0 - ay) + (c[k] * (1.0 - ax) + d[k] * ax) * ay)

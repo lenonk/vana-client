@@ -472,23 +472,41 @@ pub fn parse_mzb(p: &mut [u8]) -> Result<Vec<Placement>> {
 /// them where they are read, not at upload.
 pub static EAGER_RGBA: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-#[derive(Clone)]
 pub struct Texture {
     pub name: String,
     pub format: u8,
     pub width: u32,
     pub height: u32,
-    /// RGBA8; a DXT image's is decoded from `dxt` on first use (the GPU mostly takes the blocks).
-    rgba: std::sync::OnceLock<Vec<u8>>,
+    /// RGBA8; a DXT image's is decoded from `dxt` on first use (the GPU mostly takes the blocks) and can be let go
+    /// again (release_rgba).
+    rgba: std::sync::Mutex<Option<std::sync::Arc<Vec<u8>>>>,
+    /// rgba_mut changed the pixels: `dxt` no longer gives them back.
+    edited: bool,
     /// The DXT blocks as stored (true = DXT3, its alpha doubled as the RGBA's is): the GPU's level 0.
     pub dxt: Option<(bool, Vec<u8>)>,
     /// Material maps from the material pack (material.rs), when on and the pack has this image.
     pub material: Option<std::sync::Arc<crate::material::Material>>,
 }
 
+impl Clone for Texture {
+    fn clone(&self) -> Self {
+        Texture {
+            name: self.name.clone(),
+            format: self.format,
+            width: self.width,
+            height: self.height,
+            rgba: self.pixels().clone().into(),
+            edited: self.edited,
+            dxt: self.dxt.clone(),
+            material: self.material.clone(),
+        }
+    }
+}
+
 impl Texture {
     pub fn new(name: String, format: u8, width: u32, height: u32, rgba: Vec<u8>) -> Self {
-        Texture { name, format, width, height, rgba: rgba.into(), dxt: None, material: None }
+        let rgba = Some(std::sync::Arc::new(rgba)).into();
+        Texture { name, format, width, height, rgba, edited: false, dxt: None, material: None }
     }
 
     /// A key over the size and the stored pixels (the DXT blocks, else RGBA): what a material pack indexes.
@@ -499,12 +517,16 @@ impl Texture {
             h = h.wrapping_mul(0x0100_0000_01b3);
         };
         mix(((self.width as u64) << 32) | self.height as u64);
+        let rgba;
         let data = match &self.dxt {
             Some((dxt3, b)) => {
                 mix(1 + *dxt3 as u64);
                 b.as_slice()
             }
-            None => self.rgba(),
+            None => {
+                rgba = self.rgba();
+                rgba.as_slice()
+            }
         };
         let (words, rest) = data.as_chunks::<8>();
         for w in words {
@@ -519,16 +541,60 @@ impl Texture {
         h ^ (h >> 31)
     }
 
-    pub fn rgba(&self) -> &[u8] {
-        self.rgba.get_or_init(|| match &self.dxt {
-            Some((dxt3, b)) => decode_dxt(b, self.width, self.height, *dxt3),
-            None => Vec::new(),
-        })
+    fn pixels(&self) -> std::sync::MutexGuard<'_, Option<std::sync::Arc<Vec<u8>>>> {
+        self.rgba.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// The RGBA8 pixels, decoded if they are not held. Takes a lock: hold the result over a loop.
+    pub fn rgba(&self) -> std::sync::Arc<Vec<u8>> {
+        self.pixels()
+            .get_or_insert_with(|| {
+                std::sync::Arc::new(match &self.dxt {
+                    Some((dxt3, b)) => decode_dxt(b, self.width, self.height, *dxt3),
+                    None => Vec::new(),
+                })
+            })
+            .clone()
+    }
+
+    /// The pixels, if they are held decoded.
+    pub fn held_rgba(&self) -> Option<std::sync::Arc<Vec<u8>>> {
+        self.pixels().clone()
+    }
+
+    /// `n` rows of pixels from row `y` (a multiple of 4), decoded from the DXT blocks and not kept.
+    pub fn decode_rows(&self, y: u32, n: u32) -> Vec<u8> {
+        let Some((dxt3, b)) = &self.dxt else { return vec![0; (self.width * n * 4) as usize] };
+        let at = (y / 4 * self.width.div_ceil(4)) as usize * if *dxt3 { 16 } else { 8 };
+        decode_dxt(b.get(at..).unwrap_or_default(), self.width, n, *dxt3)
     }
 
     pub fn rgba_mut(&mut self) -> &mut Vec<u8> {
         self.rgba();
-        self.rgba.get_mut().expect("set by rgba()")
+        self.edited = true;
+        let px = self.rgba.get_mut().unwrap_or_else(|e| e.into_inner());
+        std::sync::Arc::make_mut(px.get_or_insert_default())
+    }
+
+    /// Lets go of the decoded pixels of an image `dxt` can give again (ours, not retail's: a memory policy). Called once
+    /// the GPU has the image; a later upload, by the next zone's renderer, decodes it again.
+    pub fn release_rgba(&self) {
+        if self.dxt.is_some() && !self.edited {
+            *self.pixels() = None;
+        }
+    }
+
+    /// Drops pixels given to `new`, for a test image whose `dxt` was set by hand.
+    #[cfg(test)]
+    pub fn rgba_from_blocks(&self) {
+        self.release_rgba();
+        self.rgba();
+    }
+
+    /// Whether the RGBA8 pixels are held now.
+    #[cfg(test)]
+    pub fn holds_rgba(&self) -> bool {
+        self.pixels().is_some()
     }
 
     pub fn into_rgba(mut self) -> Vec<u8> {
@@ -686,8 +752,8 @@ pub fn parse_img(p: &[u8]) -> Result<Texture> {
             px[3] = px[3].saturating_mul(2);
         }
     }
-    let rgba = if lazy(&dxt) { std::sync::OnceLock::new() } else { rgba.into() };
-    Ok(Texture { name, format: flag, width: w, height: h, rgba, dxt, material: None })
+    let rgba = (!lazy(&dxt)).then(|| std::sync::Arc::new(rgba)).into();
+    Ok(Texture { name, format: flag, width: w, height: h, rgba, edited: false, dxt, material: None })
 }
 
 /// A RID region: an oriented box. Names starting with 'z' are zone lines, '_' doors, 'E' events, 'm' / 'M'
@@ -1062,11 +1128,11 @@ mod tests {
         p.extend(pal);
         p.extend([0x12, 0x21]);
         let t = parse_img(&p).unwrap();
-        assert_eq!(t.rgba(), [60, 50, 40, 0x80, 30, 20, 10, 255, 30, 20, 10, 255, 60, 50, 40, 0x80]);
+        assert_eq!(t.rgba()[..], [60, 50, 40, 0x80, 30, 20, 10, 255, 30, 20, 10, 255, 60, 50, 40, 0x80]);
         // 1 x 2 BGRA.
         let mut p = header(0x81, 1, 2, 32, 0);
         p.extend([1, 2, 3, 0x40, 4, 5, 6, 0x80]);
-        assert_eq!(parse_img(&p).unwrap().rgba(), [6, 5, 4, 255, 3, 2, 1, 0x80]);
+        assert_eq!(parse_img(&p).unwrap().rgba()[..], [6, 5, 4, 255, 3, 2, 1, 0x80]);
     }
 
     /// Each footprint corner, nudged toward the centre, is inside the box; nudged out, it is not.
@@ -1216,5 +1282,47 @@ mod tests {
         );
         println!("normal lengths <0.9 {} ~1 {} <1.5 {} more {}", nlen[0], nlen[1], nlen[2], nlen[3]);
         println!("'c' refs whose record-order predecessor sets a light there: {prev_set}");
+    }
+
+    /// Pixels let go come back the same from the DXT blocks; those nothing can give back stay.
+    #[test]
+    fn released_pixels_decode_again() {
+        // 8 x 8: a colour ramp and, for DXT3, every 4-bit alpha.
+        let blocks = |dxt3: bool| -> Vec<u8> {
+            (0..4u8)
+                .flat_map(|k| {
+                    let alpha = (0..8).map(move |i| (i * 2 + k) << 4 | (15 - i)).take(if dxt3 { 8 } else { 0 });
+                    alpha.chain([0x1f, 0xf8 - k, 0xe0, 0x07 + k, 0xe4, 0x1b, 0x93, 0x4e])
+                })
+                .collect()
+        };
+        for dxt3 in [false, true] {
+            let mut img = vec![0u8; 57];
+            img[0] = 0xA1;
+            img[21..25].copy_from_slice(&8u32.to_le_bytes());
+            img[25..29].copy_from_slice(&8u32.to_le_bytes());
+            img.extend_from_slice(if dxt3 { b"3TXD" } else { b"1TXD" });
+            let b = blocks(dxt3);
+            img.extend((b.len() as u32).to_le_bytes());
+            img.extend([0; 4]);
+            img.extend(&b);
+            let t = parse_img(&img).unwrap();
+            // As an up-front decode gives them (EAGER_RGBA): the file's own blocks, DXT3's alpha doubled after.
+            let mut want = decode_dxt(&b, 8, 8, dxt3);
+            if dxt3 {
+                want.chunks_mut(4).for_each(|p| p[3] = p[3].saturating_mul(2));
+            }
+            assert_eq!(*t.rgba(), want);
+            t.release_rgba();
+            assert!(!t.holds_rgba());
+            assert_eq!(*t.rgba(), want);
+            let mut e = t.clone();
+            e.rgba_mut()[0] ^= 0xff;
+            e.release_rgba();
+            assert!(e.holds_rgba() && e.rgba()[0] == want[0] ^ 0xff && *t.rgba() == want);
+        }
+        let plain = Texture::new(String::new(), 0, 1, 1, vec![1, 2, 3, 4]);
+        plain.release_rgba();
+        assert_eq!(*plain.rgba(), [1, 2, 3, 4]);
     }
 }

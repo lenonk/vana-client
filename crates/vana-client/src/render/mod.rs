@@ -968,8 +968,9 @@ pub fn upload_texture_seq(gpu: &Gpu, t: &crate::dat::zone::Texture, srgb: bool) 
             &gpu.queue,
             &desc(pick(F::Rgba8UnormSrgb, F::Rgba8Unorm), 1),
             wgpu::util::TextureDataOrder::LayerMajor,
-            t.rgba(),
+            &t.rgba(),
         );
+        t.release_rgba();
         return (texture.create_view(&Default::default()), 0);
     }
     let mut up = upload::TexUp::new(gpu, t, srgb);
